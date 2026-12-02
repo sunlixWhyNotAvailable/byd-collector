@@ -138,7 +138,8 @@ internal class HistoricalEnergyAccumulator(
                 energyUncoveredMs = 0L,
                 energyPartial = false,
                 integrationQuality = EnergyIntegrationQuality.COVERED,
-                reason = "historical_complete"
+                reason = "historical_complete",
+                calculationRevision = EnergyCalculationRevision.CURRENT
             )
         )
     }
@@ -329,7 +330,8 @@ internal class HistoricalBusinessEnergyAccumulator(
                 energyUncoveredMs = totals.uncoveredMs,
                 energyPartial = partial,
                 integrationQuality = lastIntegrationQuality,
-                reason = if (partial) "historical_confirmed_source_break" else "historical_event_complete"
+                reason = if (partial) "historical_confirmed_source_break" else "historical_event_complete",
+                calculationRevision = if (partial) trip.energyCalculationRevision else EnergyCalculationRevision.CURRENT
             )
     }
 

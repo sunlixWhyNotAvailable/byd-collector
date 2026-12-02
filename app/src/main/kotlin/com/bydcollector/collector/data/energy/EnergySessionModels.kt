@@ -97,6 +97,11 @@ data class EnergyCoveredInterval(
     }
 }
 
+object EnergyCalculationRevision {
+    const val LEGACY = 0
+    const val CURRENT = 1
+}
+
 data class EnergySnapshot(
     val snapshotId: String,
     val sourceIdentity: String,
@@ -117,9 +122,11 @@ data class EnergySnapshot(
     val reason: String,
     val acquiredBootId: String? = null,
     val acquiredElapsedMs: Long? = null,
-    val coveredInterval: EnergyCoveredInterval? = null
+    val coveredInterval: EnergyCoveredInterval? = null,
+    val calculationRevision: Int = EnergyCalculationRevision.LEGACY
 ) {
     init {
+        require(calculationRevision >= 0)
         require(snapshotId.isNotBlank())
         require(snapshotId.length <= 520)
         require(sourceIdentity.isNotBlank())
@@ -216,9 +223,11 @@ data class EnergyRuntimeState(
     val lastBusinessGeneration: String? = null,
     val lastBusinessInputId: Long? = null,
     val lastEvaluationBootId: String? = null,
-    val lastEvaluationElapsedMs: Long? = null
+    val lastEvaluationElapsedMs: Long? = null,
+    val calculationRevision: Int = EnergyCalculationRevision.LEGACY
 ) {
     init {
+        require(calculationRevision >= 0)
         require(schemaVersion == CURRENT_SCHEMA_VERSION)
         require(!active || (powerSessionId != null && startedAt != null))
         require(powerSessionId == null || (powerSessionId.isNotBlank() && powerSessionId.length <= 520))
@@ -244,6 +253,7 @@ data class EnergyRuntimeState(
             require(it.elapsedMs == lastEvaluationElapsedMs)
         }
         currentSnapshot?.let {
+            require(it.calculationRevision == calculationRevision)
             require(it.powerSessionId == powerSessionId)
             require(it.startedAt == startedAt)
             require(it.active == active)

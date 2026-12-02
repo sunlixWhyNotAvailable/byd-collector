@@ -18,6 +18,7 @@ import com.bydcollector.collector.data.trips.HistoricalEnergyBackfillRecord
 import com.bydcollector.collector.data.trips.TripDatabaseHelper
 import com.bydcollector.collector.data.trips.TripSession
 import com.bydcollector.collector.data.trips.TripStore
+import com.bydcollector.collector.data.trips.withEnergySnapshot
 import com.bydcollector.collector.diagnostics.OperationalEventJournal
 import com.bydcollector.collector.data.callback.CallbackDelivery
 import com.bydcollector.collector.data.callback.CallbackImportResult
@@ -37,6 +38,104 @@ import kotlin.test.assertTrue
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class)
 class HistoricalBusinessInputPersistenceTest {
+    @Test fun currentSessionsSkipLegacyAuditAndRevisionSurvivesCopyAndQueuedCompletion() {
+        val context = RuntimeEnvironment.getApplication()
+        val names = listOf("revision-current.db", "revision-copy.db")
+        try {
+            TripStore(TripDatabaseHelper(context, names[0])).use { trips ->
+                val engine = EnergySessionCoordinator(trips)
+                fun feed(ms: Long, on: Boolean): EnergySnapshot {
+                    val result = engine.process(EnergyReceipt("revision:$ms", atElapsed(ms),
+                        EnergyInput("revision-boot", ms, 400.0, 50.0, on, true, false, EnergyIntervalContinuity(0))))
+                    result.pendingProjection?.let { assertTrue(engine.confirmProjected(it.snapshot.snapshotId)) }
+                    return requireNotNull(result.snapshot)
+                }
+                feed(0, false)
+                val completed = (0..2).map { i ->
+                    val start = 1000L + i * 10000L
+                    feed(start, true)
+                    feed(start + 1000, true)
+                    val final = feed(start + 2000, false)
+                    assertEquals(1, final.calculationRevision)
+                    closedTrip(requireNotNull(final.powerSessionId), "revision-boot", start, start + 2000)
+                        .withEnergySnapshot(final)
+                }
+                completed.forEach(trips::upsertSession)
+                assertTrue(trips.historicalBusinessEnergyCandidatePage(null, 100, "generation").isEmpty())
+                val legacy = completed.first().copy(tripId = "legacy", energyCalculationRevision = 0)
+                val missing = closedTrip("missing", "revision-boot", 100000, 101000)
+                trips.upsertSession(legacy); trips.upsertSession(missing)
+                assertEquals(setOf("legacy", "missing"), trips.historicalBusinessEnergyCandidatePage(null, 100,
+                    "generation").map { it.tripId }.toSet())
+                val first = completed.first()
+                assertEquals(1, trips.energyAtBoundary(first.tripId, "revision-boot", 2000, 3000)?.calculationRevision)
+                // A trip-only update from a cached model cannot erase unchanged energy provenance.
+                trips.upsertSession(first.copy(quality = "updated", energyCalculationRevision = 0))
+                assertEquals(1, trips.session(first.tripId)?.energyCalculationRevision)
+                val intent = com.bydcollector.collector.data.trips.TripCompletionIntent(1, "revision-completion",
+                    first.endedAt!!, first)
+                trips.replaceCompletionState(1, listOf(intent))
+                TripStore(TripDatabaseHelper(context, names[1])).use { copy ->
+                    copy.copySessionFrom(trips, first.tripId)
+                    assertEquals(1, copy.session(first.tripId)?.energyCalculationRevision)
+                }
+            }
+            TripStore(TripDatabaseHelper(context, names[0])).use { trips ->
+                assertEquals(1, trips.allPendingCompletions().single().session?.energyCalculationRevision)
+                assertEquals(setOf("legacy", "missing"), trips.historicalBusinessEnergyCandidatePage(null, 100,
+                    "generation").map { it.tripId }.toSet())
+            }
+        } finally { names.forEach(context::deleteDatabase) }
+    }
+
+    @Test fun v11MigrationAndOldActiveCheckpointKeepLegacyRevisionUntilNextSession() {
+        val context = RuntimeEnvironment.getApplication()
+        val name = "revision-v11.db"
+        try {
+            // An actual older SQLite input, including a session and its existing values.
+            context.openOrCreateDatabase(name, 0, null).use { db ->
+                db.execSQL("CREATE TABLE trip_sessions (trip_id TEXT PRIMARY KEY NOT NULL, state TEXT NOT NULL, " +
+                    "started_at TEXT NOT NULL, ended_at TEXT, start_elapsed_ms INTEGER, end_elapsed_ms INTEGER, " +
+                    "start_boot_id TEXT, end_boot_id TEXT, start_segment_id TEXT, end_segment_id TEXT, " +
+                    "movement_observed INTEGER NOT NULL DEFAULT 0, start_soc REAL, end_soc REAL, " +
+                    "start_odometer_km REAL, last_odometer_km REAL, start_trip_energy_kwh REAL, last_trip_energy_kwh REAL, " +
+                    "duration_ms INTEGER, distance_km REAL, energy_kwh REAL, average_consumption_kwh_per_100km REAL, " +
+                    "discharged_kwh REAL, regenerated_kwh REAL, net_kwh REAL, energy_covered_ms INTEGER, " +
+                    "energy_uncovered_ms INTEGER, energy_partial INTEGER, energy_observed_at TEXT, termination TEXT, " +
+                    "quality TEXT NOT NULL DEFAULT 'ok', telegram_eligible INTEGER NOT NULL DEFAULT 0, " +
+                    "telegram_enqueued INTEGER NOT NULL DEFAULT 0, counter_coverage TEXT)")
+                db.execSQL("INSERT INTO trip_sessions(trip_id,state,started_at,start_soc) VALUES('old','open',?,75)",
+                    arrayOf(atElapsed(1000)))
+                db.version = 11
+            }
+            TripStore(TripDatabaseHelper(context, name)).use { trips ->
+                assertEquals(75.0, trips.session("old")?.startSoc)
+                assertEquals(0, trips.session("old")?.energyCalculationRevision)
+                val engine = EnergySessionCoordinator(trips)
+                fun feed(target: EnergySessionCoordinator, ms: Long, on: Boolean): EnergySnapshot {
+                    val result = target.process(EnergyReceipt("old-active:$ms", atElapsed(ms),
+                        EnergyInput("legacy-boot", ms, 400.0, 50.0, on, true, false)))
+                    result.pendingProjection?.let { assertTrue(target.confirmProjected(it.snapshot.snapshotId)) }
+                    return requireNotNull(result.snapshot)
+                }
+                feed(engine, 0, false); feed(engine, 1000, true)
+                val before = feed(engine, 2000, true)
+                val row = requireNotNull(trips.readEnergyRuntimeRow())
+                val old = org.json.JSONObject(row.stateJson).apply {
+                    remove("calculation_revision")
+                    getJSONObject("current_snapshot").remove("calculation_revision")
+                }
+                trips.commitEnergyRuntimeRow(old.toString(), null, row.updatedAt)
+                val restored = EnergySessionCoordinator(trips)
+                assertEquals(before.dischargedKwh, restored.currentSnapshot()?.dischargedKwh)
+                assertEquals(0, restored.currentSnapshot()?.calculationRevision)
+                assertEquals(0, feed(restored, 3000, false).calculationRevision)
+                assertEquals(1, feed(restored, 4000, true).calculationRevision)
+                assertEquals(1, feed(restored, 5000, false).calculationRevision)
+            }
+        } finally { context.deleteDatabase(name) }
+    }
+
     @Test fun reviewRepairsObservedHelperBreakButPreservesUnprovableLegacyEnergy() {
         val context = RuntimeEnvironment.getApplication()
         for (scenario in listOf("unproven", "same", "replacement", "epoch")) {

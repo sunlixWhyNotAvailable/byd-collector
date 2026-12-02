@@ -59,7 +59,7 @@ internal object TripEnergyBoundaries {
             JSONArray().put(interval.startedElapsedMs).put(interval.startPowerKw).put(interval.endPowerKw)
                 .put(totals.dischargedKwh).put(totals.regeneratedKwh).put(totals.coveredMs)
                 .put(totals.uncoveredMs).put(totals.partial).put(interval.held)
-        } ?: JSONObject.NULL).toString()
+        } ?: JSONObject.NULL).put(point.calculationRevision).toString()
 
     private fun decode(session: String, boot: String, elapsed: Long, encoded: String): EnergySnapshot {
         val row = JSONArray(encoded)
@@ -73,6 +73,7 @@ internal object TripEnergyBoundaries {
             dischargedKwh = discharge, regeneratedKwh = regen, netKwh = discharge?.minus(requireNotNull(regen)),
             energyCoveredMs = row.getLong(6), energyUncoveredMs = row.getLong(7), energyPartial = row.getBoolean(8),
             integrationQuality = EnergyIntegrationQuality.valueOf(row.getString(9)), reason = row.getString(10),
+            calculationRevision = if (row.length() > 12) row.getInt(12) else 0,
             coveredInterval = row.optJSONArray(11)?.let {
                 EnergyCoveredInterval(it.getLong(0), it.getDouble(1), it.getDouble(2),
                     EnergyTotals(it.getDouble(3), it.getDouble(4), it.getLong(5), it.getLong(6), it.getBoolean(7)),

@@ -43,7 +43,8 @@ data class TripSession(
     val quality: String = QUALITY_OK,
     val telegramEligible: Boolean = false,
     val telegramEnqueued: Boolean = false,
-    val counterCoverage: TripCounterCoverage? = null
+    val counterCoverage: TripCounterCoverage? = null,
+    val energyCalculationRevision: Int = com.bydcollector.collector.data.energy.EnergyCalculationRevision.LEGACY
 ) : java.io.Serializable {
     companion object {
         const val STATE_OPEN = "open"
@@ -93,7 +94,8 @@ fun TripSession.withEnergySnapshot(snapshot: EnergySnapshot): TripSession {
         energyCoveredMs = snapshot.energyCoveredMs,
         energyUncoveredMs = snapshot.energyUncoveredMs,
         energyPartial = snapshot.energyPartial,
-        energyObservedAt = snapshot.observedAt
+        energyObservedAt = snapshot.observedAt,
+        energyCalculationRevision = snapshot.calculationRevision
     )
 }
 

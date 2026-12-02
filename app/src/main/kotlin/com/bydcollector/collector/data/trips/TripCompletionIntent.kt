@@ -123,6 +123,7 @@ internal object TripCompletionIntentCodec {
         put("telegram_eligible", session.telegramEligible)
         put("telegram_enqueued", session.telegramEnqueued)
         putNullable("counter_coverage", session.counterCoverage?.toJson())
+        put("energy_calculation_revision", session.energyCalculationRevision)
     }
 
     private fun decodeSession(json: JSONObject): TripSession = TripSession(
@@ -158,7 +159,8 @@ internal object TripCompletionIntentCodec {
         quality = json.getString("quality"),
         telegramEligible = json.getBoolean("telegram_eligible"),
         telegramEnqueued = json.getBoolean("telegram_enqueued"),
-        counterCoverage = json.optJSONObject("counter_coverage")?.let(TripCounterCoverage::fromJson)
+        counterCoverage = json.optJSONObject("counter_coverage")?.let(TripCounterCoverage::fromJson),
+        energyCalculationRevision = if (json.has("energy_calculation_revision")) json.getInt("energy_calculation_revision") else 0
     ).also(::requireFiniteSession)
 
     private fun requireFiniteSession(session: TripSession) {

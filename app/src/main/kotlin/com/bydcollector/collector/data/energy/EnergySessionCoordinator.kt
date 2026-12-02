@@ -154,10 +154,12 @@ class EnergySessionCoordinator(
         var startedAt = state.startedAt
         var totals = state.totals
         var anchor = state.anchor
+        var calculationRevision = state.calculationRevision
         var forcedReason: String? = null
 
         if (!active && nextPower == EnergyPowerState.ON) {
             val knownBoundary = state.powerState == EnergyPowerState.OFF
+            calculationRevision = if (knownBoundary) EnergyCalculationRevision.CURRENT else EnergyCalculationRevision.LEGACY
             val seed = if (state.powerSessionId == null && state.powerState != EnergyPowerState.OFF) openTripSeed() else null
             sessionId = seed?.powerSessionId ?: "energy:${receipt.sourceIdentity}"
             startedAt = seed?.startedAt ?: receipt.observedAt
@@ -200,6 +202,7 @@ class EnergySessionCoordinator(
         val reason = forcedReason ?: integration.reason.name.lowercase()
         val hasMeasuredInterval = totals.coveredMs > 0L
         val snapshot = EnergySnapshot(
+            calculationRevision = calculationRevision,
             snapshotId = "energy:${receipt.sourceIdentity}",
             sourceIdentity = receipt.sourceIdentity,
             powerSessionId = sessionId,
@@ -231,6 +234,7 @@ class EnergySessionCoordinator(
             }?.coveredInterval
         )
         val nextState = state.copy(
+            calculationRevision = calculationRevision,
             powerState = nextPower,
             powerSessionId = sessionId,
             startedAt = startedAt,
@@ -334,6 +338,7 @@ class EnergySessionCoordinator(
             partial = true
         )
         return EnergyRuntimeState(
+            calculationRevision = snapshot.calculationRevision,
             powerState = if (snapshot.active) EnergyPowerState.ON else EnergyPowerState.OFF,
             powerSessionId = snapshot.powerSessionId,
             startedAt = snapshot.startedAt,

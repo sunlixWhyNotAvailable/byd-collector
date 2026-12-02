@@ -19,6 +19,29 @@ import com.bydcollector.collector.data.callback.CallbackQueuePhase
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class)
 class CallbackBatchWakeTest {
+    @Test fun pendingCaptureReservesOneRetryAndActualDrainAllowsEarlierEvaluation() {
+        val queue = TelemetryCallbackQueue(1, "boot", "helper")
+        val retry = com.bydcollector.collector.service.CallbackEvaluationRetry()
+        val event = batch(1, 1).events.single()
+        assertTrue(queue.offer(event, 1))
+        val acquired = event.receivedElapsedMs
+        assertNull(queue.drainDue(acquired))
+        retry.awaitProgress(acquired)
+        // Repeated wakes, including an expired detector deadline, cannot bypass the reservation.
+        for (offset in 1L..499L) {
+            assertFalse(retry.isDue(acquired + offset))
+            assertEquals(1000L - offset, retry.delayMs(0, acquired + offset))
+        }
+        val flushed = assertNotNull(queue.drainDue(acquired + TelemetryCallbackBatch.FLUSH_MS))
+        assertEquals(event.sequence, flushed.events.single().sequence)
+        retry.clear() // the same actual journal-progress boundary used by CollectorService
+        assertTrue(retry.isDue(acquired + 500))
+        retry.awaitProgress(acquired + 500)
+        assertTrue(retry.isDue(acquired + 1500))
+        retry.clear() // stop/rebuild cancels the reservation
+        assertTrue(retry.isDue(acquired + 501))
+    }
+
     @Test
     fun actualEmptySpoolWaitStaysHealthyAndDeliveryEndsTheIdleWindow() = withTransport { transport ->
         var elapsed = 0L

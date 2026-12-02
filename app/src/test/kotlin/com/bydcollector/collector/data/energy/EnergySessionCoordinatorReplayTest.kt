@@ -69,39 +69,61 @@ class EnergySessionCoordinatorReplayTest {
             var continuity = emptyMap<String, BusinessInputContinuity>()
             val normalizer = VehicleStateNormalizer()
             var id = 0L
+            var sequence = 0L
+            val mainName = "$name-main"
+            val mainHelper = com.bydcollector.collector.data.local.TelemetryDatabaseHelper(context, mainName)
+            val main = com.bydcollector.collector.data.local.TelemetryStore(context, mainHelper,
+                operationalEventJournal = com.bydcollector.collector.diagnostics.OperationalEventJournal(context))
+            main.openSession()
             fun feed(ms: Long, vararg values: Pair<String, String>): EnergySnapshot {
-                id++
-                val stamp = normalizedCallbackSourceStamp("boot", "helper", 1, 1, id, base + ms, ms, 1)
-                val updates = values.associate { (key, value) ->
+                if (values.isEmpty()) {
+                    // Recorded metadata is input below Binder; the real journal supplies the delta.
+                    main.enqueueEvaluation(BusinessInputTimerSource("timer:$ms", "boot", "app", ms,
+                        base + ms, ms, BusinessInputSourceProof("boot", "helper", 1, 1, ms)))
+                } else {
+                val events = values.map { (key, value) ->
                     val entry = com.bydcollector.collector.data.direct.DirectFidRegistry.entries.first { it.key == key }
-                    val callback = com.bydcollector.collector.direct.CallbackValueSource("boot", "helper", 1, 1, 1,
-                        id, entry.dev, entry.fid, if (entry.tx == 7) 2 else 1, value.toInt(), base + ms, ms, null, "callback")
-                    key to NormalizedSourceInput(PollReading(key, value, value, callback), stamp, null)
+                    val raw = if (entry.tx == 7) value.toFloat().toRawBits() else value.toInt()
+                    com.bydcollector.collector.direct.TelemetryCallbackBatch.Event(++sequence, entry.dev, entry.fid,
+                        if (entry.tx == 7) 2 else 1, raw, null, base + ms, ms, null, "callback")
                 }
-                val states = updates.mapValues { BusinessInputContinuity(BusinessContinuityState.AVAILABLE,
-                    stamp, "callback", stamp.identity, id, true, "callback_value") }
-                val ref = BusinessInputRef(id, if (values.isEmpty()) BusinessInputKind.TIMER else BusinessInputKind.CALLBACK,
-                    null, updates.keys.toList(), stamp.identity, "boot", "helper", id, 1, base + ms, ms,
-                    null, null, BusinessInputOrigin.REPLAY, true, "ok", null, null)
-                val delta = BusinessInputDelta(ref, sourceInputs = updates, continuityUpdates = states)
+                val batch = com.bydcollector.collector.direct.TelemetryCallbackBatch("boot", "helper", 1, 1,
+                    sequence, 1, events, emptyList())
+                assertTrue(main.importCallbackBatch(batch,
+                    com.bydcollector.collector.direct.TelemetryCallbackBatch.digest(batch.encode()),
+                    com.bydcollector.collector.data.callback.CallbackDelivery.REPLAY) is
+                    com.bydcollector.collector.data.callback.CallbackImportResult.Committed)
+                }
+                var result: EnergyProcessResult? = null
+                var receipt: EnergyReceipt? = null
+                for (ref in main.pendingBusinessInputs()) {
+                id = ref.id
+                val delta = main.loadBusinessInputDelta(ref)
+                val updates = BusinessInputProjection.incoming(delta, inputs)
+                val states = delta.continuityUpdates
                 val proof = EnergyTelemetryProjection.intervalContinuity(inputs, continuity, delta)
                 val merged = BusinessInputReducer.merge(inputs, updates, "boot")
                 continuity = BusinessInputReducer.mergeContinuity(continuity, states, "boot", merged.inputs).continuity
                 inputs = merged.inputs
                 val fresh = BusinessInputProjection.freshInputs(inputs, "boot", ms, continuity)
-                val receipt = EnergyTelemetryProjection.receipt(PollSampleSource(EnergyReceipt.businessIdentity(name, id),
+                val currentReceipt = EnergyTelemetryProjection.receipt(PollSampleSource(EnergyReceipt.businessIdentity(name, id),
                     "boot", ms, "helper", id), java.time.Instant.ofEpochMilli(base + ms).toString(),
                     fresh.values.map { it.reading }, BusinessInputProjection.observations(normalizer, fresh), proof)
                     .copy(businessGeneration = name, businessInputId = id)
-                val result = engine.process(receipt)
-                confirm(engine, result)
-                telegram.onSourcePoll(id, receipt.observedAt, PollSampleSource(stamp.identity, "boot", ms, "helper", id),
-                    updates.values.map { it.reading }, PollOrigin.REPLAY, "boot", config, base + ms, normalizer,
-                    result.snapshot, ms, states,
-                    startedPowerSessionId = result.snapshot?.powerSessionId.takeIf { result.transition == EnergySessionTransition.STARTED })
-                if (result.transition == EnergySessionTransition.STOPPED) {
+                val currentResult = engine.process(currentReceipt)
+                confirm(engine, currentResult)
+                telegram.onSourcePoll(id, currentReceipt.observedAt, BusinessInputProjection.source(ref),
+                    delta.readings, PollOrigin.REPLAY, "boot", config, base + ms, normalizer,
+                    currentResult.snapshot, ms, states,
+                    startedPowerSessionId = currentResult.snapshot?.powerSessionId.takeIf { currentResult.transition == EnergySessionTransition.STARTED })
+                assertTrue(main.completeBusinessInputs(listOf(ref), inputs, continuity))
+                result = currentResult
+                receipt = currentReceipt
+                }
+                val finalResult = requireNotNull(result)
+                if (finalResult.transition == EnergySessionTransition.STOPPED) {
                     val completed = telegram.onPowerOffConfirmed(config,
-                        TelegramPowerOffSnapshot(100.0, 75.0, energySnapshot = result.snapshot), nowMs = base + ms)
+                        TelegramPowerOffSnapshot(100.0, 75.0, energySnapshot = finalResult.snapshot), nowMs = base + ms)
                     val report = completed.events.single { it.type == TelegramEventType.TRIP_SUMMARY }
                     assertTrue(report.omitCurrent)
                     assertEquals("0", report.variables["total_distance_km"])
@@ -122,14 +144,14 @@ class EnergySessionCoordinatorReplayTest {
                     store = TripStore(TripDatabaseHelper(context, name))
                     engine = EnergySessionCoordinator(store)
                     telegram = TelegramEventEngine(TelegramEventState.fromJson(telegram.state.toJson()))
-                    val repeated = engine.process(receipt)
+                    val repeated = engine.process(requireNotNull(receipt))
                     assertTrue(repeated.duplicate)
-                    assertEquals(result.snapshot, repeated.snapshot)
+                    assertEquals(finalResult.snapshot, repeated.snapshot)
                     confirm(engine, repeated)
                     val boundary = assertNotNull(engine.currentSnapshot()?.atBoundary("boot", 31_000L))
                     assertEquals(1.0 / 6.0, assertNotNull(boundary.dischargedKwh), 1e-10)
                 }
-                return assertNotNull(result.snapshot)
+                return assertNotNull(finalResult.snapshot)
             }
             try {
                 feed(0, "bodywork_power_level" to "0", "charging_1009_876609586_5" to "1",
@@ -141,7 +163,7 @@ class EnergySessionCoordinatorReplayTest {
                 feed(61_000, "charging_charge_current" to "-25")
                 if (timers) for (ms in 62_000L..120_000L step 1_000L) feed(ms)
                 return feed(121_000, "bodywork_power_level" to "0")
-            } finally { store.close(); context.deleteDatabase(name) }
+            } finally { store.close(); main.close(); context.deleteDatabase(name); context.deleteDatabase(mainName) }
         }
         val live = run(true)
         val replay = run(false)

@@ -232,6 +232,7 @@ class CollectorService : Service() {
     private var businessContinuity: Map<String, BusinessInputContinuity> = emptyMap()
     private val businessTimerSource = LivePollSource()
     private var nextBusinessTimerElapsedMs = 0L
+    private val businessStatusRetry = CallbackEvaluationRetry()
     private val businessTimerScheduled = AtomicBoolean(false)
     private val businessProcessed = AtomicLong(0L)
     @Volatile private var businessOldestPageWallMs: Long? = null
@@ -1450,13 +1451,19 @@ class CollectorService : Service() {
                 telegramCoordinator?.detectorDeadlineAtMs?.let { it <= System.currentTimeMillis() } == true
             if (!maintenanceDrain && (telegramDue || (active && mainPollingRunning.get() &&
                 SystemClock.elapsedRealtime() >= nextBusinessTimerElapsedMs))) {
+                if (!businessStatusRetry.isDue(SystemClock.elapsedRealtime())) {
+                    scheduleBusinessTimer(true)
+                    return@synchronized false
+                }
                 // Service metadata only: never a periodic vehicle GET. Earlier callback records
                 // must reach Main before a timer is allowed to extend their value.
                 val status = businessTimerHelper.callbackSpoolStatus(CollectorHelperProtocol.STREAM_MAIN)
                 if (status.ok && (status.capturePending || status.readyBatches > 0)) {
+                    businessStatusRetry.awaitProgress(SystemClock.elapsedRealtime())
                     scheduleBusinessTimer(true)
                     return@synchronized false
                 }
+                businessStatusRetry.clear()
                 // Loss/quarantine counters retain historical evidence. Current epochs and durable
                 // source-loss boundaries, rather than an old aggregate counter, govern continuity.
                 val proof = if (status.ok)
@@ -1480,6 +1487,8 @@ class CollectorService : Service() {
             scheduleBusinessTimer(!maintenanceDrain && active && mainPollingRunning.get())
             return@synchronized false
         }
+        // Actual journal progress may unblock evaluation before the reserved retry deadline.
+        businessStatusRetry.clear()
         val completed = application.withDatabaseRead { selectedStore.completedBusinessInputId() }
         val oldTripCursor = trips.businessInputCursor()
         val oldEnergyCursor = synchronized(energyCoordinator) { energyCoordinator.runtimeStatus() }
@@ -1856,11 +1865,12 @@ class CollectorService : Service() {
 
     private fun scheduleBusinessTimer(active: Boolean) {
         if (!active) {
+            businessStatusRetry.clear()
             businessTimerScheduled.set(false)
             mainHandler.removeCallbacks(businessTimerTask)
         } else if (businessTimerScheduled.compareAndSet(false, true)) {
             mainHandler.postDelayed(businessTimerTask,
-                (nextBusinessTimerElapsedMs - SystemClock.elapsedRealtime()).coerceAtLeast(1L))
+                businessStatusRetry.delayMs(nextBusinessTimerElapsedMs, SystemClock.elapsedRealtime()))
         }
     }
 

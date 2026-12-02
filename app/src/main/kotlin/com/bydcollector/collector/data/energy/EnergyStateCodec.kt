@@ -5,6 +5,7 @@ import org.json.JSONObject
 object EnergyStateCodec {
     fun encodeState(state: EnergyRuntimeState): String = JSONObject().apply {
         put("schema_version", state.schemaVersion)
+        put("calculation_revision", state.calculationRevision)
         put("power_state", state.powerState.name)
         putNullable("power_session_id", state.powerSessionId)
         putNullable("started_at", state.startedAt)
@@ -31,6 +32,7 @@ object EnergyStateCodec {
         }
         return EnergyRuntimeState(
             schemaVersion = json.getInt("schema_version"),
+            calculationRevision = if (json.has("calculation_revision")) json.getInt("calculation_revision") else EnergyCalculationRevision.LEGACY,
             powerState = enumValueOf(json.getString("power_state")),
             powerSessionId = json.stringOrNull("power_session_id"),
             startedAt = json.stringOrNull("started_at"),
@@ -101,6 +103,7 @@ object EnergyStateCodec {
     )
 
     private fun encodeSnapshotObject(snapshot: EnergySnapshot) = JSONObject().apply {
+        put("calculation_revision", snapshot.calculationRevision)
         put("snapshot_id", snapshot.snapshotId)
         put("source_identity", snapshot.sourceIdentity)
         putNullable("power_session_id", snapshot.powerSessionId)
@@ -127,6 +130,7 @@ object EnergyStateCodec {
     }
 
     private fun decodeSnapshotObject(json: JSONObject) = EnergySnapshot(
+        calculationRevision = if (json.has("calculation_revision")) json.getInt("calculation_revision") else EnergyCalculationRevision.LEGACY,
         snapshotId = json.getString("snapshot_id"),
         sourceIdentity = json.getString("source_identity"),
         powerSessionId = json.stringOrNull("power_session_id"),
