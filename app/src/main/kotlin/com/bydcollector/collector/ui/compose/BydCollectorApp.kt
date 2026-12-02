@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.OutlinedTextField
@@ -280,10 +281,11 @@ fun BydCollectorApp(
                         onDismiss = { showMqttCleanup = false })
                 }
                 TailscaleAuthorization(actionUiState.tailscale, s, actions)
-                if (backgroundSetupPromptVisible) {
+                if (backgroundSetupPromptVisible && !showSupportDialog) {
                     //blocks underlying controls while the dilink background-app instruction is visible
                     BackgroundAppsSetupPrompt(
                         strings = s,
+                        onSupport = { showSupportDialog = true },
                         onOpenSettings = onOpenBackgroundSettingsFromPrompt,
                         onDismiss = onDismissBackgroundSetupPrompt
                     )
@@ -375,6 +377,7 @@ fun BydCollectorApp(
 @Composable
 internal fun BackgroundAppsSetupPrompt(
     strings: UiStrings,
+    onSupport: () -> Unit,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -382,47 +385,85 @@ internal fun BackgroundAppsSetupPrompt(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(p.background.copy(alpha = 0.82f))
-            .padding(28.dp),
+            .background(p.background.copy(alpha = 0.82f)),
         contentAlignment = Alignment.Center
     ) {
         //guard modal taps from reaching the dashboard behind the dialog
         ModalInputBlocker()
         Column(
             modifier = Modifier
-                .widthIn(min = 360.dp, max = 540.dp)
-                .background(p.panel, Rounded8)
+                .width(560.dp)
+                .padding(vertical = 24.dp)
+                .clip(Rounded8)
+                .background(p.surface)
                 .border(1.dp, p.borderStrong, Rounded8)
-                .padding(20.dp),
+                .padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Text(
                 text = strings.backgroundSetupTitle,
                 color = p.text,
-                fontSize = 19.sp,
-                fontWeight = FontWeight.SemiBold
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
-            Text(
-                text = strings.backgroundSetupMessage,
-                color = p.text,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-            Text(
-                text = strings.backgroundSetupBody,
-                color = p.muted,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                lineHeight = 18.sp
-            )
+            Column(
+                modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Box(
+                    Modifier.fillMaxWidth().clip(Rounded8)
+                        .background(p.yellowSoft)
+                        .border(1.dp, p.yellow.copy(alpha = 0.55f), Rounded8)
+                        .padding(14.dp)
+                ) {
+                    Text(
+                        text = strings.backgroundSetupMessage,
+                        color = if (p.dark) p.yellow else p.text,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        lineHeight = 20.sp
+                    )
+                }
+                Text(
+                    text = strings.backgroundSetupBody,
+                    color = p.muted,
+                    fontSize = 14.sp,
+                    lineHeight = 19.sp
+                )
+                Box(Modifier.fillMaxWidth().height(1.dp).background(p.border))
+                Text(
+                    text = strings.backgroundSupportTitle,
+                    color = p.text,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 19.sp
+                )
+                Text(
+                    text = strings.backgroundSupportBody,
+                    color = p.muted,
+                    fontSize = 14.sp,
+                    lineHeight = 19.sp
+                )
+                Text(
+                    text = strings.backgroundSupportAction,
+                    color = p.accent,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clip(RoundedCornerShape(4.dp))
+                        .clickable(role = Role.Button, onClick = onSupport)
+                        .padding(vertical = 12.dp)
+                )
+            }
             Row(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    .fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                ActionButton(strings.backgroundSetupOpen, onOpenSettings, primary = true, modifier = Modifier.weight(1f))
-                ActionButton(strings.backgroundSetupDismiss, onDismiss, modifier = Modifier.weight(1f))
+                ActionButton(strings.backgroundSetupOpen, onOpenSettings, primary = true, modifier = Modifier.width(138.dp))
+                ActionButton(strings.backgroundSetupDismiss, onDismiss, modifier = Modifier.width(138.dp))
             }
         }
     }

@@ -1505,6 +1505,11 @@ class MainActivity : ComponentActivity() {
         val restoredShutdownInThisProcess = savedInstanceState?.getInt("shutdownOwnerPid") == android.os.Process.myPid()
         shutdownUiRequested = restoredShutdownInThisProcess &&
             savedInstanceState?.getBoolean("shutdownUiRequested", false) == true && settings.isUserShutdownRequested()
+        backgroundSetupPromptVisible = !shutdownUiRequested &&
+            savedInstanceState?.getBoolean(STATE_BACKGROUND_PROMPT_VISIBLE, false) == true
+        backgroundSetupPromptAutoLaunch = backgroundSetupPromptVisible &&
+            savedInstanceState?.getBoolean(STATE_BACKGROUND_PROMPT_AUTO_LAUNCH, false) == true
+        startupBackgroundLaunchPosted = backgroundSetupPromptAutoLaunch
         uiLanguage = UiLanguage.fromCode(settings.uiLanguageCode())
         RuntimeUiAppearance.save(applicationContext, language = uiLanguage)
         updateHintEnabled = settings.isUpdateHintEnabled()
@@ -1659,6 +1664,8 @@ class MainActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean("shutdownUiRequested", shutdownUiRequested)
         outState.putInt("shutdownOwnerPid", android.os.Process.myPid())
+        outState.putBoolean(STATE_BACKGROUND_PROMPT_VISIBLE, backgroundSetupPromptVisible)
+        outState.putBoolean(STATE_BACKGROUND_PROMPT_AUTO_LAUNCH, backgroundSetupPromptAutoLaunch)
         super.onSaveInstanceState(outState)
     }
 
@@ -3592,6 +3599,8 @@ class MainActivity : ComponentActivity() {
         private const val KEY_OVERLAY_PERMISSION_SETUP_CONSUMED = "overlay_permission_setup_consumed"
         private const val KEY_BACKGROUND_SETTINGS_VERSION = "background_settings_version"
         private const val KEY_BACKGROUND_SETTINGS_PENDING_RETURN = "background_settings_pending_return"
+        private const val STATE_BACKGROUND_PROMPT_VISIBLE = "backgroundPromptVisible"
+        private const val STATE_BACKGROUND_PROMPT_AUTO_LAUNCH = "backgroundPromptAutoLaunch"
         private const val KEY_LOCATION_PERMISSION_SETUP_CONSUMED = "location_permission_setup_consumed"
         private const val STARTUP_ADB_SELF_CHECK_DELAY_MS = 600L
         private const val LOCATION_PERMISSION_REQUEST_CODE = 4101

@@ -126,6 +126,17 @@ data class ConnectivityRecoveryStrings(
 
 data class HaTransportStrings(val sharedCategories: String, val tailscale: TailscaleStrings)
 
+data class BackgroundSetupStrings(
+    val title: String,
+    val message: String,
+    val body: String,
+    val supportTitle: String,
+    val supportBody: String,
+    val supportAction: String,
+    val open: String,
+    val dismiss: String,
+)
+
 data class UiStrings(
     val appSubtitle: String,
     val topBarSubtitle: String,
@@ -163,11 +174,7 @@ data class UiStrings(
     val archiveDebugDatabase: String,
     val grantAdb: String,
     val backgroundWork: String,
-    val backgroundSetupTitle: String,
-    val backgroundSetupMessage: String,
-    val backgroundSetupBody: String,
-    val backgroundSetupOpen: String,
-    val backgroundSetupDismiss: String,
+    val backgroundSetup: BackgroundSetupStrings,
     val status: String,
     val activeChannels: String,
     val database: String,
@@ -383,6 +390,14 @@ data class UiStrings(
     val dbMaintenanceArchivePath: String
 ) {
     // Keep the constructor below DEX's invocation-register limit.
+    val backgroundSetupTitle: String get() = backgroundSetup.title
+    val backgroundSetupMessage: String get() = backgroundSetup.message
+    val backgroundSetupBody: String get() = backgroundSetup.body
+    val backgroundSupportTitle: String get() = backgroundSetup.supportTitle
+    val backgroundSupportBody: String get() = backgroundSetup.supportBody
+    val backgroundSupportAction: String get() = backgroundSetup.supportAction
+    val backgroundSetupOpen: String get() = backgroundSetup.open
+    val backgroundSetupDismiss: String get() = backgroundSetup.dismiss
     val sharedCategories: String get() = haTransport.sharedCategories
     val tailscale: TailscaleStrings get() = haTransport.tailscale
     val restoreConnectivityDescription: String get() = connectivityRecovery.description
@@ -680,11 +695,16 @@ private fun buildStrings(language: UiLanguage): UiStrings {
             archiveDebugDatabase = "Архівація вторинної бази",
             grantAdb = "Видати ADB",
             backgroundWork = "Робота у фоні",
-            backgroundSetupTitle = "Робота у фоні",
-            backgroundSetupMessage = "Set Disable background Apps -> BYD Collector = OFF",
-            backgroundSetupBody = "Встановіть OFF для основного застосунку BYD Collector.\nДля компонента BYD Collector UI це налаштування необов’язкове.\n\nПеревіряйте налаштування основного застосунку після кожного встановлення або оновлення, щоб DiLink не зупиняв збір у фоні.",
-            backgroundSetupOpen = "Відкрити",
-            backgroundSetupDismiss = "Зрозуміло",
+            backgroundSetup = BackgroundSetupStrings(
+                title = "Робота у фоні",
+                message = "Set Disable background Apps -> BYD Collector = OFF",
+                body = "Встановіть OFF для основного застосунку BYD Collector.\nДля компонента BYD Collector UI це налаштування необов’язкове.\n\nПеревіряйте налаштування основного застосунку після кожного встановлення або оновлення, щоб DiLink не зупиняв збір у фоні.",
+                supportTitle = "BYD Collector — безкоштовний проєкт із відкритим вихідним кодом.",
+                supportBody = "Ви можете добровільно підтримати його розробку та вдосконалення переказом на картку, через monobank або PayPal.",
+                supportAction = "💙 Підтримати проєкт",
+                open = "Відкрити",
+                dismiss = "Зрозуміло",
+            ),
             status = "Статус",
             activeChannels = "Активні канали",
             database = "База",
@@ -980,11 +1000,16 @@ private fun buildStrings(language: UiLanguage): UiStrings {
             archiveDebugDatabase = "Archive secondary database",
             grantAdb = "Grant ADB",
             backgroundWork = "Background apps",
-            backgroundSetupTitle = "Background work",
-            backgroundSetupMessage = "Set Disable background Apps -> BYD Collector = OFF",
-            backgroundSetupBody = "Set OFF for the main BYD Collector app.\nThis setting is optional for the BYD Collector UI component.\n\nCheck the main app's setting after every install or update so DiLink does not stop background collection.",
-            backgroundSetupOpen = "Open settings",
-            backgroundSetupDismiss = "Got it",
+            backgroundSetup = BackgroundSetupStrings(
+                title = "Background work",
+                message = "Set Disable background Apps -> BYD Collector = OFF",
+                body = "Set OFF for the main BYD Collector app.\nThis setting is optional for the BYD Collector UI component.\n\nCheck the main app's setting after every install or update so DiLink does not stop background collection.",
+                supportTitle = "BYD Collector is a free, open-source project.",
+                supportBody = "You can voluntarily support its development and improvement by card transfer, monobank or PayPal.",
+                supportAction = "💙 Support the project",
+                open = "Open",
+                dismiss = "Got it",
+            ),
             status = "Status",
             activeChannels = "Active channels",
             database = "Database",

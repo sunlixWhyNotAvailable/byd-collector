@@ -17,6 +17,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -70,6 +71,7 @@ class RuntimeLauncherActivity : ComponentActivity() {
         model = ViewModelProvider(this)[RuntimeAccessModel::class.java]
         if (!model.initialized) model.reset(request(intent))
         setContent {
+            var showSupport by rememberSaveable { mutableStateOf(false) }
             LaunchedEffect(model.revision, resumed, focused) { continueAccess() }
             val dark = RuntimeUiAppearance.dark(this)
             BydCollectorTheme(dark) {
@@ -91,12 +93,16 @@ class RuntimeLauncherActivity : ComponentActivity() {
                             onClose = ::finishAndRemoveTask
                         )
                     }
-                    if (model.backgroundVisible) {
+                    if (model.backgroundVisible && !showSupport) {
                         BackgroundAppsSetupPrompt(strings(launcherLanguage()),
+                            onSupport = { showSupport = true },
                             onOpenSettings = ::openBackgroundSettings, onDismiss = ::completeBackground)
                     }
+                    if (showSupport) {
+                        SupportDialog(LocalBydPalette.current, launcherLanguage(), onClose = { showSupport = false })
+                    }
                 }
-                BackHandler(enabled = model.flow.inFlight) {
+                BackHandler(enabled = model.flow.inFlight && !showSupport) {
                     if (model.backgroundVisible) completeBackground()
                 }
             }
