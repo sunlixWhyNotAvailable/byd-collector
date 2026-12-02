@@ -1388,7 +1388,15 @@ class CollectorService : Service() {
         }
     }
 
-    private fun drainBusinessPage(maintenanceDrain: Boolean = false): Boolean = synchronized(businessDrainLock) {
+    private fun drainBusinessPage(maintenanceDrain: Boolean = false): Boolean {
+        drainBusinessPageLocked(maintenanceDrain, null)?.let { return it }
+        // No business-owner lock or database lease is held across the bounded Binder wait.
+        val status = businessTimerHelper.callbackSpoolStatus(CollectorHelperProtocol.STREAM_MAIN)
+        return drainBusinessPageLocked(maintenanceDrain, status) ?: false
+    }
+
+    private fun drainBusinessPageLocked(maintenanceDrain: Boolean,
+        timerStatus: com.bydcollector.collector.data.direct.CallbackSpoolStatus?): Boolean? = synchronized(businessDrainLock) {
         checkBusinessOwner()
         val application = applicationContext as BydCollectorApplication
         val selectedStore = store
@@ -1457,7 +1465,7 @@ class CollectorService : Service() {
                 }
                 // Service metadata only: never a periodic vehicle GET. Earlier callback records
                 // must reach Main before a timer is allowed to extend their value.
-                val status = businessTimerHelper.callbackSpoolStatus(CollectorHelperProtocol.STREAM_MAIN)
+                val status = timerStatus ?: return@synchronized null
                 if (status.ok && (status.capturePending || status.readyBatches > 0)) {
                     businessStatusRetry.awaitProgress(SystemClock.elapsedRealtime())
                     scheduleBusinessTimer(true)
@@ -4244,6 +4252,7 @@ class CollectorService : Service() {
 
     private fun drainArchiveCallbacks(helper: DirectVehicleHelperClient, operation: DbMaintenanceOperation, stream: Int) {
         val status = helper.callbackSpoolStatus(stream)
+        check(status.ok) { "Archive callback status unavailable: status=${status.status}; ${status.error}" }
         var remaining = status.takeIf { it.ok && it.liveRetainedBytes == 0L }?.readyBatches?.toLong()
         val drain = callbackDrain(helper, stream)
         while (true) {
@@ -4281,7 +4290,8 @@ class CollectorService : Service() {
             }
             val callbackBacklog = helper.callbackSpoolStatus(CollectorHelperProtocol.STREAM_SECONDARY)
             check(callbackBacklog.ok && callbackBacklog.readyBatches == 0 && callbackBacklog.liveRetainedBytes == 0L) {
-                "Secondary archive blocked by callback backlog or unavailable status; Start secondary collection first"
+                "Secondary archive blocked by callback backlog or unavailable status: " +
+                    "status=${callbackBacklog.status}; ${callbackBacklog.error}; Start secondary collection first"
             }
             return
         }

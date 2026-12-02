@@ -4,6 +4,8 @@ import com.bydcollector.collector.data.local.PollReading
 import com.bydcollector.collector.data.normalized.NormalizedSourceInput
 import com.bydcollector.collector.data.normalized.NormalizedSourceKind
 import com.bydcollector.collector.data.normalized.NormalizedSourceStamp
+import com.bydcollector.collector.data.normalized.normalizedCallbackSourceStamp
+import com.bydcollector.collector.direct.CollectorHelperProtocol
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -12,27 +14,35 @@ import kotlin.test.assertNull
 
 class BusinessInputReducerTest {
     @Test fun globalFailureInvalidatesObservedOptionalSourcesWithoutInventingAbsentOnes() {
+        val helperGeneration = "generation"
+        val stream = CollectorHelperProtocol.STREAM_MAIN
+        val sourceEpoch = 1L
         val optional = "charging_1009_89128973_5"
         val all = mapOf("charging_charge_battery_volt" to "400", "charging_charge_current" to "50",
             "bodywork_power_level" to "2", "charging_1009_876609586_5" to "1", optional to "0")
-        fun value(key: String, raw: String) = input("boot", 20, 2).let {
-            it.copy(reading = PollReading(key, raw, raw), stamp = it.stamp.copy(sourceEpoch = 1, elapsedMs = 20_000))
-        }
+        fun value(key: String, raw: String) = NormalizedSourceInput(PollReading(key, raw, raw),
+            normalizedCallbackSourceStamp("boot", helperGeneration, stream, 1, 20,
+                1_790_000_000_000, 20_000, sourceEpoch), null)
         val required = (all - optional).mapValues { (key, raw) -> value(key, raw) }
         fun available(input: NormalizedSourceInput) = BusinessInputContinuity(BusinessContinuityState.AVAILABLE,
-            input.stamp, "callback", input.stamp.identity, input.stamp.sequence, true, "callback_value")
+            input.stamp, "callback", input.stamp.identity, input.stamp.sequence, true, "callback_value",
+            helperGeneration = helperGeneration, stream = stream, sourceEpoch = sourceEpoch)
         val states = required.mapValues { available(it.value) }.toMutableMap()
         val ref = BusinessInputRef(1, BusinessInputKind.GET, null, emptyList(), "failed", "boot", "generation",
             10, null, 1_790_000_000_000, 15_000, null, null, BusinessInputOrigin.REPLAY, false, "failed", "io", "failed GET")
         val failure = BusinessInputDelta(ref)
         assertTrue(BusinessInputProjection.incoming(failure).isEmpty())
         states[optional] = available(value(optional, "0")).copy(state = BusinessContinuityState.LOST,
-            stamp = input("boot", 10, 2).stamp.copy(elapsedMs = 15_000), seedValid = false, reason = "helper_lost")
+            stamp = value(optional, "0").stamp.copy(sequence = 10, elapsedMs = 15_000), seedValid = false, reason = "helper_lost")
         val timer = BusinessInputDelta(ref.copy(kind = BusinessInputKind.TIMER, id = 30, ok = true,
-            acquiredElapsedMs = 60_000))
+            acquiredElapsedMs = 60_000, origin = BusinessInputOrigin.TIMER, quality = "timer",
+            errorCategory = null, errorMessage = null),
+            timerProof = BusinessInputSourceProof("boot", helperGeneration, stream, sourceEpoch, 60_000))
         fun proof(inputs: Map<String, NormalizedSourceInput>) =
             com.bydcollector.collector.data.energy.EnergyTelemetryProjection.intervalContinuity(inputs, states, timer)
         assertEquals(20_000L, proof(required)?.previousValidSinceMs)
+        assertNull(com.bydcollector.collector.data.energy.EnergyTelemetryProjection.intervalContinuity(
+            required, states, timer.copy(timerProof = null))?.previousValidSinceMs)
 
         val knownOptional = value(optional, "0").let { it.copy(stamp = it.stamp.copy(elapsedMs = 10_000, sequence = 1)) }
         val failed = BusinessInputReducer.merge(mapOf(optional to knownOptional),

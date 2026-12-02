@@ -25,6 +25,11 @@ import com.bydcollector.collector.telegram.TelegramHelperProtocol
 import com.bydcollector.collector.telegram.TelegramSendMessage
 import com.bydcollector.collector.util.diagnosticDetail
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 //wraps the helper binder so autoservice calls stay behind one read-only app-facing interface
 class DirectVehicleHelperClient : DirectVehicleHelper {
@@ -781,9 +786,51 @@ class DirectVehicleHelperClient : DirectVehicleHelper {
         }
     }
 
-    fun callbackSpoolStatus(stream: Int): CallbackSpoolStatus = synchronized(lock) {
+    fun callbackSpoolStatus(stream: Int): CallbackSpoolStatus {
         val owner = DirectStreamController.credentials(stream)
-            ?: return@synchronized CallbackSpoolStatus(CollectorHelperProtocol.STATUS_STALE_TOKEN, error = "Callback stream is not claimed")
+            ?: return CallbackSpoolStatus(CollectorHelperProtocol.STATUS_STALE_TOKEN, error = "Callback stream is not claimed")
+        val request = synchronized(callbackStatusRequests) {
+            callbackStatusRequests[stream]?.takeUnless { it.task.isDone } ?: run {
+                val task = FutureTask { readCallbackSpoolStatus(stream, owner) }
+                CallbackStatusRequest(owner, task, System.nanoTime()).also { next ->
+                    callbackStatusRequests[stream] = next
+                    try {
+                        callbackStatusExecutor.execute(task)
+                    } catch (error: Exception) {
+                        callbackStatusRequests.remove(stream)
+                        return CallbackSpoolStatus(STATUS_CLIENT_ERROR, error = error.diagnosticDetail("callback status worker start"))
+                    }
+                }
+            }
+        }
+        if (request.owner != owner) return CallbackSpoolStatus(CollectorHelperProtocol.STATUS_STALE_TOKEN,
+            error = "Callback status request belongs to a previous stream owner; awaiting its termination")
+        try {
+            request.timeout?.let { return CallbackSpoolStatus(STATUS_CALLBACK_STATUS_TIMEOUT,
+                error = it.diagnosticDetail("callback status stream=$stream; original request still in flight")) }
+            val remaining = (TimeUnit.MILLISECONDS.toNanos(CALLBACK_STATUS_TIMEOUT_MS) -
+                (System.nanoTime() - request.startedNanos)).coerceAtLeast(0L)
+            val result = request.task.get(remaining, TimeUnit.NANOSECONDS)
+            if (System.nanoTime() - request.startedNanos >= TimeUnit.MILLISECONDS.toNanos(CALLBACK_STATUS_TIMEOUT_MS))
+                throw TimeoutException("Callback status reply arrived after its deadline")
+            if (request.timeout != null) return CallbackSpoolStatus(STATUS_CALLBACK_STATUS_TIMEOUT,
+                error = request.timeout!!.diagnosticDetail("callback status stream=$stream; expired reply discarded"))
+            if (DirectStreamController.credentials(stream) != owner)
+                return CallbackSpoolStatus(CollectorHelperProtocol.STATUS_STALE_TOKEN,
+                    error = "Callback stream owner changed while reading status; reply discarded")
+            return result
+        } catch (error: TimeoutException) {
+            // Binder is not interruptible: retain this slot instead of spawning replacement calls.
+            request.timeout = error
+            return CallbackSpoolStatus(STATUS_CALLBACK_STATUS_TIMEOUT,
+                error = error.diagnosticDetail("callback status stream=$stream exceeded ${CALLBACK_STATUS_TIMEOUT_MS}ms"))
+        } catch (error: ExecutionException) {
+            return CallbackSpoolStatus(STATUS_CLIENT_ERROR,
+                error = (error.cause ?: error).diagnosticDetail("callback status worker"))
+        }
+    }
+
+    private fun readCallbackSpoolStatus(stream: Int, owner: DirectStreamCredentials): CallbackSpoolStatus = synchronized(lock) {
         val binder = ensureBinder()
             ?: return@synchronized CallbackSpoolStatus(STATUS_NO_BINDER, error = "helper binder unavailable")
         val data = Parcel.obtain(); val reply = Parcel.obtain()
@@ -1371,6 +1418,17 @@ class DirectVehicleHelperClient : DirectVehicleHelper {
     }
 
     companion object {
+        private class CallbackStatusRequest(val owner: DirectStreamCredentials,
+            val task: FutureTask<CallbackSpoolStatus>, val startedNanos: Long) {
+            @Volatile var timeout: TimeoutException? = null
+        }
+        private val callbackStatusRequests = mutableMapOf<Int, CallbackStatusRequest>()
+        private val callbackStatusExecutor = Executors.newFixedThreadPool(2) { task ->
+            Thread(task, "byd-callback-status").apply { isDaemon = true }
+        }
+        private const val CALLBACK_STATUS_TIMEOUT_MS = 1_000L
+        private const val STATUS_CALLBACK_STATUS_TIMEOUT = -905
+
         internal fun ownerFromPing(status: Int, protocol: Int, mode: Int, stopOnly: Boolean): DirectHelperOwnerMode? {
             val supported = if (stopOnly) {
                 protocol in CollectorHelperProtocol.MIN_STOP_PROTOCOL_VERSION..CollectorHelperProtocol.PROTOCOL_VERSION
