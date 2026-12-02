@@ -1,5 +1,7 @@
 package com.bydcollector.collector.direct;
 
+import com.bydcollector.collector.util.DurableFiles;
+
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -48,9 +50,9 @@ public final class CallbackSpool implements AutoCloseable {
     static CallbackSpool openForTest(File directory, long maxBytes) { return open(directory, maxBytes, LOSS_RESERVE_BYTES); }
 
     private static CallbackSpool open(File directory, long maxBytes, long ordinaryReserveBytes) {
-        if (directory == null || (!directory.isDirectory() && !directory.mkdirs())) {
-            throw new IllegalStateException("cannot create callback spool directory: " + directory);
-        }
+        if (directory == null) throw new IllegalArgumentException("callback spool directory required");
+        try { DurableFiles.ensureDirectory(directory); }
+        catch (IOException error) { throw new IllegalStateException("cannot create durable callback spool directory: " + directory, error); }
         if (maxBytes <= LOSS_RESERVE_BYTES) throw new IllegalArgumentException("callback spool quota too small");
         CallbackSpool result = new CallbackSpool(directory, maxBytes, ordinaryReserveBytes);
         synchronized (result.persistenceLock) {
@@ -104,14 +106,22 @@ public final class CallbackSpool implements AutoCloseable {
             String digest = TelemetryCallbackBatch.digest(bytes);
             File existing = findIdentity(identityDigest(batch.identity()));
             if (existing != null) {
+                boolean duplicate = false;
                 try {
                     Descriptor current = descriptor(existing);
-                    if (current.length == bytes.length && current.sha256.equals(digest)) return AppendResult.DUPLICATE;
-                    preserveBad(existing);
-                    mergeLoss(batch.recordCount, batch.firstCaptureWallMs, batch.lastCaptureWallMs, "identity_conflict");
+                    duplicate = current.length == bytes.length && current.sha256.equals(digest);
+                    if (!duplicate) {
+                        preserveBad(existing);
+                        mergeLoss(batch.recordCount, batch.firstCaptureWallMs, batch.lastCaptureWallMs, "identity_conflict");
+                    }
                 } catch (Exception error) {
                     preserveBad(existing);
                     mergeLoss(batch.recordCount, batch.firstCaptureWallMs, batch.lastCaptureWallMs, "corruption");
+                }
+                if (duplicate) {
+                    try { DurableFiles.syncFile(existing); DurableFiles.syncDirectory(directory); }
+                    catch (IOException error) { throw new IllegalStateException("Cannot confirm existing callback batch durability", error); }
+                    return AppendResult.DUPLICATE;
                 }
             }
             long order = rootState.nextCallbackOrder();
@@ -132,6 +142,7 @@ public final class CallbackSpool implements AutoCloseable {
                 writeDurably(temporary, bytes);
                 rootState.noteFile(temporary);
                 Files.move(temporary.toPath(), ready.toPath(), StandardCopyOption.ATOMIC_MOVE);
+                DurableFiles.syncDirectory(directory);
                 rootState.noteRename(temporary, ready);
                 rootState.advanceCallbackOrder(order);
                 return AppendResult.SUCCESS;
@@ -140,7 +151,8 @@ public final class CallbackSpool implements AutoCloseable {
                 catch (RuntimeException preserveError) { error.addSuppressed(preserveError); rootState.invalidate(); }
                 rootState.invalidate();
                 mergeLoss(batch.recordCount, batch.firstCaptureWallMs, batch.lastCaptureWallMs, "io");
-                persistLostBoundary(batch, "io", error);
+                if (!useLossReserve) persistLostBoundary(batch, "io", error);
+                else throw new IllegalStateException("Cannot persist reserved callback loss boundary", error);
                 return AppendResult.REJECTED;
             }
         }
@@ -229,45 +241,86 @@ public final class CallbackSpool implements AutoCloseable {
     }
 
     public int quarantine(Descriptor descriptor, String reason) {
-        if (reason == null || reason.isEmpty() || reason.length() > 512) throw new IllegalArgumentException("invalid callback quarantine reason");
         synchronized (persistenceLock) {
             ensureOpen();
             rootState.ensureFresh();
-            File file = exact(descriptor);
-            if (!file.isFile()) return 0;
-            validate(file, descriptor);
-            int count = 1; long first = System.currentTimeMillis(); long last = first;
-            TelemetryCallbackBatch decoded = null;
+            File source = exact(descriptor);
+            File evidence = new File(source.getPath() + BAD);
             try {
-                decoded = TelemetryCallbackBatch.decode(readBytes(file, TelemetryCallbackBatch.MAX_BYTES));
-                count = decoded.recordCount; first = decoded.firstCaptureWallMs; last = decoded.lastCaptureWallMs;
-            } catch (Exception ignored) { }
-            preserveBad(file);
-            mergeLoss(count, first, last, "consumer_rejected");
-            if (decoded != null) persistLostBoundary(decoded, "consumer_rejected", null);
-            return 1;
+                if (source.isFile()) validate(source, descriptor);
+                else if (!evidence.isFile()) return 0;
+                byte[] bytes = readBytes(source.isFile() ? source : evidence, TelemetryCallbackBatch.MAX_BYTES);
+                if (bytes.length != descriptor.length || !TelemetryCallbackBatch.digest(bytes).equals(descriptor.sha256))
+                    throw new IOException("Quarantine retry payload differs from requested batch");
+                TelemetryCallbackBatch batch = TelemetryCallbackBatch.decode(bytes);
+                preserveRejected(evidence, source, bytes, batch, reason);
+                return 1;
+            } catch (Exception error) {
+                rootState.invalidate();
+                throw new IllegalStateException("Cannot durably quarantine callback batch " + descriptor.identity, error);
+            }
         }
     }
 
-    void quarantineMemory(byte[] bytes, TelemetryCallbackBatch batch) {
+    void quarantineMemory(byte[] bytes, TelemetryCallbackBatch batch, String reason) {
         synchronized (persistenceLock) {
             ensureOpen();
             rootState.ensureFresh();
-            File evidence = new File(directory,
-                fileStem(rootState.nextCallbackOrder(), batch, TelemetryCallbackBatch.digest(bytes)) + BAD);
-            try {
-                if (!evidence.exists() && rootState.footprintBytes() <= maxBytes - ordinaryReserveBytes - bytes.length) {
-                    writeDurably(evidence, bytes);
-                    rootState.noteFile(evidence);
-                }
-            }
-            catch (IOException error) {
+            File evidence = new File(directory, "rejected_" + identityDigest(batch.identity()) + "_" +
+                TelemetryCallbackBatch.digest(bytes) + BAD);
+            try { preserveRejected(evidence, null, bytes, batch, reason); }
+            catch (Exception error) {
                 rootState.invalidate();
-                throw new IllegalStateException("cannot preserve rejected callback memory batch", error);
+                throw new IllegalStateException("Cannot preserve rejected callback memory batch; live source retained", error);
             }
-            mergeLoss(batch.recordCount, batch.firstCaptureWallMs, batch.lastCaptureWallMs, "consumer_rejected");
-            persistLostBoundary(batch, "consumer_rejected", null);
         }
+    }
+
+    private void preserveRejected(File evidence, File source, byte[] bytes, TelemetryCallbackBatch batch, String reason) throws Exception {
+        if (reason == null || reason.isEmpty() || reason.length() > 512) throw new IllegalArgumentException("invalid callback quarantine reason");
+        String digest = TelemetryCallbackBatch.digest(bytes);
+        File metadata = new File(directory, "quarantine_" + identityDigest(batch.identity()) + "_" + digest + ".json");
+        org.json.JSONObject record;
+        if (metadata.isFile()) {
+            record = new org.json.JSONObject(new String(readBytes(metadata, 8192), java.nio.charset.StandardCharsets.UTF_8));
+            if (!batch.identity().equals(record.getString("identity")) || !digest.equals(record.getString("sha256")))
+                throw new IOException("Quarantine metadata identity differs");
+        } else {
+            String masked = new com.bydcollector.collector.diagnostics.DiagnosticShareSanitizer().sanitizeText(reason);
+            if (masked.length() > 512) masked = masked.substring(0, 490) + " [TRUNCATED]";
+            record = new org.json.JSONObject().put("schema", 1).put("identity", batch.identity())
+                .put("stream", batch.stream).put("generation", batch.helperGeneration).put("epoch", batch.epoch)
+                .put("sha256", digest).put("bytes", bytes.length).put("raw_file", evidence.getName())
+                .put("reason", masked).put("complete", false);
+        }
+        byte[] details = record.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        long additional = (metadata.exists() ? 0L : details.length + 32L) +
+            (evidence.exists() || source != null ? 0L : bytes.length);
+        if (rootState.footprintBytes() > maxBytes - ordinaryReserveBytes - additional)
+            throw new IOException("Quarantine capacity exceeded; source retained");
+        if (!metadata.exists()) {
+            DurableFiles.write(metadata, details);
+            rootState.noteFile(metadata);
+        }
+        if (evidence.exists()) {
+            if (!Arrays.equals(bytes, readBytes(evidence, TelemetryCallbackBatch.MAX_BYTES)))
+                throw new IOException("Quarantine evidence conflict");
+            DurableFiles.syncFile(evidence);
+            DurableFiles.syncDirectory(directory);
+        } else if (source != null) {
+            DurableFiles.syncFile(source);
+            DurableFiles.move(source, evidence);
+            rootState.noteRename(source, evidence);
+        } else {
+            DurableFiles.write(evidence, bytes);
+            rootState.noteFile(evidence);
+        }
+        if (record.optBoolean("complete")) return;
+        // The boundary is itself idempotent by batch identity and digest.
+        persistLostBoundary(batch, "consumer_rejected", null);
+        mergeLoss(batch.recordCount, batch.firstCaptureWallMs, batch.lastCaptureWallMs, "consumer_rejected");
+        DurableFiles.write(metadata, record.put("complete", true).toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        rootState.noteFile(metadata);
     }
 
     public Status status() {

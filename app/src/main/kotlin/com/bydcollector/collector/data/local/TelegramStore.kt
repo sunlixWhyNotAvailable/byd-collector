@@ -1349,19 +1349,12 @@ class TelegramStore(
                 try {
                     val original = checkNotNull(raw)
                     val directory = java.io.File(databaseFile().parentFile, "telegram-state-recovery")
-                    check(directory.isDirectory || directory.mkdirs()) { "Cannot retain Telegram detector-state evidence" }
+                    com.bydcollector.collector.util.DurableFiles.ensureDirectory(directory)
                     val evidence = java.io.File(directory,
                         "${com.bydcollector.collector.diagnostics.diagnosticSha256(original)}.json")
-                    val atomic = android.util.AtomicFile(evidence)
-                    val output = atomic.startWrite()
-                    try {
-                        output.write(org.json.JSONObject().put("state", original)
+                    com.bydcollector.collector.util.DurableFiles.write(evidence,
+                        org.json.JSONObject().put("state", original)
                             .put("error", error.stackTraceToString()).toString().toByteArray(Charsets.UTF_8))
-                        atomic.finishWrite(output)
-                    } catch (saveError: Exception) {
-                        try { atomic.failWrite(output) } catch (cleanup: Exception) { saveError.addSuppressed(cleanup) }
-                        throw saveError
-                    }
                     val recovered = TelegramEventState.recoverJson(original)
                     saveTelegramRuntimeState(db, recovered.toJson(), clockMs())
                     recovery = error to evidence.name

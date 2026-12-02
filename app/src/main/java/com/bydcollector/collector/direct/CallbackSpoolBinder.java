@@ -328,7 +328,7 @@ public final class CallbackSpoolBinder implements AutoCloseable {
                 if (isLive(stream, descriptor)) {
                     LiveRecord record = live[stream].peekFirst();
                     TelemetryCallbackBatch batch = TelemetryCallbackBatch.decode(record.bytes);
-                    spool.quarantineMemory(record.bytes, batch);
+                    spool.quarantineMemory(record.bytes, batch, reason);
                     live[stream].removeFirst();
                     retainedLiveBytes.addAndGet(stream, -record.bytes.length);
                     affected = 1;
@@ -388,8 +388,7 @@ public final class CallbackSpoolBinder implements AutoCloseable {
     }
 
     private static String errorText(Exception error) {
-        String value = error.getClass().getSimpleName() + ": " + String.valueOf(error.getMessage());
-        return value.length() <= 512 ? value : value.substring(0, 512);
+        return com.bydcollector.collector.util.OperationalEventDispatcherKt.diagnosticDetail(error, "stage=callback_spool");
     }
 
     private boolean isLive(int stream, CallbackSpool.Descriptor descriptor) {

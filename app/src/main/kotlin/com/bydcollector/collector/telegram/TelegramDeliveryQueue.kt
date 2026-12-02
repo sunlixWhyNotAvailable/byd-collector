@@ -50,6 +50,20 @@ internal class TelegramDeliveryQueue(
     private var lastWait: String? = null
     private var inFlight: TelegramDeliveryAttempt? = null
     private var nextAttemptToken = 1L
+    private var credentialRetryAt: Long? = null
+
+    // Local credential access is not an HTTP attempt. Keep the outbox/attempt intact.
+    private fun availableCredentials(): TelegramDeliveryCredentials? {
+        credentialRetryAt?.let { if (it > nowMs()) return null }
+        return try {
+            credentials().also { credentialRetryAt = null }
+        } catch (error: com.bydcollector.collector.security.SecretAccessException) {
+            credentialRetryAt = deadlineAfter(nowMs(), retryPolicy.delayForFailure(1))
+            try { record("credentials_unavailable", null, error.diagnostic) }
+            catch (logging: Exception) { error.addSuppressed(logging) }
+            null
+        }
+    }
     // A drain spans consecutive executor ticks while due work remains. A success
     // later in that drain must not continually re-arm its earlier failed rows.
     private val attemptedInDrain = mutableSetOf<Long>()
@@ -62,6 +76,7 @@ internal class TelegramDeliveryQueue(
 
     @Synchronized
     fun resetSession() {
+        credentialRetryAt = null
         attemptedInDrain.clear()
         lastWait = null
     }
@@ -82,7 +97,7 @@ internal class TelegramDeliveryQueue(
                 "Unsettled Telegram delivery lost its protected outbox row"
             }
         }
-        val config = credentials()
+        val config = availableCredentials() ?: return null
         return TelegramDeliveryAttempt(
             token = allocateAttemptToken(),
             entry = entry,
@@ -100,7 +115,7 @@ internal class TelegramDeliveryQueue(
         val persisted = checkNotNull(attempt.persisted) { "Attempt is not persisted" }
         check(!persisted.localSettled) { "A settled Telegram attempt cannot be submitted" }
         val entry = checkNotNull(attempt.entry) { "Unsettled Telegram attempt has no outbox row" }
-        val config = credentials()
+        val config = availableCredentials() ?: return TelegramPreparedAttemptAction.WAIT
         val request = TelegramSendMessage(config.token, config.chatId, entry.payload)
         if (request != attempt.request ||
             TelegramHelperProtocol.requestDigest(attempt.request) != persisted.requestDigest ||
@@ -158,7 +173,7 @@ internal class TelegramDeliveryQueue(
     ): TelegramDeliveryAttempt? {
         if (inFlight != null || !deliveryLaneAvailable()) return null
         restorePersistedAttempt("recovery:$trigger")?.let { return it }
-        val config = credentials()
+        val config = availableCredentials() ?: return null
         if (!canDeliver(config)) {
             finishDrain(null)
             return null
@@ -228,7 +243,7 @@ internal class TelegramDeliveryQueue(
     fun beginRecovery(trigger: String): TelegramDeliveryAttempt? {
         if (inFlight != null || !deliveryLaneAvailable()) return null
         if (store.activeTelegramDeliveryAttempt() != null) return null
-        if (!canDeliver(credentials())) {
+        if (!canDeliver(availableCredentials() ?: return null)) {
             finishDrain(null)
             return null
         }
@@ -322,10 +337,11 @@ internal class TelegramDeliveryQueue(
 
     @Synchronized
     fun pendingDeadline(): Long? {
+        credentialRetryAt?.let { if (it > nowMs()) return it }
         // Completion posts the next owner callback. Returning an immediate deadline here while HTTP
         // is active would make the local executor spin on a lane that cannot yet make progress.
         if (inFlight != null || store.activeTelegramDeliveryAttempt() != null || !deliveryLaneAvailable()) return null
-        val config = credentials()
+        val config = availableCredentials() ?: return credentialRetryAt
         if (!canDeliver(config)) return null
         val localAt = store.nextTelegramAttemptAtMs() ?: return null
         return maxOf(localAt, store.telegramServerNotBefore(botScope(config.token)))
@@ -432,7 +448,7 @@ internal class TelegramDeliveryQueue(
                 }
             }
             onDurablySettled()
-            if (result is TelegramSendResult.Success && canDeliver(credentials())) {
+            if (result is TelegramSendResult.Success) {
                 runCatching { expediteNetworkFailures("connection_test") }
             }
         } finally {
@@ -463,7 +479,7 @@ internal class TelegramDeliveryQueue(
     }
 
     private fun expediteNetworkFailures(trigger: String) {
-        if (!canDeliver(credentials())) return
+        if (!canDeliver(availableCredentials() ?: return)) return
         val count = store.expediteNetworkRetries(nowMs(), attemptedInDrain)
         if (count > 0) {
             lastWait = null

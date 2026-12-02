@@ -152,7 +152,8 @@ class CallbackBatchDrainCoordinator(
                         runCatching(onPendingBatchCompleted)
                     }
                     is CallbackImportResult.Rejected -> {
-                        val action = quarantine(descriptor, imported.reason.take(512))
+                        val reason = com.bydcollector.collector.diagnostics.DiagnosticShareSanitizer().sanitizeText(imported.reason)
+                        val action = quarantine(descriptor, if (reason.length <= 512) reason else reason.take(490) + " [TRUNCATED]")
                         if (!action.ok || action.affected != 1) {
                             return result(
                                 drained = false,

@@ -153,7 +153,7 @@ class RuntimeEndpointProvider : ContentProvider() {
                 }
                 "preferences" -> RuntimePreferences.snapshot(RuntimePreferences.get(ctx))
                 "preferences.edit" -> RuntimePreferences.editOwner(ctx, RuntimePreferences.get(ctx), requireNotNull(extras))
-                "secret.read", "secret.write", "secret.clear" -> {
+                "secret.read", "secret.write", "secret.clear", "secret.contains" -> {
                     val name = extras.getString("name")
                     require(name in setOf(CollectorSettings.SECRET_MQTT_USERNAME, CollectorSettings.SECRET_MQTT_PASSWORD,
                         CollectorSettings.SECRET_INFLUX_USERNAME, CollectorSettings.SECRET_INFLUX_PASSWORD,
@@ -161,8 +161,9 @@ class RuntimeEndpointProvider : ContentProvider() {
                     val secretName = requireNotNull(name)
                     val store = KeystoreSecretStore(ctx)
                     Bundle().apply {
-                        when (method) {
+                        try { when (method) {
                             "secret.read" -> putString("value", store.read(secretName))
+                            "secret.contains" -> putBoolean("present", store.contains(secretName))
                             "secret.clear" -> putBoolean("ok", RuntimeJobsService.withMqttConfigurationEdit(ctx, setOf(secretName)) {
                                 store.clear(secretName)
                             })
@@ -173,6 +174,9 @@ class RuntimeEndpointProvider : ContentProvider() {
                                     store.write(secretName, value)
                                 })
                             }
+                        } } catch (error: com.bydcollector.collector.security.SecretAccessException) {
+                            putString("secretErrorType", error.originalType)
+                            putString("secretErrorDetail", error.diagnostic)
                         }
                     }
                 }

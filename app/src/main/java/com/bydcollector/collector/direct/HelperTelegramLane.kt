@@ -1,6 +1,6 @@
 package com.bydcollector.collector.direct
 
-import android.util.AtomicFile
+import com.bydcollector.collector.util.DurableFiles
 import com.bydcollector.collector.telegram.TelegramHelperAttemptKey
 import com.bydcollector.collector.telegram.TelegramHelperAmbiguity
 import com.bydcollector.collector.telegram.TelegramHelperOutcome
@@ -14,7 +14,6 @@ import com.bydcollector.collector.telegram.TelegramHttpClient
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
@@ -73,7 +72,7 @@ class HelperTelegramLane @JvmOverloads constructor(
         return synchronized(lock) {
             val previous = queryLocked(key)
             if (previous.state != TelegramHelperState.ABSENT) return previous
-            check(!retiredFile(key.ownerId).exists()) { "Telegram owner is retired after reconciliation" }
+            check(!DurableFiles.exists(retiredFile(key.ownerId))) { "Telegram owner is retired after reconciliation" }
             check(!stopping && !closed) { "Telegram helper is stopping" }
             check(activeByOwner.isEmpty() && pendingResults.isEmpty()) { "Telegram helper already has an unsettled attempt" }
             val ledger = readLedger(key.ownerId)
@@ -95,7 +94,7 @@ class HelperTelegramLane @JvmOverloads constructor(
     }
 
     fun telegramQuery(key: TelegramHelperAttemptKey): TelegramHelperOutcome = synchronized(lock) {
-        if (retiredFile(key.ownerId).exists()) telegramReconcile(key) else queryLocked(key)
+        if (DurableFiles.exists(retiredFile(key.ownerId))) telegramReconcile(key) else queryLocked(key)
     }
 
     /** Resolves the actual owner under the HTTP lock before allowing a new owner. */
@@ -103,9 +102,9 @@ class HelperTelegramLane @JvmOverloads constructor(
         activeByOwner[key.ownerId]?.let { active ->
             return@synchronized TelegramHelperOutcome(TelegramHelperState.RUNNING, actualKey = active)
         }
-        val retired = AtomicFile(retiredFile(key.ownerId))
-        if (retired.baseFile.exists()) {
-            return@synchronized retired.openRead().use {
+        val retired = retiredFile(key.ownerId)
+        if (DurableFiles.exists(retired)) {
+            return@synchronized DurableFiles.openRead(retired).use {
                 TelegramHelperProtocol.decodeRecovery(String(readBounded(it), StandardCharsets.UTF_8))
             }.also {
                 check(it.ownerRetired && it.actualKey?.ownerId?.let { owner -> owner == key.ownerId } != false) {
@@ -133,17 +132,10 @@ class HelperTelegramLane @JvmOverloads constructor(
                 diagnostic = diagnostic ?: "Telegram owner retired with no known HTTP result",
                 actualKey = actual?.key, ownerRetired = true)
         }
-        check(ledgerDirectory.isDirectory || ledgerDirectory.mkdirs()) { "Cannot create Telegram ledger directory" }
+        DurableFiles.ensureDirectory(ledgerDirectory)
         val payload = TelegramHelperProtocol.encodeRecovery(outcome).toByteArray(StandardCharsets.UTF_8)
         require(payload.size <= MAX_LEDGER_BYTES) { "Retired Telegram evidence exceeds its size limit" }
-        val output = retired.startWrite()
-        try {
-            output.write(payload)
-            retired.finishWrite(output)
-        } catch (error: Throwable) {
-            try { retired.failWrite(output) } catch (cleanup: Throwable) { error.addSuppressed(cleanup) }
-            throw error
-        }
+        DurableFiles.write(retired, payload)
         pendingResults.remove(key.ownerId)
         workerFailures.remove(key.ownerId)
         lastPersistAttemptNs.remove(key.ownerId)
@@ -184,24 +176,17 @@ class HelperTelegramLane @JvmOverloads constructor(
 
     private fun preserveRecoveryEvidence(key: TelegramHelperAttemptKey, diagnostic: String) {
         val evidence = File(ledgerDirectory, "recovery-${key.attemptId}")
-        if (!evidence.isDirectory && !evidence.mkdirs()) throw IOException("cannot create Telegram recovery evidence: $evidence")
+        DurableFiles.ensureDirectory(evidence)
         val base = fileFor(key.ownerId)
-        for (source in listOf(base, File(base.path + ".bak"))) {
+        for (source in listOf(base, File(base.path + ".bak"), File(base.path + ".new"))) {
             if (source.exists()) {
                 val target = File(evidence, "${source.name}.${System.nanoTime()}")
-                if (!source.renameTo(target)) throw IOException("cannot preserve Telegram ledger evidence: $source")
+                DurableFiles.move(source, target)
             }
         }
-        val atomic = AtomicFile(File(evidence, "attempt.${System.nanoTime()}.json"))
-        val output = atomic.startWrite()
-        try {
-            output.write(JSONObject().put("key", TelegramHelperProtocol.keyToJson(key))
+        DurableFiles.write(File(evidence, "attempt.${System.nanoTime()}.json"),
+            JSONObject().put("key", TelegramHelperProtocol.keyToJson(key))
                 .put("diagnostic", diagnostic).toString().toByteArray(StandardCharsets.UTF_8))
-            atomic.finishWrite(output)
-        } catch (error: Throwable) {
-            try { atomic.failWrite(output) } catch (cleanup: Throwable) { error.addSuppressed(cleanup) }
-            throw error
-        }
     }
 
     fun telegramAck(key: TelegramHelperAttemptKey): TelegramHelperOutcome = synchronized(lock) {
@@ -404,7 +389,7 @@ class HelperTelegramLane @JvmOverloads constructor(
             return null
         }
         try {
-            val bytes = AtomicFile(file).openRead().use(::readBounded)
+            val bytes = DurableFiles.openRead(file).use(::readBounded)
             val json = JSONObject(decodeUtf8(bytes))
             require(json.getInt("version") == LEDGER_VERSION) { "unsupported Telegram helper ledger version" }
             val storedOwner = UUID.fromString(json.getString("owner_id"))
@@ -444,8 +429,7 @@ class HelperTelegramLane @JvmOverloads constructor(
 
     private fun writeLedger(ledger: Ledger) {
         val directory = ledgerDirectory
-        if (!directory.exists() && !directory.mkdirs()) throw IOException("cannot create Telegram helper ledger directory: $directory")
-        if (!directory.isDirectory) throw IOException("Telegram helper ledger path is not a directory: $directory")
+        DurableFiles.ensureDirectory(directory)
         val latest = ledger.latest
         val payload = JSONObject()
             .put("version", LEDGER_VERSION)
@@ -460,20 +444,9 @@ class HelperTelegramLane @JvmOverloads constructor(
             .toString()
             .toByteArray(StandardCharsets.UTF_8)
         require(payload.size <= MAX_LEDGER_BYTES) { "Telegram helper ledger exceeds size limit" }
-        val atomic = AtomicFile(fileFor(ledger.ownerId))
-        var output: FileOutputStream? = null
         try {
-            output = atomic.startWrite()
-            output.write(payload)
-            atomic.finishWrite(output)
+            DurableFiles.write(fileFor(ledger.ownerId), payload)
         } catch (error: Throwable) {
-            if (output != null) {
-                try {
-                    atomic.failWrite(output)
-                } catch (cleanup: Throwable) {
-                    error.addSuppressed(cleanup)
-                }
-            }
             throw IOException("cannot durably write Telegram helper ledger for owner ${ledger.ownerId}", error)
         }
     }

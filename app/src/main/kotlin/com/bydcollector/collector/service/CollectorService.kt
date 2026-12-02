@@ -4624,8 +4624,8 @@ class CollectorService : Service() {
     private fun maybeActivateTailscaleAfterHaFailure(channel: String) {
         if (HaTailscaleRuntime.current()?.enabled == true) return
         val endpoint = when (channel) {
-            "mqtt" -> settings.mqttConfig().let { HaEndpoint(channel, it.host, it.port) }
-            "influx" -> settings.influxConfig().let { HaEndpoint(channel, it.host, it.port) }
+            "mqtt" -> settings.mqttConfig(includeCredentials = false).let { HaEndpoint(channel, it.host, it.port) }
+            "influx" -> settings.influxConfig(includeCredentials = false).let { HaEndpoint(channel, it.host, it.port) }
             else -> return
         }
         val decision = tailscaleGate.maybeActivate(endpoint)
@@ -5208,7 +5208,7 @@ class CollectorService : Service() {
     }
 
     private fun mqttCategoryStatus(): Map<String, String> {
-        val enabled = settings.mqttConfig().enabledCategories
+        val enabled = settings.mqttConfig(includeCredentials = false).enabledCategories
         return (HaMqttConfig.VISIBLE_CATEGORIES + enabled)
             .sorted()
             .associateWith { category -> if (enabled.contains(category)) "enabled" else "disabled" }
@@ -5304,7 +5304,7 @@ class CollectorService : Service() {
                     errorCategory,
                     isCurrent = { submitted == mqttWorkGeneration.get() && !settings.isUserShutdownRequested() }
                 ) { action() }.also {
-                    localStorageFailure.set(it.category == "mqtt_sqlite_busy" || it.category == "mqtt_storage_error")
+                    localStorageFailure.set(it.category in setOf("mqtt_sqlite_busy", "mqtt_storage_error", "mqtt_credentials_unavailable"))
                 }
             } },
             onSuccess = { result, submittedGeneration ->
@@ -6238,13 +6238,13 @@ class CollectorService : Service() {
         val item = status.itemId?.removeSuffix(".zip.tmp")?.removeSuffix(".zip")?.let { archiveId ->
             status.phase?.let { phase ->
                 ArchiveStorageItemState(archiveId, operationId, phase, status.stepIndex, status.stepCount,
-                    now, now, error = status.error)
+                    now, now, error = status.error, errorDetail = status.errorDetail)
             }
         }
         check(settings.publishArchiveStorageProgress(operationId, status, item)) { "Could not persist archive progress" }
         store.recordEvent("archive_storage_phase", "Archive storage progress",
             "operation_id=$operationId item=${item?.archiveId ?: "none"} phase=${status.phase} " +
-                "step=${status.stepIndex}/${status.stepCount} error=${status.error ?: "none"}")
+                "step=${status.stepIndex}/${status.stepCount} error=${status.error ?: "none"}\n${status.errorDetail.orEmpty()}")
         dashboardStateProvider.invalidateArchiveStorageSnapshot()
         scheduleIntegrationDashboardRefresh()
     }

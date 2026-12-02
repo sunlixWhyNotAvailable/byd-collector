@@ -624,6 +624,28 @@ internal class StorageFormatCutoverCoordinator(
             return detected == sourceFormat && quickCheckFile(archivedDatabase, recoverWal = false)
         }
 
+        /** Archive jobs must retain the original SQLite failure, not report it as an unknown format. */
+        internal fun verifyArchivedDatabaseOrThrow(family: String, databaseFile: File) {
+            check(databaseFile.isFile) { "Archived database is missing: ${databaseFile.name}" }
+            inspectDatabaseFile(databaseFile, recoverWal = false) { db ->
+                val detected = when (family) {
+                    MAIN_FAMILY -> detectMain(db)
+                    DEBUG_FAMILY -> detectDebug(db)
+                    else -> error("Unsupported archive family: $family")
+                }
+                check(detected == StorageFormat.LEGACY_V1 || detected == StorageFormat.COMPACT_V2) {
+                    "Unsupported archived database format: family=$family detected=$detected"
+                }
+                db.rawQuery("PRAGMA quick_check", emptyArray()).use { cursor ->
+                    check(cursor.moveToFirst()) { "SQLite quick_check returned no result" }
+                    do {
+                        val result = cursor.getString(0)
+                        check(result == "ok") { "SQLite quick_check: $result" }
+                    } while (cursor.moveToNext())
+                }
+            }
+        }
+
         internal fun verifyDatabaseQuickCheck(databaseFile: File): Boolean = quickCheckFile(databaseFile)
 
         internal fun checkpointDatabase(databaseFile: File): Boolean = checkpointFile(databaseFile)

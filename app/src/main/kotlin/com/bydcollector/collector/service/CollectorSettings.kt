@@ -684,7 +684,7 @@ class CollectorSettings(
 
     fun telegramBotToken(): String = secretStore.read(SECRET_TELEGRAM_BOT_TOKEN).orEmpty()
 
-    fun isTelegramBotTokenSet(): Boolean = telegramBotToken().isNotEmpty()
+    fun isTelegramBotTokenSet(): Boolean = secretStore.contains(SECRET_TELEGRAM_BOT_TOKEN)
 
     fun setTelegramBotToken(token: String): Boolean = writeSecret(SECRET_TELEGRAM_BOT_TOKEN, token.trim())
 
@@ -1395,14 +1395,15 @@ class CollectorSettings(
         legacyPreferenceKey: String? = null,
         integrationEnabledKey: String? = null
     ): Boolean {
-        val written = if (value.isBlank()) {
-            secretStore.clear(name)
-        } else {
-            secretStore.write(name, value) && secretStore.read(name) == value
+        val written = try {
+            if (value.isBlank()) secretStore.clear(name)
+            else secretStore.write(name, value) && secretStore.read(name) == value
+        } catch (error: com.bydcollector.collector.security.SecretAccessException) {
+            recordEvent("keystore_secret_write_failed", "Credential write deferred; existing data retained", error.diagnostic)
+            false
         }
         val editor = prefs.edit()
-        legacyPreferenceKey?.let(editor::remove)
-        if (!written) integrationEnabledKey?.let { editor.putBoolean(it, false) }
+        if (written) legacyPreferenceKey?.let(editor::remove)
         editor.commit()
         if (!written) {
             recordEvent(
@@ -1418,21 +1419,23 @@ class CollectorSettings(
         if (!prefs.contains(preferenceKey)) return
         val legacyResult = runCatching { prefs.getString(preferenceKey, null) }
         val legacy = legacyResult.getOrNull()
-        val existing = secretStore.read(secretName)
-        val migrated = when {
-            !existing.isNullOrBlank() -> true
-            legacyResult.isFailure -> false
-            legacy.isNullOrBlank() -> true
-            else -> secretStore.write(secretName, legacy) && secretStore.read(secretName) == legacy
+        val migrated = try {
+            val existing = secretStore.read(secretName)
+            when {
+                !existing.isNullOrBlank() -> true
+                legacyResult.isFailure -> false
+                legacy.isNullOrBlank() -> true
+                else -> secretStore.write(secretName, legacy) && secretStore.read(secretName) == legacy
+            }
+        } catch (error: com.bydcollector.collector.security.SecretAccessException) {
+            recordEvent("keystore_secret_migration_failed", "Credential migration deferred; source retained", error.diagnostic)
+            false
         }
-        prefs.edit().apply {
-            remove(preferenceKey)
-            if (!migrated) putBoolean(integrationEnabledKey, false)
-        }.commit()
+        if (migrated) prefs.edit().remove(preferenceKey).commit()
         if (!migrated) {
             recordEvent(
                 category = "keystore_secret_migration_failed",
-                message = "Legacy credential migration failed closed",
+                message = "Legacy credential migration deferred; source and enabled state retained",
                 detail = "secret=$secretName"
             )
         }
@@ -1689,6 +1692,7 @@ class CollectorSettings(
         const val KEY_ARCHIVE_STORAGE_JOB_OPERATION_ID = "archiveStorageJobOperationId"
         const val KEY_ARCHIVE_STORAGE_JOB_PHASE = "archiveStorageJobPhase"
         const val KEY_ARCHIVE_STORAGE_JOB_ERROR = "archiveStorageJobError"
+        const val KEY_ARCHIVE_STORAGE_JOB_ERROR_DETAIL = "archiveStorageJobErrorDetail"
         const val KEY_ARCHIVE_STORAGE_JOB_UPDATED_AT_MS = "archiveStorageJobUpdatedAtMs"
         const val KEY_ARCHIVE_STORAGE_ITEM_STATES = "archiveStorageItemStates"
         const val KEY_ARCHIVE_STORAGE_AUDIT_PENDING_OPERATION_ID = "archiveStorageAuditPendingOperationId"
@@ -1812,6 +1816,7 @@ internal object ArchiveStorageSettingsStore {
             operationId = prefs.getString(CollectorSettings.KEY_ARCHIVE_STORAGE_JOB_OPERATION_ID, null),
             phase = phase,
             error = prefs.getString(CollectorSettings.KEY_ARCHIVE_STORAGE_JOB_ERROR, null),
+            errorDetail = prefs.getString(CollectorSettings.KEY_ARCHIVE_STORAGE_JOB_ERROR_DETAIL, null),
             updatedAtMs = prefs.getLong(CollectorSettings.KEY_ARCHIVE_STORAGE_JOB_UPDATED_AT_MS, 0L)
         )
     }
@@ -2103,6 +2108,7 @@ internal object ArchiveStorageSettingsStore {
             .remove(CollectorSettings.KEY_ARCHIVE_STORAGE_JOB_OPERATION_ID)
             .remove(CollectorSettings.KEY_ARCHIVE_STORAGE_JOB_PHASE)
             .remove(CollectorSettings.KEY_ARCHIVE_STORAGE_JOB_ERROR)
+            .remove(CollectorSettings.KEY_ARCHIVE_STORAGE_JOB_ERROR_DETAIL)
             .remove(CollectorSettings.KEY_ARCHIVE_STORAGE_JOB_UPDATED_AT_MS)
             .commit()
     }
@@ -2173,6 +2179,8 @@ internal object ArchiveStorageSettingsStore {
                 ?: remove(CollectorSettings.KEY_ARCHIVE_STORAGE_JOB_PHASE)
             status.error?.let { putString(CollectorSettings.KEY_ARCHIVE_STORAGE_JOB_ERROR, it.take(MAX_ERROR_LENGTH)) }
                 ?: remove(CollectorSettings.KEY_ARCHIVE_STORAGE_JOB_ERROR)
+            status.errorDetail?.let { putString(CollectorSettings.KEY_ARCHIVE_STORAGE_JOB_ERROR_DETAIL, it) }
+                ?: remove(CollectorSettings.KEY_ARCHIVE_STORAGE_JOB_ERROR_DETAIL)
             putLong(
                 CollectorSettings.KEY_ARCHIVE_STORAGE_JOB_UPDATED_AT_MS,
                 status.updatedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
@@ -2244,6 +2252,7 @@ internal object ArchiveStorageSettingsStore {
                             updatedAtMs = updatedAtMs,
                             completedAtMs = completedAtMs,
                             error = itemError,
+                            errorDetail = item.optionalString("errorDetail"),
                             operationMode = operationMode,
                             automaticRetryCount = automaticRetryCount,
                             automaticRetryAtMs = automaticRetryAtMs
@@ -2326,6 +2335,7 @@ internal object ArchiveStorageSettingsStore {
                         .put("updatedAtMs", item.updatedAtMs)
                         .put("completedAtMs", item.completedAtMs ?: JSONObject.NULL)
                         .put("error", item.error?.take(MAX_ERROR_LENGTH) ?: JSONObject.NULL)
+                        .put("errorDetail", item.errorDetail ?: JSONObject.NULL)
                         .put("operationMode", item.operationMode?.name ?: JSONObject.NULL)
                         .put("automaticRetryCount", item.automaticRetryCount)
                         .put("automaticRetryAtMs", item.automaticRetryAtMs ?: JSONObject.NULL)

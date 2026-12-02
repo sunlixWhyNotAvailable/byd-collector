@@ -813,7 +813,8 @@ class AdbCancellation {
 
     fun cancel() {
         if (!cancelled.compareAndSet(false, true)) return
-        sockets.toList().forEach { socket -> runCatching { socket.close() } }
+        // Concurrent removal can invalidate toList's size-based singleton path.
+        for (socket in sockets) runCatching { socket.close() }
     }
 
     internal fun register(socket: Socket) {

@@ -34,7 +34,8 @@ data class ArchiveStorageItemState(
     val error: String? = null,
     val operationMode: ArchiveStorageJobMode? = null,
     val automaticRetryCount: Int = 0,
-    val automaticRetryAtMs: Long? = null
+    val automaticRetryAtMs: Long? = null,
+    val errorDetail: String? = null
 ) : java.io.Serializable
 
 object ArchiveStorageRetryPolicy {
@@ -125,7 +126,8 @@ data class ArchiveStorageJobStatus(
     val operationId: String? = null,
     val phase: ArchiveStorageItemPhase? = null,
     val error: String? = null,
-    val updatedAtMs: Long = 0L
+    val updatedAtMs: Long = 0L,
+    val errorDetail: String? = null
 ) : java.io.Serializable
 
 enum class ArchiveStorageAdmissionKind {

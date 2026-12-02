@@ -10,7 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Environment
 import android.os.IBinder
-import android.util.AtomicFile
+import com.bydcollector.collector.util.DurableFiles
 import androidx.core.content.FileProvider
 import com.bydcollector.collector.BydCollectorApplication
 import com.bydcollector.collector.diagnostics.DiagnosticShareSanitizer
@@ -1008,13 +1008,13 @@ class RuntimeJobsService : Service() {
             check(!file.exists() || file.delete() || !file.exists()) { "Could not remove ${file.name}" }
         }
 
-        private fun file(context: Context) = AtomicFile(File(context.filesDir, "runtime_jobs.json"))
+        private fun file(context: Context) = File(context.filesDir, "runtime_jobs.json")
         private fun recordingPrefs(context: Context) = context.getSharedPreferences("runtime_recording", Context.MODE_PRIVATE)
         private fun load(context: Context): MutableList<JSONObject> {
             cached?.let { return it.map { entry -> JSONObject(entry.toString()) }.toMutableList() }
             val source = file(context)
-            if (!source.baseFile.exists()) return mutableListOf()
-            val array = JSONArray(source.openRead().bufferedReader(Charsets.UTF_8).use { it.readText() })
+            if (!DurableFiles.exists(source)) return mutableListOf()
+            val array = JSONArray(DurableFiles.openRead(source).bufferedReader(Charsets.UTF_8).use { it.readText() })
             return (0 until array.length()).map { array.getJSONObject(it) }.toMutableList().also { cached = it }
         }
         private fun save(context: Context, jobs: List<JSONObject>) {
@@ -1027,13 +1027,14 @@ class RuntimeJobsService : Service() {
             }
             val terminal = jobs.filterNot { it in pending || it in updateOwners }.takeLast(64)
             val retained = terminal + updateOwners.filterNot { it in pending } + pending
-            val target = file(context)
-            val output = target.startWrite()
             try {
-                output.write(JSONArray(retained).toString().toByteArray(Charsets.UTF_8))
-                target.finishWrite(output)
+                DurableFiles.write(file(context), JSONArray(retained).toString().toByteArray(Charsets.UTF_8))
                 cached = retained.map { JSONObject(it.toString()) }.toMutableList()
-            } catch (error: Exception) { target.failWrite(output); throw error }
+            } catch (error: Exception) {
+                // Rename may have completed before directory sync failed; do not reuse the older cache.
+                cached = null
+                throw error
+            }
         }
         private fun change(context: Context, id: String, update: (JSONObject) -> Unit) = synchronized(LOCK) {
             val all = load(context)

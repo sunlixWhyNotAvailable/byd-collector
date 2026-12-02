@@ -173,7 +173,7 @@ class RuntimePreferences private constructor(private val context: Context) : Sha
                             else -> error("Unsupported setting type")
                         }
                     }
-                    if (!credentialsStored) editor.putBoolean(CollectorSettings.KEY_MQTT_ENABLED, false)
+                    check(credentialsStored) { "Credential update did not complete; settings retained" }
                     val wifiKey = CollectorSettings.KEY_KEEP_WIFI
                     val mobileKey = CollectorSettings.KEY_KEEP_MOBILE_DATA
                     if (wifiKey in guardedKeys || mobileKey in guardedKeys) {

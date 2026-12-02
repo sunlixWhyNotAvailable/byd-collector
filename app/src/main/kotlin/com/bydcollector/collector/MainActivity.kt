@@ -3290,13 +3290,12 @@ class MainActivity : ComponentActivity() {
         }
         if (secretWriteFailed) {
             settings.setTelegramConnectionStatus("storage_error", "keystore")
-            settings.setTelegramEnabled(false)
         } else if (credentialsChanged) {
             settings.setTelegramConnectionStatus("not_tested", null)
         }
         val effectiveConfig = config.copy(
-            enabled = if (secretWriteFailed) false else config.enabled,
-            botToken = if (secretWriteFailed) settings.telegramBotToken() else config.botToken,
+            enabled = config.enabled,
+            botToken = if (secretWriteFailed) previous.botToken else config.botToken,
             botTokenSet = if (secretWriteFailed) settings.isTelegramBotTokenSet() else tokenSet
         )
         val saved = previousState.copy(
@@ -3329,7 +3328,6 @@ class MainActivity : ComponentActivity() {
         val source = settings
         submitUiOwnerAction("telegramClear", work = {
             val cleared = source.clearTelegramBotToken()
-            if (!cleared) source.setTelegramEnabled(false)
             val persistedToken = source.telegramBotToken()
             source.setTelegramConnectionStatus(if (cleared) "not_tested" else "storage_error", if (cleared) null else "clear_failed")
             if (!cleared) recordOperationalEvent("telegram_secret_clear_failed", "Telegram bot token could not be cleared from Android Keystore")

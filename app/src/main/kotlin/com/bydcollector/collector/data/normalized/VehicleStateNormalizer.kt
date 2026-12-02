@@ -135,8 +135,8 @@ class VehicleStateNormalizer(
             "number_raw" -> normalizeNumber(field, rawOnly(reading)) { true }
             "decoded_percent_0_100" -> normalizeDecodedNumber(field, reading) { it in 0.0..100.0 }
             "decoded_speed_kmh" -> normalizeDecodedNumber(field, reading) { it in 0.0..350.0 }
-            "decoded_current_a" -> normalizeDecodedNumber(field, reading) { it in -1000.0..1000.0 }
-            "decoded_voltage_v" -> normalizeDecodedNumber(field, reading) { it in 0.0..1000.0 }
+            "decoded_current_a" -> normalizeDecodedNumber(field, reading, isValid = ::validHvCurrent)
+            "decoded_voltage_v" -> normalizeDecodedNumber(field, reading, isValid = ::validHvVoltage)
             "decoded_number_non_negative" -> normalizeDecodedNumber(field, reading) { it >= 0.0 }
             "ac_wind_level_0_7" -> normalizeDecodedNumber(field, reading) { it in 0.0..7.0 && it == it.toInt().toDouble() }
             "decoded_number_deci_non_negative" -> normalizeDecodedNumber(field, reading, scale = 0.1) { it >= 0.0 }
@@ -165,6 +165,9 @@ class VehicleStateNormalizer(
         }
     }
 
+    private fun validHvCurrent(value: Double) = value.isFinite() && value in -1000.0..1000.0
+    private fun validHvVoltage(value: Double) = value.isFinite() && value in 0.0..1000.0
+
     private fun normalizeDerivedHvPower(
         byKey: Map<String, PollReading>,
         split: String?
@@ -184,8 +187,9 @@ class VehicleStateNormalizer(
 
         val voltage = parseNumber(decodedPreferred(voltageReading))
         val current = parseNumber(decodedPreferred(currentReading))
-        if (voltage == null || current == null) {
-            return NormalizedResult(NormalizedQuality.INVALID, emptyValue(NormalizedValueType.NUMBER))
+        if (voltage == null || !validHvVoltage(voltage) || current == null || !validHvCurrent(current)) {
+            return NormalizedResult(NormalizedQuality.INVALID, emptyValue(NormalizedValueType.NUMBER),
+                if (voltage == null || !validHvVoltage(voltage)) "invalid_hv_voltage" else "invalid_hv_current")
         }
 
         val signed = stableDouble(voltage * current / 1000.0)

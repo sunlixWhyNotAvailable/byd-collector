@@ -4,6 +4,8 @@ import com.bydcollector.collector.data.debug.DirectDebugDatabaseHelper
 import com.bydcollector.collector.data.local.TelemetryDatabaseHelper
 import com.bydcollector.collector.data.trips.TripDatabaseHelper
 import com.bydcollector.collector.util.sqliteFootprintBytes
+import com.bydcollector.collector.util.diagnosticDetail
+import com.bydcollector.collector.util.DurableFiles
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
@@ -25,25 +27,8 @@ class ArchiveStorageManager(
     private val isRetentionProtected: (String) -> Boolean = { false },
     private val archivedDatabaseVerifier: (String, File, File) -> String? = { family, databaseFile, archiveDirectory ->
         val archivedDatabase = File(archiveDirectory, databaseFile.name)
-        val sourceFormat = when (family) {
-            TelemetryDatabaseHelper.SCHEMA_FAMILY -> StorageFormatCutoverCoordinator.detectArchivedMain(archivedDatabase)
-            DirectDebugDatabaseHelper.SCHEMA_FAMILY -> StorageFormatCutoverCoordinator.detectArchivedDebug(archivedDatabase)
-            else -> StorageFormat.UNKNOWN
-        }
-        if (sourceFormat != StorageFormat.LEGACY_V1 && sourceFormat != StorageFormat.COMPACT_V2) {
-            "archive_verification_unavailable:format"
-        } else if (
-            StorageFormatCutoverCoordinator.verifyArchivedSource(
-                family,
-                databaseFile,
-                archiveDirectory,
-                sourceFormat
-            )
-        ) {
-            null
-        } else {
-            "archive_verification_failed"
-        }
+        StorageFormatCutoverCoordinator.verifyArchivedDatabaseOrThrow(family, archivedDatabase)
+        null
     },
     private val isArchiveInUse: (String) -> Boolean = { false },
     private val usableSpaceBytes: () -> Long = { archiveRoot.usableSpace }
@@ -75,27 +60,21 @@ class ArchiveStorageManager(
         val target = File(archiveRoot, "${directory.name}.zip")
         val tmp = File(archiveRoot, "${directory.name}.zip.tmp")
         var verifying = true
+        var stage = ArchiveStorageItemPhase.VERIFYING_DATABASE
+        fun publish(value: ArchiveStorageJobStatus) { stage = value.phase ?: stage; onStatus(value) }
         return try {
-            onStatus(status(
-                ArchiveStorageJobMode.COMPRESS,
-                1,
-                4,
-                "Перевіряємо базу даних архіву",
-                "Verifying archived database",
-                directory.name,
-                phase = ArchiveStorageItemPhase.VERIFYING_DATABASE
-            ))
-            val verificationError = auditRawArchive(directory)
-            if (verificationError != null) {
-                onStatus(verificationFailureStatus(directory.name, verificationError))
-                return false
+            if (!target.exists()) {
+                publish(status(ArchiveStorageJobMode.COMPRESS, 1, 4,
+                    "Перевіряємо базу даних архіву", "Verifying archived database", directory.name,
+                    phase = ArchiveStorageItemPhase.VERIFYING_DATABASE))
+                auditRawArchive(directory)
             }
             verifying = false
             check(!isArchiveInUse(directory.name)) { "archive_in_use" }
             check(!Thread.currentThread().isInterrupted) { "archive_compression_interrupted" }
 
             if (target.exists()) {
-                onStatus(status(
+                publish(status(
                     ArchiveStorageJobMode.COMPRESS,
                     3,
                     4,
@@ -105,11 +84,12 @@ class ArchiveStorageManager(
                     phase = ArchiveStorageItemPhase.VERIFYING_ZIP
                 ))
                 check(!isArchiveInUse(directory.name)) { "archive_in_use" }
-                check(zipMatchesRawDirectory(target, directory)) { "archive_zip_mismatch" }
+                check(verifyStandaloneArchiveZip(target)) { "archive_zip_invalid" }
+                check(zipMatchesRawDirectory(target, directory, allowMissingRaw = true)) { "archive_zip_mismatch" }
             } else {
                 tmp.delete()
                 checkCompressionSpace()
-                onStatus(status(
+                publish(status(
                     ArchiveStorageJobMode.COMPRESS, 2, 4,
                     "Готуємо архів", "Preparing archive", directory.name,
                     phase = ArchiveStorageItemPhase.CREATING_ZIP
@@ -118,7 +98,7 @@ class ArchiveStorageManager(
                 ZipOutputStream(BufferedOutputStream(FileOutputStream(tmp))).use { zip ->
                     zipDirectory(directory, zip)
                 }
-                onStatus(status(
+                publish(status(
                     ArchiveStorageJobMode.COMPRESS, 3, 4,
                     "Перевіряємо ZIP", "Verifying ZIP", directory.name,
                     phase = ArchiveStorageItemPhase.VERIFYING_ZIP
@@ -126,11 +106,15 @@ class ArchiveStorageManager(
                 check(tmp.length() > 0L) { "Archive ZIP is empty" }
                 check(zipMatchesRawDirectory(tmp, directory)) { "archive_zip_verify_failed" }
                 check(!isArchiveInUse(directory.name)) { "archive_in_use" }
-                check(tmp.renameTo(target)) { "Cannot finalize archive ZIP" }
+                DurableFiles.syncFile(tmp)
+                DurableFiles.move(tmp, target)
             }
+            // Existing ZIP recovery must cross the same durability boundary before raw deletion.
+            DurableFiles.syncFile(target)
+            DurableFiles.syncDirectory(archiveRoot)
             check(!isArchiveInUse(directory.name)) { "archive_in_use" }
             check(!Thread.currentThread().isInterrupted) { "archive_compression_interrupted" }
-            onStatus(status(
+            publish(status(
                 ArchiveStorageJobMode.COMPRESS, 4, 4,
                 "Видаляємо raw архів", "Deleting raw archive", directory.name,
                 phase = ArchiveStorageItemPhase.FINALIZING
@@ -138,7 +122,8 @@ class ArchiveStorageManager(
             check(!isArchiveInUse(directory.name)) { "archive_in_use" }
             check(!Thread.currentThread().isInterrupted) { "archive_compression_interrupted" }
             check(directory.deleteRecursively() && !directory.exists()) { "Cannot delete raw archive directory" }
-            onStatus(status(
+            DurableFiles.syncDirectory(archiveRoot)
+            publish(status(
                 ArchiveStorageJobMode.COMPRESS, 4, 4,
                 "Архів готовий", "Archive ready", directory.name,
                 phase = ArchiveStorageItemPhase.READY
@@ -155,7 +140,7 @@ class ArchiveStorageManager(
                 else -> error.message?.takeIf { it.startsWith("archive_") }
                     ?: "archive_compression_failed:${error::class.java.simpleName}"
             }
-            onStatus(verificationFailureStatus(directory.name, errorCode))
+            onStatus(verificationFailureStatus(directory.name, errorCode).copy(errorDetail = error.diagnosticDetail("stage=$stage archive=${directory.name}")))
             false
         }
     }
@@ -202,28 +187,33 @@ class ArchiveStorageManager(
             .map { state ->
                 val raw = File(archiveRoot, state.archiveId).takeIf { it.isDirectory }
                 val zip = File(archiveRoot, "${state.archiveId}.zip").takeIf { it.isFile }
-                when {
-                    state.phase == ArchiveStorageItemPhase.READY ->
-                        if (raw == null && zip != null) state
-                        else state.interrupted(clock(), "archive_ready_representation_inconsistent")
-                    state.phase == ArchiveStorageItemPhase.FINALIZING && raw == null &&
-                        zip != null && verifyStandaloneArchiveZip(zip) ->
-                        state.copy(
-                            phase = ArchiveStorageItemPhase.READY,
-                            updatedAtMs = clock(),
-                            completedAtMs = clock(),
-                            error = null,
-                            automaticRetryCount = 0,
-                            automaticRetryAtMs = null
-                        )
-                    state.phase.inProgress -> state.interrupted(
-                        clock(),
-                        if (raw != null) "archive_operation_interrupted:raw_retained"
-                        else "archive_operation_interrupted:archive_unverified"
-                    )
-                    state.phase == ArchiveStorageItemPhase.DELETED ->
-                        state.interrupted(clock(), "archive_delete_interrupted:archive_reappeared")
-                    else -> state
+                if (isArchiveInUse(state.archiveId)) return@map state
+                // A previously completed archive is not interrupted work. Do not rescan GB of ZIP
+                // contents on every state reconciliation; verify only unfinished/inconsistent states.
+                if (state.phase == ArchiveStorageItemPhase.READY && raw == null && zip != null) return@map state
+                try {
+                    if (zip != null && state.phase in setOf(ArchiveStorageItemPhase.FINALIZING,
+                            ArchiveStorageItemPhase.FAILED, ArchiveStorageItemPhase.READY)) {
+                        check(verifyStandaloneArchiveZip(zip)) { "archive_restart_zip_invalid" }
+                        if (raw == null) {
+                            // No further deletion; a checked ZIP is the completed representation.
+                            state.copy(phase = ArchiveStorageItemPhase.READY, updatedAtMs = clock(), completedAtMs = clock(),
+                                error = null, errorDetail = null, automaticRetryCount = 0, automaticRetryAtMs = null)
+                        } else {
+                            check(zipMatchesRawDirectory(zip, raw, allowMissingRaw = true)) { "archive_restart_raw_mismatch" }
+                            state.copy(phase = ArchiveStorageItemPhase.FINALIZING, updatedAtMs = clock(),
+                                completedAtMs = null, error = null, errorDetail = null, automaticRetryAtMs = null)
+                        }
+                    } else when {
+                        state.phase == ArchiveStorageItemPhase.READY -> state.interrupted(clock(), "archive_ready_representation_inconsistent")
+                        state.phase.inProgress -> state.interrupted(clock(),
+                            if (raw != null) "archive_operation_interrupted:raw_retained" else "archive_operation_interrupted:archive_unverified")
+                        state.phase == ArchiveStorageItemPhase.DELETED -> state.interrupted(clock(), "archive_delete_interrupted:archive_reappeared")
+                        else -> state
+                    }
+                } catch (error: Exception) {
+                    state.interrupted(clock(), "archive_restart_verification_failed").copy(
+                        errorDetail = error.diagnosticDetail("stage=reconcile archive=${state.archiveId}"))
                 }
             }
             .toList()
@@ -434,15 +424,15 @@ class ArchiveStorageManager(
     }
 
     /** Restart proof for the narrow crash window after raw deletion during FINALIZING. */
-    private fun verifyStandaloneArchiveZip(zipFile: File): Boolean = runCatching {
-        if (!isDirectArchiveChild(zipFile) || !zipFile.isFile || zipFile.length() <= 0L) return@runCatching false
+    private fun verifyStandaloneArchiveZip(zipFile: File): Boolean = run {
+        if (!isDirectArchiveChild(zipFile) || !zipFile.isFile || zipFile.length() <= 0L) return@run false
         val archiveId = zipFile.name.removeSuffix(".zip")
-        val database = archiveDatabaseFor(File(archiveRoot, archiveId)) ?: return@runCatching false
+        val database = archiveDatabaseFor(File(archiveRoot, archiveId)) ?: return@run false
         val allowedNames = DatabaseArchiveManager.sidecarFiles(database.databaseFile)
             .mapTo(mutableSetOf()) { it.name } + ARCHIVE_VERIFICATION_MARKER
         var databaseSeen = false
         var passedMarkerSeen = false
-        ZipFile(zipFile).use { archive ->
+        val entriesValid = ZipFile(zipFile).use { archive ->
             val seenNames = mutableSetOf<String>()
             val enumeration = archive.entries()
             val buffer = ByteArray(8 * 1024)
@@ -450,9 +440,9 @@ class ArchiveStorageManager(
                 val entry = enumeration.nextElement()
                 if (entry.isDirectory || entry.name.contains('/') || entry.name.contains('\\') ||
                     !seenNames.add(entry.name) || entry.name !in allowedNames
-                ) return@use false
+                ) error("archive_zip_invalid_entry:${entry.name}")
                 if (entry.name == ARCHIVE_VERIFICATION_MARKER) {
-                    if (entry.size !in 1L..MAX_VERIFICATION_MARKER_BYTES || entry.crc < 0L) return@use false
+                    check(entry.size in 1L..MAX_VERIFICATION_MARKER_BYTES && entry.crc >= 0L) { "archive_zip_invalid_marker_header" }
                     val markerBytes = java.io.ByteArrayOutputStream()
                     var markerLength = 0L
                     val markerCrc = CRC32()
@@ -471,12 +461,12 @@ class ArchiveStorageManager(
                             markerCrc.update(buffer, 0, count)
                         }
                     }
-                    if (!markerWithinBound || markerLength != entry.size || markerCrc.value != entry.crc) return@use false
+                    check(markerWithinBound && markerLength == entry.size && markerCrc.value == entry.crc) { "archive_zip_marker_crc_or_length_mismatch" }
                     val marker = markerBytes.toString(Charsets.UTF_8.name())
-                    if (marker.lineSequence().firstOrNull() != "state=PASSED") return@use false
+                    check(marker.lineSequence().firstOrNull() == "state=PASSED") { "archive_zip_marker_not_passed" }
                     passedMarkerSeen = true
                 } else {
-                    if (entry.size < 0L || entry.crc < 0L) return@use false
+                    check(entry.size >= 0L && entry.crc >= 0L) { "archive_zip_invalid_entry_header:${entry.name}" }
                     if (entry.name == database.databaseFile.name) databaseSeen = entry.size > 0L
                     val crc = CRC32()
                     var entryLength = 0L
@@ -490,66 +480,43 @@ class ArchiveStorageManager(
                             crc.update(buffer, 0, count)
                         }
                     }
-                    if (entryLength != entry.size || crc.value != entry.crc) return@use false
+                    check(entryLength == entry.size && crc.value == entry.crc) { "archive_zip_crc_or_length_mismatch:${entry.name}" }
                 }
             }
+            true
         }
-        databaseSeen && passedMarkerSeen
-    }.getOrDefault(false)
+        check(databaseSeen && passedMarkerSeen) { "archive_zip_missing_database_or_marker" }
+        entriesValid
+    }
 
-    private fun auditRawArchive(directory: File): String? {
-        if (isArchiveInUse(directory.name)) return "archive_in_use"
-        if (!writeVerificationMarker(directory, "IN_PROGRESS")) {
-            return "archive_verification_unavailable:status_marker"
-        }
-        return try {
-            check(!isArchiveInUse(directory.name)) { "archive_in_use" }
+    private fun auditRawArchive(directory: File) {
+        check(!isArchiveInUse(directory.name)) { "archive_in_use" }
+        writeVerificationMarker(directory, "IN_PROGRESS")
+        try {
             check(!Thread.currentThread().isInterrupted) { "archive_verification_interrupted" }
-            val archiveDatabase = archiveDatabaseFor(directory)
-                ?: error("archive_verification_unavailable:database_name")
-            check(hasExactDatabaseFileSet(directory, archiveDatabase.databaseFile)) {
-                "archive_verification_failed:file_set"
-            }
+            val database = archiveDatabaseFor(directory) ?: error("archive_verification_unavailable:database_name")
+            check(hasExactDatabaseFileSet(directory, database.databaseFile)) { "archive_verification_failed:file_set" }
+            archivedDatabaseVerifier(database.family, database.databaseFile, directory)?.let { error(it) }
             check(!Thread.currentThread().isInterrupted) { "archive_verification_interrupted" }
-            val errorCode = archivedDatabaseVerifier(
-                archiveDatabase.family,
-                archiveDatabase.databaseFile,
-                directory
-            )
-            if (errorCode != null) error(errorCode)
-            check(!Thread.currentThread().isInterrupted) { "archive_verification_interrupted" }
-            if (!writeVerificationMarker(directory, "PASSED")) {
-                error("archive_verification_unavailable:status_marker")
-            }
-            null
-        } catch (error: Throwable) {
-            if (error is InterruptedException) Thread.currentThread().interrupt()
-            val errorCode = when {
-                error is InterruptedException || error is java.util.concurrent.CancellationException ||
-                    Thread.currentThread().isInterrupted -> "archive_verification_interrupted"
-                error.message?.startsWith("archive_verification_") == true || error.message == "archive_in_use" -> error.message!!
-                else -> "archive_verification_unavailable:${error::class.java.simpleName}"
-            }
-            writeVerificationMarker(directory, "FAILED", errorCode)
-            errorCode
+            writeVerificationMarker(directory, "PASSED")
+        } catch (error: Exception) {
+            try { writeVerificationMarker(directory, "FAILED", error.javaClass.name) }
+            catch (markerError: Exception) { error.addSuppressed(markerError) }
+            throw error
         }
     }
 
-    private fun writeVerificationMarker(directory: File, state: String, error: String? = null): Boolean {
-        val marker = runCatching { File(directory.canonicalFile, ARCHIVE_VERIFICATION_MARKER) }.getOrNull()
-            ?: return false
-        if (marker.canonicalFile != marker.absoluteFile) return false
+    private fun writeVerificationMarker(directory: File, state: String, error: String? = null) {
+        val marker = File(directory.canonicalFile, ARCHIVE_VERIFICATION_MARKER)
+        check(marker.canonicalFile == marker.absoluteFile) { "Archive verification marker is not a regular child" }
         val content = buildString {
             append("state=").append(state).append('\n')
             append("updated_at_ms=").append(clock()).append('\n')
             error?.let { append("error=").append(it.replace('\n', ' ').replace('\r', ' ').take(160)).append('\n') }
         }
-        return runCatching {
-            marker.writeText(content, Charsets.UTF_8)
-            marker.isFile && marker.canonicalFile == marker.absoluteFile && marker.readText(Charsets.UTF_8) == content
-        }.getOrDefault(false)
+        marker.writeText(content, Charsets.UTF_8)
+        check(marker.isFile && marker.readText(Charsets.UTF_8) == content) { "Archive marker write did not persist expected content" }
     }
-
     private fun hasExactDatabaseFileSet(directory: File, databaseFile: File): Boolean {
         val allowedNames = DatabaseArchiveManager.sidecarFiles(databaseFile).mapTo(mutableSetOf()) { it.name }
         val files = directory.listFiles() ?: return false
@@ -579,16 +546,17 @@ class ArchiveStorageManager(
         else -> null
     }
 
-    private fun zipMatchesRawDirectory(zipFile: File, directory: File): Boolean = runCatching {
+    private fun zipMatchesRawDirectory(zipFile: File, directory: File, allowMissingRaw: Boolean = false): Boolean = run {
         if (!isDirectArchiveChild(zipFile) || !zipFile.isFile || zipFile.canonicalFile != zipFile.absoluteFile) {
-            return@runCatching false
+            return@run false
         }
         val rawFiles = directory.walkTopDown().filter { it != directory }.toList()
+        check(rawFiles.all { it.isFile && it.canonicalFile == it.absoluteFile && it.parentFile.canonicalFile == directory.canonicalFile }) { "archive_raw_unsafe_entry" }
         val expectedEntries = rawFiles.associateBy { file ->
             val relative = directory.toPath().relativize(file.toPath()).toString().replace(File.separatorChar, '/')
             if (file.isDirectory) "$relative/" else relative
         }
-        if (expectedEntries.size != rawFiles.size) return@runCatching false
+        if (expectedEntries.size != rawFiles.size) return@run false
         ZipFile(zipFile).use { archive ->
             val actualEntries = mutableMapOf<String, ZipEntry>()
             val enumeration = archive.entries()
@@ -596,7 +564,9 @@ class ArchiveStorageManager(
                 val entry = enumeration.nextElement()
                 if (actualEntries.put(entry.name, entry) != null) return@use false
             }
-            if (actualEntries.keys != expectedEntries.keys) return@use false
+            if (allowMissingRaw) {
+                if (!actualEntries.keys.containsAll(expectedEntries.keys)) return@use false
+            } else if (actualEntries.keys != expectedEntries.keys) return@use false
             expectedEntries.all { (name, rawFile) ->
                 val zipEntry = actualEntries[name] ?: return@all false
                 when {
@@ -608,21 +578,21 @@ class ArchiveStorageManager(
                 }
             }
         }
-    }.getOrDefault(false)
+    }
 
     private fun zipMarkerPassed(archive: ZipFile, entry: ZipEntry): Boolean =
-        runCatching {
-            if (entry.size !in 1L..MAX_VERIFICATION_MARKER_BYTES) return@runCatching false
+        run {
+            if (entry.size !in 1L..MAX_VERIFICATION_MARKER_BYTES) return@run false
             archive.getInputStream(entry).bufferedReader(Charsets.UTF_8).use { it.readLine() == "state=PASSED" }
-        }.getOrDefault(false)
+        }
 
-    private fun sameContent(rawFile: File, archive: ZipFile, entry: ZipEntry): Boolean = runCatching {
+    private fun sameContent(rawFile: File, archive: ZipFile, entry: ZipEntry): Boolean = run {
         val rawDigest = MessageDigest.getInstance("SHA-256")
         FileInputStream(rawFile).use { digestInto(it, rawDigest) }
         val zipDigest = MessageDigest.getInstance("SHA-256")
         archive.getInputStream(entry).use { digestInto(it, zipDigest) }
         rawDigest.digest().contentEquals(zipDigest.digest())
-    }.getOrDefault(false)
+    }
 
     private fun digestInto(input: java.io.InputStream, digest: MessageDigest) {
         val buffer = ByteArray(8192)
@@ -742,12 +712,12 @@ class ArchiveStorageManager(
             messageUk = when {
                 error == "archive_insufficient_space" -> "Недостатньо вільного місця; вихідну базу збережено"
                 verificationFailed -> "Перевірку не завершено; raw архів збережено"
-                else -> "ZIP не створено; raw архів збережено"
+                else -> "Архівацію не завершено; наявні файли збережено"
             },
             messageEn = when {
                 error == "archive_insufficient_space" -> "Not enough free space; source database retained"
                 verificationFailed -> "Archive verification failed; raw retained"
-                else -> "ZIP failed; raw archive retained"
+                else -> "Archiving did not finish; existing files retained"
             },
             itemId = itemId,
             phase = ArchiveStorageItemPhase.FAILED,

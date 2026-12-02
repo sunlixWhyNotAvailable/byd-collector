@@ -364,8 +364,13 @@ class TelegramCoordinator internal constructor(
 
     fun testConnection() {
         settings.setTelegramConnectionStatus("testing", null)
+        val token = try { settings.telegramBotToken() }
+        catch (error: com.bydcollector.collector.security.SecretAccessException) {
+            settings.setTelegramConnectionStatus("storage_error", error.originalType)
+            return
+        }
         val request = TelegramSendMessage(
-            botToken = settings.telegramBotToken(),
+            botToken = token,
             chatId = settings.telegramChatId(),
             text = "BYD Collector: Telegram connection test"
         )
@@ -430,8 +435,12 @@ class TelegramCoordinator internal constructor(
         attempt: TelegramDeliveryAttempt?,
         confirmedAtMs: Long? = null
     ) {
-        val credentialsStillMatch = settings.telegramBotToken() == request.botToken &&
-            settings.telegramChatId() == request.chatId
+        val credentialsStillMatch = try {
+            settings.telegramBotToken() == request.botToken && settings.telegramChatId() == request.chatId
+        } catch (error: com.bydcollector.collector.security.SecretAccessException) {
+            settings.setTelegramConnectionStatus("storage_error", error.originalType)
+            false // The HTTP result is already settled; do not lose it to a later key failure.
+        }
         when (result) {
             is TelegramSendResult.Success -> {
                 if (credentialsStillMatch) {

@@ -148,7 +148,8 @@ public final class CellularApnCheck {
             return;
         }
         stage = "backlight_status";
-        if (platform.backlightStatus() == 0) { event("backlight_skipped", "reason=already_off"); return; }
+        int previousBacklight = platform.backlightStatus();
+        if (previousBacklight != 1) { event("backlight_skipped", "reason=not_confirmed_on status=" + previousBacklight); return; }
         stage = "backlight_guards_recheck";
         disabled = platform.disabledReason();
         if (disabled != null) { event("backlight_skipped", "reason=" + disabled); return; }
@@ -161,8 +162,17 @@ public final class CellularApnCheck {
         }
         BacklightRecoveryState owner = platform.backlightOwner();
         String boot = platform.bootId();
+        stage = "backlight_owner_prepare";
+        owner.prepareOff(boot, wakeUptime);
         stage = "backlight_dispatch";
         platform.checkActive();
+        if (platform.disabledReason() != null || !platform.screenOffEnabled() ||
+                platform.vehiclePower() != 0 || platform.lastWakeUptime() != wakeUptime ||
+                !platform.display().blackAwake()) {
+            event("backlight_skipped", "reason=guards_changed_after_reservation");
+            restoreOwnedBacklight(platform);
+            return;
+        }
         event("backlight_attempt", "display_id=0 wake_uptime=" + wakeUptime + " power=0");
         platform.backlightOff();
         stage = "backlight_verify";

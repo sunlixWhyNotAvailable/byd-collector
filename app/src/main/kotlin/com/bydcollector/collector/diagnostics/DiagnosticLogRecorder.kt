@@ -1318,6 +1318,7 @@ internal fun buildArchiveStorageStateJson(
         .put("operation_id", job.operationId ?: JSONObject.NULL)
         .put("phase", job.phase?.name ?: "none")
         .put("error", job.error ?: JSONObject.NULL)
+        .put("errorDetail", job.errorDetail?.let(::diagnosticSafeText) ?: JSONObject.NULL)
         .put("updated_at_ms", job.updatedAtMs))
     .put("archive_items", when (items) {
         ArchiveStorageItemsRead.Missing -> JSONArray()
@@ -1332,7 +1333,8 @@ internal fun buildArchiveStorageStateJson(
                 .put("started_at_ms", item.startedAtMs)
                 .put("updated_at_ms", item.updatedAtMs)
                 .put("completed_at_ms", item.completedAtMs ?: JSONObject.NULL)
-                .put("error", item.error ?: JSONObject.NULL))
+                .put("error", item.error ?: JSONObject.NULL)
+                .put("errorDetail", item.errorDetail?.let(::diagnosticSafeText) ?: JSONObject.NULL))
             }
         }
         is ArchiveStorageItemsRead.Corrupt -> JSONObject.NULL

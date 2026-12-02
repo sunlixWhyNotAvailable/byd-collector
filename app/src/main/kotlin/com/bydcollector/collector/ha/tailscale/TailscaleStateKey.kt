@@ -3,7 +3,7 @@ package com.bydcollector.collector.ha.tailscale
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
-import android.util.AtomicFile
+import com.bydcollector.collector.util.DurableFiles
 import com.bydcollector.collector.BuildConfig
 import com.bydcollector.collector.security.AesGcmSecretCipher
 import java.io.File
@@ -20,13 +20,13 @@ internal object TailscaleStateKey {
     @Synchronized fun readOrCreate(context: Context): ByteArray {
         check(!BuildConfig.RUNTIME_CLIENT && context.packageName == "com.bydcollector.collector")
         val root = File(context.noBackupFilesDir, "ha-tailscale")
-        check(root.isDirectory || root.mkdirs()) { "Cannot create private Tailscale state directory" }
-        val file = AtomicFile(File(root, "wrapped-key"))
+        DurableFiles.ensureDirectory(root)
+        val file = File(root, "wrapped-key")
         val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        if (file.baseFile.exists() || File(file.baseFile.path + ".bak").exists()) {
+        if (DurableFiles.exists(file)) {
             val key = keys.getKey(ALIAS, null) as? SecretKey
                 ?: error("Tailscale wrapping key is unavailable; encrypted identity retained")
-            val payload = AesGcmSecretCipher.decode(file.openRead().use { it.readBytes().toString(Charsets.UTF_8) })
+            val payload = AesGcmSecretCipher.decode(DurableFiles.openRead(file).use { it.readBytes().toString(Charsets.UTF_8) })
                 ?: error("Invalid encrypted Tailscale key envelope; identity retained")
             return AesGcmSecretCipher.decrypt(key, payload, aad).also {
                 check(it.size == 32) { "Invalid decrypted Tailscale state key length" }
@@ -43,13 +43,10 @@ internal object TailscaleStateKey {
         }
         val bytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
         val encoded = AesGcmSecretCipher.encode(AesGcmSecretCipher.encrypt(key, bytes, aad))
-        val output = file.startWrite()
         try {
-            output.write(encoded.toByteArray(Charsets.UTF_8))
-            file.finishWrite(output)
+            DurableFiles.write(file, encoded.toByteArray(Charsets.UTF_8))
         } catch (error: Throwable) {
             bytes.fill(0)
-            try { file.failWrite(output) } catch (cleanup: Throwable) { error.addSuppressed(cleanup) }
             throw error
         }
         return bytes

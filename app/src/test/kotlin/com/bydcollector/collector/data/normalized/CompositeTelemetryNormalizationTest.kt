@@ -23,6 +23,28 @@ import kotlin.test.*
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class)
 class CompositeTelemetryNormalizationTest {
+    @Test fun invalidHvInputCannotProduceValidPowerInFullOrSparseNormalization() {
+        val normalizer = VehicleStateNormalizer()
+        for ((volts, amps) in listOf(558 to 10f, -1 to 10f, 1500 to 10f, 558 to 1001f, 558 to -1001f, 558 to 0f)) {
+            val readings = listOf(voltage to volts, current to amps.toRawBits()).map { (key, raw) ->
+                val entry = com.bydcollector.collector.data.direct.DirectFidRegistry.entries.first { it.key == key }
+                PollReading(key, raw.toString(), com.bydcollector.collector.data.direct.DirectValueDecoders.decode(entry, raw))
+            }
+            val inputs = readings.associate { reading -> reading.rawKey to NormalizedSourceInput(reading,
+                NormalizedSourceStamp(NormalizedSourceKind.CALLBACK, "${reading.rawKey}:1", "boot", "helper", 1,
+                    BASE_MS, 100, 1), null) }
+            val expectedValid = volts in 0..1000 && amps in -1000f..1000f
+            for (result in listOf(normalizer.normalize(1, "2026-12-02T12:00:00Z", readings),
+                    normalizer.normalizeSparse(inputs, inputs.keys))) {
+                for (key in listOf("battery_power_kw", "battery_charge_power_kw", "battery_discharge_power_kw")) {
+                    val power = result.single { it.field.fieldKey == key }
+                    assertEquals(if (expectedValid) NormalizedQuality.OK else NormalizedQuality.INVALID, power.quality)
+                    if (!expectedValid) { assertNull(power.value.number); assertNotNull(power.reason) }
+                    else if (key == "battery_power_kw") assertEquals(volts * amps.toDouble() / 1000, power.value.number!!, 1e-6)
+                }
+            }
+        }
+    }
     @Test fun signedMinusOneSurvivesDecodingAndPowerNormalizationWhileSentinelsRemainInvalid() {
         val keys = listOf("charging_charge_current", "engine_1012_1141899288_7", "engine_1012_1169162280_7")
         keys.forEach { key ->

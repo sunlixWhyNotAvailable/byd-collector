@@ -29,6 +29,8 @@ class MqttPublishCoordinator(
     private val storageRetryLock = Any()
     private var storageGeneration = 0L
     private var storageRetryAt: Long? = null
+    private var credentialRetryAt: Long? = null
+    private var credentialFailureDetail: String? = null
     private var storageLockRetries = 0
     private var storageRecoveryRequired = false
     private var storageTerminalFailure: String? = null
@@ -38,6 +40,8 @@ class MqttPublishCoordinator(
     fun resetStorageRecovery() = synchronized(storageRetryLock) {
         storageGeneration++
         storageRetryAt = null
+        credentialRetryAt = null
+        credentialFailureDetail = null
         storageLockRetries = 0
         storageRecoveryRequired = false
         storageTerminalFailure = null
@@ -54,6 +58,10 @@ class MqttPublishCoordinator(
         synchronized(storageRetryLock) { storageTerminalFailure }?.let {
             return MqttActionResult.fail("mqtt_storage_error", it)
         }
+        synchronized(storageRetryLock) {
+            if (credentialRetryAt?.let { it > clock.elapsedRealtimeMs() } == true)
+                return MqttActionResult.fail("mqtt_credentials_unavailable", checkNotNull(credentialFailureDetail))
+        }
         storageRetryDelay()?.takeIf { it > 0L }?.let {
             return MqttActionResult.fail("mqtt_sqlite_busy", "SQLite retry pending")
         }
@@ -64,6 +72,8 @@ class MqttPublishCoordinator(
             val result = if (recovering) startLiveExport() else action()
             synchronized(storageRetryLock) {
                 if (pass == storageGeneration && isCurrent()) {
+                    credentialRetryAt = null
+                    credentialFailureDetail = null
                     storageRetryAt = null
                     storageLockRetries = 0
                     storageRecoveryRequired = false
@@ -72,6 +82,15 @@ class MqttPublishCoordinator(
             result
         } catch (error: CancellationException) {
             throw error
+        } catch (error: com.bydcollector.collector.security.SecretAccessException) {
+            synchronized(storageRetryLock) {
+                if (pass != storageGeneration || !isCurrent()) return MqttActionResult.ok("MQTT work superseded")
+                credentialRetryAt = clock.elapsedRealtimeMs() + 30_000L
+                credentialFailureDetail = error.diagnostic
+                storageRecoveryRequired = true
+            }
+            storageDiagnostic("mqtt_credentials_unavailable", error.diagnostic)
+            return MqttActionResult.fail("mqtt_credentials_unavailable", error.diagnostic)
         } catch (error: RuntimeException) {
             if (!isCurrent() || synchronized(storageRetryLock) { pass != storageGeneration }) {
                 return MqttActionResult.ok("MQTT work superseded")
@@ -153,6 +172,9 @@ class MqttPublishCoordinator(
     }
 
     fun retryDelayMs(isCurrent: () -> Boolean = { true }): Long? {
+        synchronized(storageRetryLock) {
+            credentialRetryAt?.let { return if (isCurrent()) (it - clock.elapsedRealtimeMs()).coerceAtLeast(0L) else null }
+        }
         val config = runtimeConfig()
         if (!config.enabled || validateEnabled(config) != null || !isCurrent()) return null
         storageRetryDelay()?.let { return it }

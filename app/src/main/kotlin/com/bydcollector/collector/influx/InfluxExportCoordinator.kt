@@ -33,6 +33,8 @@ class InfluxExportCoordinator(
     private var lastDiagnosticGate: String? = null
     private var lastBatchSizingDiagnosticKey: String? = null
     @Volatile private var terminalFailure = false
+    private var credentialRetryAt: Long? = null
+    private var credentialFailureDetail: String? = null
     private var sqliteLockRetries = 0
     @Volatile private var sqliteRetryAt: String? = null
 
@@ -151,6 +153,7 @@ class InfluxExportCoordinator(
 
     fun retryDelayMs(): Long? {
         if (terminalFailure) return null
+        credentialRetryAt?.let { return (it - clock.elapsedRealtimeMs()).coerceAtLeast(0L) }
         val config = runtimeConfig(configProvider())
         if (validate(config) != null) return null
         val fieldKeys = influxEffectiveFields(config)
@@ -202,13 +205,22 @@ class InfluxExportCoordinator(
     private fun guardCycle(isCurrent: () -> Boolean, action: () -> InfluxActionResult): InfluxActionResult {
         val generation = cancellationGeneration.get()
         if (!isCurrent()) return InfluxActionResult.ok("influx work superseded")
+        if (credentialRetryAt?.let { it > clock.elapsedRealtimeMs() } == true)
+            return InfluxActionResult.fail("influx_credentials_unavailable", checkNotNull(credentialFailureDetail))
         sqliteRetryAt?.let { retryAt ->
             if (!retryDue(retryAt, clock.nowIso())) {
                 return InfluxActionResult.fail("influx_sqlite_busy", "SQLite is busy; retry pending")
             }
         }
-        val result = try { action() }
+        val result = try { action().also { credentialRetryAt = null; credentialFailureDetail = null } }
         catch (error: CancellationException) { throw error }
+        catch (error: com.bydcollector.collector.security.SecretAccessException) {
+            if (!isCurrent() || generation != cancellationGeneration.get()) return InfluxActionResult.ok("influx work superseded")
+            credentialRetryAt = clock.elapsedRealtimeMs() + FAILURE_RETRY_INTERVAL_SECONDS * 1_000L
+            credentialFailureDetail = error.diagnostic
+            diagnostic("influx_credentials_unavailable", mapOf("detail" to error.diagnostic))
+            return InfluxActionResult.fail("influx_credentials_unavailable", error.diagnostic)
+        }
         catch (error: RuntimeException) {
             if (!isCurrent() || generation != cancellationGeneration.get()) return InfluxActionResult.ok("influx work superseded")
             val detail = error.diagnosticDetail("stage=influx_guard_cycle")
