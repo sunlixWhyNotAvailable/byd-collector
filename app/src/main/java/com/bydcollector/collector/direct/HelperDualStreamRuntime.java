@@ -355,6 +355,8 @@ final class HelperDualStreamRuntime implements AutoCloseable {
             : state.authorizeReplay(token, stream, epoch, now);
     }
 
+    long[] callbackContinuityFrontier(int stream) { return callbacks.continuityFrontier(stream); }
+
     /** Passive STEP2 ownership seam used by the future callback listener; it performs no capture. */
     boolean callbackUsesLiveMemory(int stream) {
         return state.replayAllowed(stream, SystemClock.elapsedRealtime());

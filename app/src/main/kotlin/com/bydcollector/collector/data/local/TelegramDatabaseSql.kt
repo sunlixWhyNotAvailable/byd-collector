@@ -51,11 +51,13 @@ internal object TelegramDatabaseSql {
             "page_key TEXT PRIMARY KEY, page_payload TEXT NOT NULL, completions_json TEXT NOT NULL, " +
             "before_state_json TEXT, sources_json TEXT, messages_json TEXT, " +
             "status TEXT NOT NULL DEFAULT 'pending', next_attempt_at_ms INTEGER NOT NULL DEFAULT 0, " +
-            "updated_at_ms INTEGER NOT NULL DEFAULT 0, last_error TEXT)"
+            "updated_at_ms INTEGER NOT NULL DEFAULT 0, last_error TEXT, " +
+            "attempt_count INTEGER NOT NULL DEFAULT 0, repeat_count INTEGER NOT NULL DEFAULT 0, " +
+            "first_failed_at_ms INTEGER, last_failed_at_ms INTEGER, waiting_outbox_count INTEGER)"
 
     const val CREATE_PAGE_RECEIPTS_TABLE =
         "CREATE TABLE IF NOT EXISTS telegram_page_receipts (page_key TEXT PRIMARY KEY NOT NULL, " +
-            "before_state_json TEXT, sources_json TEXT, messages_json TEXT NOT NULL, " +
+            "before_state_json TEXT, sources_json TEXT, messages_json TEXT, " +
             "completions_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL)"
 
     const val CREATE_COMPLETION_RECEIPTS_TABLE =

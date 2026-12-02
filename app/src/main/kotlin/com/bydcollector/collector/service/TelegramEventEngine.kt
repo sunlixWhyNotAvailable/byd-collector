@@ -1294,6 +1294,8 @@ class TelegramEventEngine(
             textSuffix = location?.takeIf(::isActualLocation)?.takeIf { config.sendLocation }
                 ?.let { formatLocation(it, config.navigatorMask) }?.takeIf(String::isNotEmpty),
             omitCurrent = tripId == null || !hasSummary,
+            waitsForSummaryKey = state.pendingPowerOffLocationTripId
+                ?.takeIf { state.pendingPowerOffLocationPowerSessionId == sessionId }?.let { "$it:summary" },
             tripEnergyEvidence = tripEnergyEvidence(state, metrics, finalEnergyPoint ?: state.powerEnergyPoint, totalMetrics, "off"),
             occurredAtMs = nowMs, sourceIdentity = "power-off:$sessionId"
         )

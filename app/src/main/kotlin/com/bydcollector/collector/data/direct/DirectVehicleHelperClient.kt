@@ -687,10 +687,18 @@ class DirectVehicleHelperClient : DirectVehicleHelper {
     }
 
     /** Capture live helper identity before draining an old spool; spool records can belong to dead owners. */
-    fun observeCallbackSource(stream: Int, onConfirmedDeath: (DirectCallbackSourceLoss) -> Unit) = synchronized(lock) {
+    fun observeCallbackSource(stream: Int, retainedOwners: Set<Pair<String, String>> = emptySet(),
+        onConfirmedDeath: (DirectCallbackSourceLoss) -> Unit) = synchronized(lock) {
         callbackLossObserver = onConfirmedDeath
         val binder = checkNotNull(ensureBinder()) { "helper binder unavailable" }
         if (callbackOwner?.binder !== binder) awaitCallbackBatch(stream, {}, onConfirmedDeath).close()
+        callbackOwner?.let { owner ->
+            retainedOwners.filter { it.first != owner.bootId || it.second != owner.generation }.forEach { previous ->
+                onConfirmedDeath(DirectCallbackSourceLoss(previous.first, previous.second, "helper_replaced",
+                    "Persisted source owner differs from the attached helper", System.currentTimeMillis(),
+                    android.os.SystemClock.elapsedRealtime()))
+            }
+        }
     }
 
     /** One-shot batch wake; the atomic helper-side queue check also covers attach/reconnect. */
@@ -792,16 +800,21 @@ class DirectVehicleHelperClient : DirectVehicleHelper {
             val loss = if (lossMarker == 1) CallbackLoss(reply.readLong(), reply.readLong(), reply.readLong(), reply.readString() ?: error("missing loss reason")) else null
             val error = reply.readString()
             val liveRetainedBytes = reply.readLong()
+            val boot = reply.readString(); val generation = reply.readString()
+            val sourceEpoch = reply.readLong(); val frontier = reply.readLong(); val pending = reply.readInt()
             require(footprint >= 0 && ready >= 0 && bad >= 0 && reply.dataAvail() == 0 &&
                 liveRetainedBytes >= 0 &&
                 (loss == null || (loss.count > 0 && loss.firstWallMs >= 0 && loss.lastWallMs >= loss.firstWallMs && loss.reason.length <= 128))
             ) { "invalid callback status reply" }
-            CallbackSpoolStatus(status, footprint, ready, bad, loss, error, liveRetainedBytes)
+            require(pending in 0..1 && (status != CollectorHelperProtocol.STATUS_OK ||
+                (!boot.isNullOrBlank() && !generation.isNullOrBlank() && sourceEpoch >= 0 && frontier >= 0)))
+            CallbackSpoolStatus(status, footprint, ready, bad, loss, error, liveRetainedBytes,
+                boot, generation, sourceEpoch, frontier, pending == 1)
         } catch (error: DeadObjectException) {
             reportCallbackSourceLoss(binder, "helper_binder_died", error.stackTraceToString())
-            cached = null; CallbackSpoolStatus(STATUS_DEAD_OBJECT, error = error.message ?: "dead binder")
+            cached = null; CallbackSpoolStatus(STATUS_DEAD_OBJECT, error = error.diagnosticDetail("callback status"))
         } catch (error: Exception) {
-            CallbackSpoolStatus(STATUS_CLIENT_ERROR, error = "${error::class.java.simpleName}: ${error.message ?: "no message"}")
+            CallbackSpoolStatus(STATUS_CLIENT_ERROR, error = error.diagnosticDetail("callback status"))
         } finally { data.recycle(); reply.recycle() }
     }
 

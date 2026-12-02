@@ -38,6 +38,68 @@ import kotlin.test.assertTrue
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class)
 class BusinessInputStorageTest {
+    @Test fun boundedBootHistoryKeepsJournalOrderAcrossPages() {
+        val context = RuntimeEnvironment.getApplication()
+        val name = "history_bounds_${System.nanoTime()}.db"
+        val helper = TelemetryDatabaseHelper(context, name)
+        try {
+            val db = helper.writableDatabase
+            val journal = com.bydcollector.collector.data.input.BusinessInputStore({ db })
+            val expected = mutableListOf<Long>()
+            db.beginTransaction()
+            try {
+                repeat(4100) { i ->
+                    val target = i in 2000..2099
+                    val elapsed = if (target) 2099L - i else i.toLong()
+                    val id = journal.enqueueEvaluation(BusinessInputTimerSource("row:$i",
+                        if (target) "target" else "other", "app", i.toLong(), i.toLong(), elapsed))
+                    if (target && elapsed in 10..30) expected += id
+                }
+                db.setTransactionSuccessful()
+            } finally { db.endTransaction() }
+            val actual = mutableListOf<Long>()
+            var after = 0L
+            while (true) {
+                val page = journal.businessInputEventHistory("target", 10, 30, after, 7)
+                if (page.isEmpty()) break
+                actual += page.map { it.id }; after = page.last().id
+            }
+            assertEquals(expected, actual)
+            assertTrue(journal.businessInputEventHistory("absent", 0, 5000).isEmpty())
+        } finally { helper.close(); context.deleteDatabase(name) }
+    }
+
+    @Test fun timerProofSurvivesDatabaseReopen() {
+        val context = RuntimeEnvironment.getApplication()
+        val name = "timer_proof_${System.nanoTime()}.db"
+        var store = newStore(context, name)
+        try {
+            val proof = com.bydcollector.collector.data.input.BusinessInputSourceProof("boot", "helper", 1, 7, 5000)
+            store.enqueueEvaluation(BusinessInputTimerSource("timer:proof", "boot", "app", 1, 10000, 5000, proof))
+            store.close()
+            store = newStore(context, name)
+            val ref = assertNotNull(store.nextPendingBusinessInput())
+            assertEquals(proof, store.loadBusinessInputDelta(ref).timerProof)
+            store.enqueueEvaluation(BusinessInputTimerSource("timer:legacy", "boot", "app", 2, 11000, 6000))
+            val legacy = store.pendingBusinessInputs().last()
+            assertNull(store.loadBusinessInputDelta(legacy).timerProof)
+            // Persistence below the platform boundary: a real parser failure is the diagnostic
+            // input. No Binder/permission/network outcome is manufactured or claimed here.
+            val diagnostic = assertFailsWith<org.json.JSONException> { JSONObject("{broken") }.stackTraceToString()
+            store.enqueueEvaluation(BusinessInputTimerSource("timer:unproven", "boot", "app", 3, 12000, 7000,
+                proofDiagnostic = diagnostic))
+            store.close()
+            store = newStore(context, name)
+            val failed = store.pendingBusinessInputs().last()
+            assertEquals("timer_continuity_unproven", failed.quality)
+            assertEquals("continuity_metadata", failed.errorCategory)
+            assertEquals(diagnostic, failed.errorMessage)
+            val interval = assertNotNull(com.bydcollector.collector.data.energy.EnergyTelemetryProjection.intervalContinuity(
+                emptyMap(), emptyMap(), store.loadBusinessInputDelta(failed)))
+            assertNull(interval.previousValidSinceMs)
+        } finally { store.close(); context.deleteDatabase(name) }
+    }
+
     @Test
     fun capturedAuxVoltagePassesSharedJournalWithoutEnteringEnergyCheckpoint() {
         // Real 27Oct vehicle GET payload, encoded as both GET and callback inputs; no Binder outcome is faked.

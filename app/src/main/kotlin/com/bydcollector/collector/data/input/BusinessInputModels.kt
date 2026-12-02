@@ -47,8 +47,12 @@ data class BusinessInputDelta(
     val readings: List<PollReading> = emptyList(),
     val rawResponseBody: String? = null,
     val sourceInputs: Map<String, NormalizedSourceInput> = emptyMap(),
-    val continuityUpdates: Map<String, BusinessInputContinuity> = emptyMap()
+    val continuityUpdates: Map<String, BusinessInputContinuity> = emptyMap(),
+    val timerProof: BusinessInputSourceProof? = null
 )
+
+data class BusinessInputSourceProof(val bootId: String, val helperGeneration: String, val stream: Int,
+    val sourceEpoch: Long, val frontierElapsedMs: Long)
 
 enum class BusinessContinuityState(val storageValue: String) {
     AVAILABLE("available"),
@@ -76,7 +80,9 @@ data class BusinessInputTimerSource(
     val generation: String,
     val sequence: Long,
     val wallMs: Long,
-    val elapsedMs: Long
+    val elapsedMs: Long,
+    val proof: BusinessInputSourceProof? = null,
+    val proofDiagnostic: String? = null
 )
 
 object BusinessInputCheckpointKeys {

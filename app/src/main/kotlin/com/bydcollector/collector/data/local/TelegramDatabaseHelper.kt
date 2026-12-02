@@ -137,6 +137,38 @@ class TelegramDatabaseHelper(
                 "SELECT sequence, identity, 0 FROM telegram_trip_completion_receipt")
         }
         if (oldVersion < 3) seedLegacyRateLimitCooldown(db)
+        if (oldVersion < 10) {
+            addColumn(db, "telegram_unconfirmed_business_recovery", "attempt_count", "INTEGER NOT NULL DEFAULT 0")
+            addColumn(db, "telegram_unconfirmed_business_recovery", "repeat_count", "INTEGER NOT NULL DEFAULT 0")
+            addColumn(db, "telegram_unconfirmed_business_recovery", "first_failed_at_ms", "INTEGER")
+            addColumn(db, "telegram_unconfirmed_business_recovery", "last_failed_at_ms", "INTEGER")
+            addColumn(db, "telegram_unconfirmed_business_recovery", "waiting_outbox_count", "INTEGER")
+            // Preserve old evidence, including the distinction between unknown and a proved empty batch.
+            db.execSQL("ALTER TABLE telegram_page_receipts RENAME TO telegram_page_receipts_v9")
+            db.execSQL(TelegramDatabaseSql.CREATE_PAGE_RECEIPTS_TABLE)
+            db.execSQL("INSERT INTO telegram_page_receipts SELECT * FROM telegram_page_receipts_v9")
+            db.execSQL("DROP TABLE telegram_page_receipts_v9")
+            db.execSQL("INSERT OR IGNORE INTO telegram_completion_receipts(sequence, identity, created_at_ms) " +
+                "SELECT sequence, identity, 0 FROM telegram_trip_completion_receipt")
+            db.rawQuery("SELECT page_key, completions_json FROM telegram_business_page_receipt WHERE singleton=1", null).use { c ->
+                if (c.moveToFirst()) {
+                    val completions = org.json.JSONArray(c.getString(1))
+                    for (i in 0 until completions.length()) {
+                        val entry = completions.getJSONObject(i)
+                        val sequence = entry.getLong("sequence"); val identity = entry.getString("identity")
+                        require(sequence > 0 && identity.isNotBlank())
+                        db.insertWithOnConflict("telegram_completion_receipts", null, ContentValues().apply {
+                            put("sequence", sequence); put("identity", identity); put("created_at_ms", 0)
+                        }, SQLiteDatabase.CONFLICT_IGNORE)
+                        db.rawQuery("SELECT identity FROM telegram_completion_receipts WHERE sequence=?",
+                            arrayOf(sequence.toString())).use { check(it.moveToFirst() && it.getString(0) == identity) }
+                    }
+                    db.insertWithOnConflict("telegram_page_receipts", null, ContentValues().apply {
+                        put("page_key", c.getString(0)); put("completions_json", c.getString(1)); put("created_at_ms", 0)
+                    }, SQLiteDatabase.CONFLICT_IGNORE)
+                }
+            }
+        }
     }
 
     private fun addColumn(db: SQLiteDatabase, table: String, column: String, declaration: String) {
@@ -156,7 +188,7 @@ class TelegramDatabaseHelper(
 
     companion object {
         const val DATABASE_NAME = "bydcollector_telegram.db"
-        const val DATABASE_VERSION = 9
+        const val DATABASE_VERSION = 10
         const val MAX_PENDING = 1_000L
         const val RETENTION_MS = 30L * 24L * 60L * 60L * 1_000L
         const val LEGACY_UNCLAIMED_BOT_SCOPE = "__legacy_unclaimed__"

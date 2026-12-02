@@ -23,6 +23,39 @@ import kotlin.test.assertTrue
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class)
 class TripBusinessInputCursorTest {
+    @Test fun replayCannotClearOrReplaceLiveSpeedButLiveLossStillClearsIt() {
+        val context = RuntimeEnvironment.getApplication()
+        val name = "speed_replay_${System.nanoTime()}.db"
+        val key = "speed_1013_-1807745016_7"
+        val normalizer = com.bydcollector.collector.data.normalized.VehicleStateNormalizer()
+        try {
+            TripStore(TripDatabaseHelper(context, name)).use { store ->
+                val runtime = TripRuntimeCoordinator(context, store, { true }, { false }, {}, { true }, {},
+                    { _, _, _ -> }, bootIdProvider = { "business-test-boot" })
+                fun feed(id: Long, speed: Float?, live: Boolean) {
+                    val ms = id * 1000
+                    val at = java.time.Instant.ofEpochMilli(1_800_000_000_000L + ms).toString()
+                    val source = stamp("mixed:$id", ms, at)
+                    val inputs = speed?.let { mapOf(key to com.bydcollector.collector.data.normalized.NormalizedSourceInput(
+                        PollReading(key, it.toRawBits().toString(), it.toString()), source, null)) }.orEmpty()
+                    runtime.onBusinessInput("mixed", id, source.identity, at, emptyList(),
+                        normalizer.normalizeSparse(inputs, inputs.keys), live, eventSourceStamp = source,
+                        continuousSources = inputs.keys.associateWith { ms }).get(5, TimeUnit.SECONDS)
+                }
+                try {
+                    feed(1, 40f, true)
+                    assertEquals(40.0, runtime.vehicleSpeedAt(1000))
+                    feed(2, null, false)
+                    assertEquals(40.0, runtime.vehicleSpeedAt(2000))
+                    feed(3, null, true)
+                    assertNull(runtime.vehicleSpeedAt(3000))
+                    feed(4, 50f, false)
+                    assertNull(runtime.vehicleSpeedAt(4000))
+                } finally { runtime.close() }
+            }
+        } finally { context.deleteDatabase(name) }
+    }
+
     @Test fun gpsSpeedUsesOnlyCommittedBusinessInputsAndPages() {
         val context = RuntimeEnvironment.getApplication()
         val name = "trip_speed_commit_${System.nanoTime()}.db"

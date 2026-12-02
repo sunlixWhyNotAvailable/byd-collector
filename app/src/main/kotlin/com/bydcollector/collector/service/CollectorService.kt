@@ -223,6 +223,9 @@ class CollectorService : Service() {
     @Volatile private var mainNormalizationFault: String? = null
     private val businessDrainLock = Any()
     private val pendingMainSourceLoss = java.util.concurrent.ConcurrentLinkedQueue<DirectCallbackSourceLoss>()
+    private val businessTimerHelper = DirectVehicleHelperClient()
+    private var nextBusinessCleanupElapsedMs = 0L
+    private var businessCleanupFailure: String? = null
     private val observedCallbackLoss = arrayOfNulls<String>(2)
     private var businessGeneration: String? = null
     private var businessInputs: Map<String, NormalizedSourceInput> = emptyMap()
@@ -1102,13 +1105,21 @@ class CollectorService : Service() {
         val queueStatus = CallbackQueueStatusTracker()
         val helper = DirectVehicleHelperClient()
         val drain = callbackDrain(helper, stream, queueStatus)
+        var retainedOwnerChecked = false
         return CallbackIntakeWorker(
             threadName = "byd-callback-intake-$stream",
             ready = { DirectStreamController.credentials(stream) != null },
             drain = {
                 val ticket = telegramTelemetryHealth.beginObservation()
                 try {
-                    helper.observeCallbackSource(stream) { loss -> onConfirmedCallbackSourceLoss(stream, loss) }
+                    val retainedOwners = if (stream == CollectorHelperProtocol.STREAM_MAIN && !retainedOwnerChecked)
+                        (applicationContext as BydCollectorApplication).withDatabaseRead {
+                            store.loadBusinessInputContinuityCheckpoint().values.mapNotNull {
+                                it.helperGeneration?.let { generation -> it.stamp.bootId to generation }
+                            }.toSet()
+                        } else emptySet()
+                    helper.observeCallbackSource(stream, retainedOwners) { loss -> onConfirmedCallbackSourceLoss(stream, loss) }
+                    retainedOwnerChecked = true
                 } catch (error: Exception) {
                     if (stream == CollectorHelperProtocol.STREAM_MAIN && error !is InterruptedException) {
                         telegramTelemetryHealth.observe(TelegramTelemetryHealth.Channel.CALLBACK, ticket,
@@ -1412,16 +1423,55 @@ class CollectorService : Service() {
             .let { if (pendingPage == null) it else it.take(pendingPage.entries.size) }
         pendingPage?.requireReferences(refs)
         if (refs.isEmpty()) {
+            if (SystemClock.elapsedRealtime() >= nextBusinessCleanupElapsedMs) {
+                try {
+                    // The business owner prevents a new handoff while both durable frontiers are checked.
+                    application.withDatabaseRead {
+                        check(selectedStore.businessInputGeneration() == generation)
+                        checkNotNull(application.telegramStoreOrNull()).reconcileBusinessPageReceipts(
+                            generation, selectedStore.completedBusinessInputId(), trips.pendingBusinessPage()?.key)
+                    }
+                    trips.maintainEnergyBoundaries()
+                    businessCleanupFailure = null
+                    nextBusinessCleanupElapsedMs = SystemClock.elapsedRealtime() + 30_000L
+                } catch (error: Exception) {
+                    if (error is InterruptedException) throw error
+                    nextBusinessCleanupElapsedMs = SystemClock.elapsedRealtime() + 300_000L
+                    val detail = error.diagnosticDetail("business metadata cleanup; ACK already independent")
+                    if (businessCleanupFailure != detail) {
+                        businessCleanupFailure = detail
+                        try { selectedStore.recordEvent("business_cleanup_pending", "Business metadata cleanup remains pending", detail) }
+                        catch (logging: Exception) { error.addSuppressed(logging); android.util.Log.e("BydCollector", "Cleanup diagnostic failed", error) }
+                    }
+                }
+            }
             val active = synchronized(energyCoordinator) { energyCoordinator.runtimeStatus().active }
             val telegramDue = settings.isTelegramEnabled() &&
                 telegramCoordinator?.detectorDeadlineAtMs?.let { it <= System.currentTimeMillis() } == true
             if (!maintenanceDrain && (telegramDue || (active && mainPollingRunning.get() &&
                 SystemClock.elapsedRealtime() >= nextBusinessTimerElapsedMs))) {
-                val elapsed = SystemClock.elapsedRealtime()
+                // Service metadata only: never a periodic vehicle GET. Earlier callback records
+                // must reach Main before a timer is allowed to extend their value.
+                val status = businessTimerHelper.callbackSpoolStatus(CollectorHelperProtocol.STREAM_MAIN)
+                if (status.ok && (status.capturePending || status.readyBatches > 0)) {
+                    scheduleBusinessTimer(true)
+                    return@synchronized false
+                }
+                // Loss/quarantine counters retain historical evidence. Current epochs and durable
+                // source-loss boundaries, rather than an old aggregate counter, govern continuity.
+                val proof = if (status.ok)
+                    com.bydcollector.collector.data.input.BusinessInputSourceProof(
+                        checkNotNull(status.helperBootId), checkNotNull(status.helperGeneration),
+                        CollectorHelperProtocol.STREAM_MAIN, status.sourceEpoch, status.frontierElapsedMs) else null
+                val elapsed = proof?.frontierElapsedMs ?: SystemClock.elapsedRealtime()
+                val proofDiagnostic = if (status.ok) null else org.json.JSONObject()
+                    .put("operation", "callback_status").put("status", status.status)
+                    .put("diagnostic", status.error ?: org.json.JSONObject.NULL).toString()
                 val source = businessTimerSource.capture(elapsed)
                 application.withDatabaseRead {
                     selectedStore.enqueueEvaluation(BusinessInputTimerSource(source.identity, source.bootId,
-                        checkNotNull(source.generatorId), checkNotNull(source.sequence), System.currentTimeMillis(), elapsed), sessionId)
+                        checkNotNull(source.generatorId), checkNotNull(source.sequence), System.currentTimeMillis(), elapsed,
+                        proof, proofDiagnostic), sessionId)
                 }
                 nextBusinessTimerElapsedMs = elapsed + 1_000L
                 scheduleBusinessTimer(true)
@@ -1639,7 +1689,7 @@ class CollectorService : Service() {
                             ?.let(coordinator::deliverPreparedPowerOff)
                     }
                 }
-                val deadline = coordinator.processBusinessPage(page.key, BusinessPage.sourceEvidence(deltas)) {
+                val deadline = coordinator.processBusinessPage(page.key) {
                     deltas.zip(page.entries).forEach { (delta, entry) ->
                         checkBusinessOwner()
                         val ref = delta.ref
@@ -1777,7 +1827,19 @@ class CollectorService : Service() {
             if (telegram.hasTripCompletionReceipt(intent.sequence, intent.identity)) trips.acknowledgeCompletion(intent.sequence, intent.identity)
         }
         trips.acknowledgeBusinessPage(page.key)
-        checkNotNull(telegramCoordinator).releaseBusinessPageReceipt(page.key)
+        try { checkNotNull(telegramCoordinator).releaseBusinessPageReceipt(page.key) }
+        catch (error: Exception) {
+            if (error is InterruptedException) throw error
+            // Both ACKs are durable. A failed optional delete leaves a proof for reconciliation;
+            // it must not turn the successfully consumed page into a collection failure.
+            nextBusinessCleanupElapsedMs = SystemClock.elapsedRealtime() + 300_000L
+            val detail = error.diagnosticDetail("Telegram page-receipt cleanup after durable ACK")
+            if (businessCleanupFailure != detail) {
+                businessCleanupFailure = detail
+                try { store.recordEvent("business_receipt_cleanup_pending", "Receipt cleanup remains pending", detail) }
+                catch (logging: Exception) { error.addSuppressed(logging); Log.e("BydCollector", "Receipt cleanup diagnostic failed", error) }
+            }
+        }
     }
 
     private fun checkBusinessOwner() {

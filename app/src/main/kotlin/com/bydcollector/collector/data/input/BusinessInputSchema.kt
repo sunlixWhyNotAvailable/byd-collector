@@ -48,6 +48,10 @@ object BusinessInputSchema {
     }
 
     fun create(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS business_input_timer_proofs (input_id INTEGER PRIMARY KEY, " +
+            "boot_id TEXT NOT NULL, helper_generation TEXT NOT NULL, stream INTEGER NOT NULL, " +
+            "source_epoch INTEGER NOT NULL, frontier_elapsed_ms INTEGER NOT NULL, " +
+            "FOREIGN KEY(input_id) REFERENCES business_input_journal(id) ON DELETE CASCADE)")
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS business_input_meta (

@@ -76,8 +76,6 @@ public interface TelegramDeliveryStore {
 
     fun discardPreparedTelegramDeliveryAttempt(attemptId: String): Boolean
 
-    fun quarantineConflictingTelegramAttempt(attempt: TelegramPersistedDeliveryAttempt, diagnostic: String)
-
     fun protectedTelegramOutboxIds(): Set<Long>
 }
 
@@ -113,6 +111,9 @@ internal data class TelegramBusinessRecovery(
     val sourcesJson: String?,
     val messagesJson: String?
 )
+
+internal class TelegramRecoveryCapacityException(val queued: Long, val additional: Int) :
+    IllegalStateException("Archived Telegram work retained until outbox has capacity: queued=$queued additional=$additional")
 
 data class TelegramOutboxMessage(
     val dedupeKey: String,

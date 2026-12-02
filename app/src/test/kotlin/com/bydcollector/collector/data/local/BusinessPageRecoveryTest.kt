@@ -25,6 +25,142 @@ import kotlin.test.*
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class)
 class BusinessPageRecoveryTest {
+    @Test fun finalSummaryWaitsForActualParentAndLeavesIndependentMessageEligible() {
+        val context = RuntimeEnvironment.getApplication()
+        val name = "summary-dependency.db"
+        try {
+            TelegramStore(context, TelegramDatabaseHelper(context, name)).use { store ->
+                // Acquisition/deadline timestamps are inputs; no HTTP result or retry outcome is substituted.
+                store.commitTelegramEvents(listOf(TelegramOutboxMessage("trip:summary", "trip_summary", "parking")), null, 100_000)
+                store.commitTelegramEvents(listOf(
+                    TelegramOutboxMessage("session:final_summary", "trip_summary", "final", "trip:summary"),
+                    TelegramOutboxMessage("independent", "charge", "independent")), null, 50_000)
+            }
+            TelegramStore(context, TelegramDatabaseHelper(context, name)).use { store ->
+                assertEquals("trip:summary", store.telegramMessageByDedupeKey("session:final_summary")?.waitsForSummaryKey)
+                assertEquals("independent", store.oldestDueTelegramMessage(90_000)?.dedupeKey)
+                store.commitTelegramEvents(listOf(
+                    TelegramOutboxMessage("other:final_summary", "trip_summary", "no actual parent", "absent:summary")), null, 50_000)
+                assertNull(store.telegramMessageByDedupeKey("other:final_summary")?.waitsForSummaryKey)
+            }
+        } finally { context.deleteDatabase(name) }
+    }
+
+    @Test fun orphanReceiptCleanupRequiresMainAndTripsFrontiers() {
+        val context = RuntimeEnvironment.getApplication()
+        val names = listOf("orphan-main.db", "orphan-trips.db", "orphan-telegram.db")
+        try {
+            TelemetryDatabaseHelper(context, names[0]).use { main ->
+                val journal = BusinessInputStore({ main.writableDatabase })
+                repeat(4) { journal.enqueueEvaluation(BusinessInputTimerSource("timer:$it", "boot", "app", it.toLong(), it.toLong(), it.toLong())) }
+                val refs = journal.pendingBusinessInputs()
+                refs.take(2).forEach { assertTrue(journal.completeBusinessInput(it, emptyMap())) }
+                val generation = journal.businessInputGeneration()
+                val first = "$generation:${refs[0].id}:${refs[1].id}"
+                val active = BusinessPage(generation, "boot", refs.drop(2).map { BusinessPageEntry(it.id, it.sourceIdentity, null, false, null) })
+                TripStore(TripDatabaseHelper(context, names[1])).use { trips ->
+                    trips.replaceBusinessPage(active)
+                    TelegramStore(context, TelegramDatabaseHelper(context, names[2])).use { telegram ->
+                        listOf(first, active.key, "other-generation:1:2").forEach {
+                            telegram.commitTelegramEvents(emptyList(), null, businessPageKey = it)
+                        }
+                        assertEquals(1, telegram.reconcileBusinessPageReceipts(generation,
+                            main.readableDatabase.rawQuery("SELECT completed_input_id FROM business_input_meta", null)
+                                .use { check(it.moveToFirst()); it.getLong(0) }, trips.pendingBusinessPage()?.key))
+                        assertFalse(telegram.hasBusinessPageReceipt(first))
+                        assertTrue(telegram.hasBusinessPageReceipt(active.key))
+                        assertTrue(telegram.hasBusinessPageReceipt("other-generation:1:2"))
+                    }
+                }
+            }
+        } finally { names.forEach(context::deleteDatabase) }
+    }
+
+    @Test fun corruptCleanupInputCannotTurnCommittedAckIntoFailure() {
+        val context = RuntimeEnvironment.getApplication()
+        val name = "ack-cleanup.db"
+        val completion = TripCompletionIntent(1, "completion", "2026-12-02T09:00:00Z")
+        val page = BusinessPage("generation", "boot", listOf(BusinessPageEntry(1, "source", null, false, null)))
+        try {
+            TripStore(TripDatabaseHelper(context, name)).use { trips ->
+                trips.replaceCompletionState(1, listOf(completion))
+                trips.replaceBusinessPage(page)
+                context.openOrCreateDatabase(name, 0, null).use { db ->
+                    db.execSQL("INSERT INTO energy_runtime_state VALUES(1, '{broken', NULL, '2026-12-02T09:00:00Z')")
+                }
+                assertTrue(trips.acknowledgeCompletion(completion.sequence, completion.identity))
+                trips.acknowledgeBusinessPage(page.key)
+                assertTrue(trips.allPendingCompletions().isEmpty())
+                assertNull(trips.pendingBusinessPage())
+                assertFailsWith<org.json.JSONException> { trips.maintainEnergyBoundaries() }
+                assertTrue(trips.allPendingCompletions().isEmpty())
+                assertNull(trips.pendingBusinessPage())
+            }
+        } finally { context.deleteDatabase(name) }
+    }
+
+    @Test fun actualPayloadFailureBacksOffAndRetainsOriginalCauseAcrossReopen() {
+        val context = RuntimeEnvironment.getApplication()
+        val name = "recovery-backoff-${System.nanoTime()}.db"
+        val page = BusinessPage("backoff", "boot", listOf(BusinessPageEntry(1, "source", null, false, null)))
+        val error = assertFailsWith<org.json.JSONException> { org.json.JSONObject("{broken") }
+        try {
+            TelegramStore(context, TelegramDatabaseHelper(context, name)).use { it.archiveUnconfirmedBusinessPage(page, emptyList()) }
+            var at = 1000L
+            listOf(30000L, 60000L, 120000L, 300000L, 300000L).forEachIndexed { index, delay ->
+                TelegramStore(context, TelegramDatabaseHelper(context, name)).use { store ->
+                    assertEquals(index == 0, store.failBusinessRecovery(page.key, error, false, at))
+                    assertEquals(at + delay, store.businessRecoveryDeadline())
+                    assertNull(store.nextBusinessRecovery(at + delay - 1))
+                    assertNotNull(store.nextBusinessRecovery(at + delay))
+                    val diagnostic = store.recoveryDiagnosticLines().joinToString("\n")
+                    assertContains(diagnostic, "org.json.JSONException")
+                    assertContains(diagnostic, "\"repeat_count\":${index + 1}")
+                }
+                at += delay
+            }
+        } finally { context.deleteDatabase(name) }
+    }
+
+    @Test fun v9SingletonMigratesAllCompletionsAndRecoveryCannotReplaceIt() {
+        val context = RuntimeEnvironment.getApplication()
+        val name = "receipt-v9-${System.nanoTime()}.db"
+        try {
+            TelegramDatabaseHelper(context, name).use { helper ->
+                val db = helper.writableDatabase
+                db.execSQL("DROP TABLE telegram_page_receipts")
+                db.execSQL("CREATE TABLE telegram_page_receipts (page_key TEXT PRIMARY KEY NOT NULL, " +
+                    "before_state_json TEXT, sources_json TEXT, messages_json TEXT NOT NULL, " +
+                    "completions_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL)")
+                db.execSQL("INSERT INTO telegram_page_receipts VALUES('with-evidence', 'state', 'sources', '[]', '[]', 1)")
+                db.execSQL("INSERT INTO telegram_business_page_receipt VALUES(1, 'legacy-page', ?)",
+                    arrayOf("[{\"sequence\":11,\"identity\":\"eleven\"},{\"sequence\":12,\"identity\":\"twelve\"}]"))
+                db.execSQL("INSERT INTO telegram_trip_completion_receipt VALUES(1, 12, 'twelve')")
+                db.version = 9
+            }
+            TelegramStore(context, TelegramDatabaseHelper(context, name)).use { store ->
+                assertTrue(store.hasBusinessPageReceipt("legacy-page"))
+                assertTrue(store.hasTripCompletionReceipt(11, "eleven"))
+                assertTrue(store.hasTripCompletionReceipt(12, "twelve"))
+                val page = BusinessPage("recovery", "boot", listOf(BusinessPageEntry(1, "source", null, false, null)))
+                store.archiveUnconfirmedBusinessPage(page, emptyList())
+                store.completeBusinessRecovery(page.key, emptyList(), emptyList(), emptyMap(), 1000, emptySet(),
+                    "Full event evidence unavailable")
+            }
+            TelegramDatabaseHelper(context, name).use { helper ->
+                helper.readableDatabase.rawQuery("SELECT page_key FROM telegram_business_page_receipt", null).use {
+                    assertTrue(it.moveToFirst()); assertEquals("legacy-page", it.getString(0))
+                }
+                helper.readableDatabase.rawQuery("SELECT messages_json FROM telegram_page_receipts WHERE page_key='legacy-page'", null).use {
+                    assertTrue(it.moveToFirst()); assertTrue(it.isNull(0))
+                }
+                helper.readableDatabase.rawQuery("SELECT sources_json, messages_json FROM telegram_page_receipts WHERE page_key='with-evidence'", null).use {
+                    assertTrue(it.moveToFirst()); assertEquals("sources", it.getString(0)); assertEquals("[]", it.getString(1))
+                }
+            }
+        } finally { context.deleteDatabase(name) }
+    }
+
     @Test fun archivedRecoveryCannotEvictAnAlreadyFullOutbox() {
         val context = RuntimeEnvironment.getApplication()
         val name = "recovery-capacity.db"
@@ -529,7 +665,7 @@ class BusinessPageRecoveryTest {
                 assertEquals("4", store.loadBusinessInputCheckpoint().getValue("gearbox_1011_555745336_5").reading.rawValue)
                 assertEquals(0, store.completeBusinessPage(generation, refs, updates, emptyMap(), observations).observedCount)
                 TelemetryDatabaseHelper(context, names[0]).use { helper ->
-                    assertEquals(20, helper.readableDatabase.version)
+                    assertEquals(TelemetryDatabaseHelper.DATABASE_VERSION, helper.readableDatabase.version)
                     assertCheckpointKeyConstraints(helper.writableDatabase)
                     helper.readableDatabase.rawQuery("SELECT COUNT(*) FROM business_input_receipts", null).use {
                         assertTrue(it.moveToFirst()); assertEquals(refs.size + 1, it.getInt(0))

@@ -226,7 +226,7 @@ class TripRuntimeCoordinator(
                     }
                 )
                 val speedElapsedMs = snapshot.speedElapsedMs
-                val updateSpeed: (() -> Unit)? = if (currentStamp?.bootId == bootId && snapshot.speedKmh == null) {
+                val updateSpeed: (() -> Unit)? = if (liveTelemetry && currentStamp?.bootId == bootId && snapshot.speedKmh == null) {
                     { vehicleSpeedReference.clear() }
                 } else if (liveTelemetry && speedElapsedMs != null && snapshot.speedBootId == bootId) {
                     val speedSources = NormalizedFieldCatalog.fields.first { it.fieldKey == "speed_kmh" }

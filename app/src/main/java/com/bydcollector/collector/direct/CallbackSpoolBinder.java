@@ -357,6 +357,7 @@ public final class CallbackSpoolBinder implements AutoCloseable {
         } else {
             reply.writeInt(status); reply.writeLong(0L); reply.writeInt(0); reply.writeInt(0);
             writeLoss(reply, null); reply.writeString(error); reply.writeLong(0L);
+            reply.writeString(null); reply.writeString(null); reply.writeLong(-1L); reply.writeLong(-1L); reply.writeInt(1);
         }
     }
 

@@ -72,6 +72,8 @@ final class HelperCallbackController implements AutoCloseable {
     }
 
     private final Object lock = new Object();
+    private final java.util.concurrent.atomic.AtomicInteger callbacksAcquiring = new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicIntegerArray sourceReadsAcquiring = new java.util.concurrent.atomic.AtomicIntegerArray(3);
     private final Object kpiLock = new Object();
     private final String bootId;
     private final String generation;
@@ -296,6 +298,21 @@ final class HelperCallbackController implements AutoCloseable {
         synchronized (lock) { return inFlightBytes[stream] != 0L; }
     }
 
+    /** A frontier is usable only after all earlier source records have left the capture queue. */
+    long[] continuityFrontier(int stream) {
+        synchronized (lock) {
+            long frontier = nowElapsed();
+            // Energy is a Main consumer. Secondary status does not promise a proven capture frontier.
+            if (stream != CollectorHelperProtocol.STREAM_MAIN)
+                return new long[] { sourceEpoch[stream], frontier, 1L };
+            TelemetryCallbackQueue.Snapshot queue = queues[stream].snapshot();
+            boolean pending = callbacksAcquiring.get() != 0 || inFlightBytes[stream] != 0L ||
+                queue.recordCount != 0 || queue.loss != null || closed || !capturePermitted[stream] ||
+                sourceReadsAcquiring.get(stream) != 0 || (autoservice != null && !autoservice.available());
+            return new long[] { sourceEpoch[stream], frontier, pending ? 1L : 0L };
+        }
+    }
+
     List<Integer> takeDueSecondaryOrdinals(int limit) {
         return secondaryDue.takeDue(nowElapsed(), Math.min(128, limit));
     }
@@ -502,6 +519,8 @@ final class HelperCallbackController implements AutoCloseable {
     CollectorHelperDaemon.BatchResult readHybrid(
         int stream, List<CollectorHelperDaemon.Address> rows, boolean forceAll, Poller poller
     ) throws Throwable {
+        sourceReadsAcquiring.incrementAndGet(stream);
+        try {
         long now = nowElapsed();
         List<CollectorHelperDaemon.Address> polls = new ArrayList<>();
         List<Integer> indexes = new ArrayList<>();
@@ -712,6 +731,7 @@ final class HelperCallbackController implements AutoCloseable {
             polled.groupFailureCount, polled.elapsedMs,
             lineagedValues.toArray(new CollectorHelperDaemon.ReadValue[0]), requestedIndices,
             noWork, positiveDelay(replyNow, nextDue), polled.error);
+        } finally { sourceReadsAcquiring.decrementAndGet(stream); }
     }
 
     private void rescheduleFailedPoll(
@@ -1401,6 +1421,8 @@ final class HelperCallbackController implements AutoCloseable {
     }
 
     private void onCallback(int dev, int fid, int type, int rawBits, byte[] bytes, long binding) {
+        callbacksAcquiring.incrementAndGet();
+        try {
         long wall = wallClock.getAsLong();
         long elapsed = nowElapsed();
         captureKpi(dev, fid, type, rawBits, bytes, wall, elapsed, binding);
@@ -1438,6 +1460,7 @@ final class HelperCallbackController implements AutoCloseable {
                 scheduleFlushLocked(stream, queues[stream].nextFlushDelayMs(elapsed));
             }
         }
+        } finally { callbacksAcquiring.decrementAndGet(); }
     }
 
     private void onListenerError(int code, String message, long binding) {

@@ -37,8 +37,7 @@ class TelegramStore(
         businessPageKey: String? = null,
         pageCompletions: List<Pair<Long, String>> = emptyList(),
         tripReportEvidence: Map<String, JSONObject> = emptyMap(),
-        beforePageState: String? = null,
-        pageSources: String? = null
+        updateLegacyPageReceipt: Boolean = true
     ): List<TelegramEnqueueResult> {
         require((completionSequence == null) == (completionIdentity == null))
         require(pageCompletions.isEmpty() || businessPageKey != null)
@@ -88,7 +87,7 @@ class TelegramStore(
             }
             businessPageKey?.let { key ->
                 require(key.isNotBlank())
-                check(db.insertWithOnConflict("telegram_business_page_receipt", null, ContentValues().apply {
+                if (updateLegacyPageReceipt) check(db.insertWithOnConflict("telegram_business_page_receipt", null, ContentValues().apply {
                     put("singleton", 1); put("page_key", key)
                     put("completions_json", JSONArray().apply {
                         pageCompletions.forEach { (sequence, identity) ->
@@ -98,8 +97,7 @@ class TelegramStore(
                     }.toString())
                 }, SQLiteDatabase.CONFLICT_REPLACE) != -1L) { "Telegram business page receipt failed" }
                 db.insertOrThrow("telegram_page_receipts", null, ContentValues().apply {
-                    put("page_key", key); put("before_state_json", beforePageState); put("sources_json", pageSources)
-                    put("messages_json", com.bydcollector.collector.telegram.encodeTelegramMessages(messages)); put("created_at_ms", nowMs)
+                    put("page_key", key); put("created_at_ms", nowMs)
                     put("completions_json", JSONArray().apply {
                         completions.forEach { (sequence, identity) ->
                             put(JSONObject().put("sequence", sequence).put("identity", identity))
@@ -213,7 +211,8 @@ class TelegramStore(
             }
             db.rawQuery("SELECT page_key, status, next_attempt_at_ms, updated_at_ms, last_error, " +
                 "before_state_json IS NOT NULL, sources_json IS NOT NULL, messages_json IS NOT NULL, " +
-                "length(page_payload), length(completions_json) FROM telegram_unconfirmed_business_recovery " +
+                "length(page_payload), length(completions_json), attempt_count, repeat_count, " +
+                "first_failed_at_ms, last_failed_at_ms, waiting_outbox_count FROM telegram_unconfirmed_business_recovery " +
                 "ORDER BY updated_at_ms DESC, page_key LIMIT 21", null).use { cursor ->
                 add("telegram_business_recovery_rows_truncated=${cursor.count > 20}")
                 while (cursor.moveToNext() && cursor.position < 20) {
@@ -221,7 +220,11 @@ class TelegramStore(
                         .put("status", cursor.getString(1)).put("next_attempt_at_ms", cursor.getLong(2)).put("updated_at_ms", cursor.getLong(3))
                         .put("last_error", if (cursor.isNull(4)) JSONObject.NULL else safeError(cursor.getString(4)))
                         .put("before_state_saved", cursor.getInt(5) != 0).put("sources_saved", cursor.getInt(6) != 0)
-                        .put("messages_saved", cursor.getInt(7) != 0).put("page_chars", cursor.getLong(8)).put("completions_chars", cursor.getLong(9)))
+                        .put("messages_saved", cursor.getInt(7) != 0).put("page_chars", cursor.getLong(8)).put("completions_chars", cursor.getLong(9))
+                        .put("attempt_count", cursor.getLong(10)).put("repeat_count", cursor.getLong(11))
+                        .put("first_failed_at_ms", if (cursor.isNull(12)) JSONObject.NULL else cursor.getLong(12))
+                        .put("last_failed_at_ms", if (cursor.isNull(13)) JSONObject.NULL else cursor.getLong(13))
+                        .put("waiting_outbox_count", if (cursor.isNull(14)) JSONObject.NULL else cursor.getLong(14)))
                 }
             }
             activeTelegramDeliveryAttempt()?.let { attempt ->
@@ -279,24 +282,77 @@ class TelegramStore(
         ensureDeliveryDurable()
     }
 
+    /** Called at the serialized business frontier, never before the durable Main/Trips ACK. */
+    internal fun reconcileBusinessPageReceipts(generation: String, completedId: Long, pendingKey: String?): Int {
+        val db = helper.writableDatabase
+        var removed = 0
+        db.beginTransactionNonExclusive()
+        try {
+            val prefix = "$generation:"
+            val candidates = db.rawQuery("SELECT page_key FROM telegram_page_receipts " +
+                "WHERE substr(page_key,1,?)=? ORDER BY created_at_ms, page_key LIMIT 64",
+                arrayOf(prefix.length.toString(), prefix)).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
+            for (key in candidates) {
+                if (key == pendingKey) continue
+                val range = key.removePrefix(prefix).split(':')
+                val first = range.getOrNull(0)?.toLongOrNull() ?: continue
+                val last = range.getOrNull(1)?.toLongOrNull() ?: continue
+                if (range.size != 2 || first <= 0 || last < first || last > completedId) continue
+                removed += db.delete("telegram_page_receipts", "page_key=?", arrayOf(key))
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        if (removed > 0) ensureDeliveryDurable()
+        return removed
+    }
+
     internal fun businessRecoveryDeadline(): Long? = helper.readableDatabase.rawQuery(
-        "SELECT MIN(next_attempt_at_ms) FROM telegram_unconfirmed_business_recovery WHERE status='pending'", null
+        "SELECT MIN(CASE WHEN status='waiting_capacity' THEN 0 ELSE next_attempt_at_ms END) " +
+            "FROM telegram_unconfirmed_business_recovery WHERE status='pending' OR " +
+            "(status='waiting_capacity' AND (SELECT COUNT(*) FROM telegram_outbox)<waiting_outbox_count)", null
     ).use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null }
 
     internal fun nextBusinessRecovery(nowMs: Long): TelegramBusinessRecovery? = helper.readableDatabase.rawQuery(
         "SELECT page_key, page_payload, completions_json, before_state_json, sources_json, messages_json " +
-            "FROM telegram_unconfirmed_business_recovery WHERE status='pending' AND next_attempt_at_ms<=? " +
+            "FROM telegram_unconfirmed_business_recovery WHERE (status='pending' AND next_attempt_at_ms<=?) OR " +
+            "(status='waiting_capacity' AND (SELECT COUNT(*) FROM telegram_outbox)<waiting_outbox_count) " +
             "ORDER BY updated_at_ms, page_key LIMIT 1", arrayOf(nowMs.toString())
     ).use { if (!it.moveToFirst()) null else TelegramBusinessRecovery(it.getString(0), it.getString(1),
         it.getString(2), it.getString(3), it.getString(4), it.getString(5)) }
 
-    internal fun failBusinessRecovery(key: String, error: Throwable, sourceUnavailable: Boolean, nowMs: Long) {
+    internal fun waitForBusinessRecoveryCapacity(key: String, queued: Long, nowMs: Long) {
         check(helper.writableDatabase.update("telegram_unconfirmed_business_recovery", ContentValues().apply {
-            put("status", if (sourceUnavailable) "source_unavailable" else "pending")
-            put("last_error", error.stackTraceToString()); put("updated_at_ms", nowMs)
-            put("next_attempt_at_ms", nowMs + 30_000L)
+            put("status", "waiting_capacity"); put("waiting_outbox_count", queued); put("updated_at_ms", nowMs)
         }, "page_key=?", arrayOf(key)) == 1)
         ensureDeliveryDurable()
+    }
+
+    /** Returns whether a new full diagnostic needs recording; unchanged errors retain repeat metadata. */
+    internal fun failBusinessRecovery(key: String, error: Throwable, sourceUnavailable: Boolean, nowMs: Long): Boolean {
+        val db = helper.writableDatabase
+        val detail = error.stackTraceToString()
+        var changed = false
+        db.beginTransaction()
+        try {
+        val previous = db.rawQuery("SELECT attempt_count, repeat_count, first_failed_at_ms, last_error " +
+            "FROM telegram_unconfirmed_business_recovery WHERE page_key=?", arrayOf(key)).use { c ->
+            check(c.moveToFirst())
+            listOf(c.getLong(0), c.getLong(1), if (c.isNull(2)) nowMs else c.getLong(2)) to c.getString(3)
+        }
+        changed = previous.second != detail
+        val count = (previous.first[0] + 1).coerceAtMost(Int.MAX_VALUE.toLong())
+        val delay = when (count) { 1L -> 30_000L; 2L -> 60_000L; 3L -> 120_000L; else -> 300_000L }
+        check(db.update("telegram_unconfirmed_business_recovery", ContentValues().apply {
+            put("status", if (sourceUnavailable) "source_unavailable" else "pending")
+            put("last_error", detail); put("updated_at_ms", nowMs)
+            put("attempt_count", count); put("repeat_count", if (changed) 1L else previous.first[1] + 1)
+            put("first_failed_at_ms", previous.first[2]); put("last_failed_at_ms", nowMs)
+            put("next_attempt_at_ms", nowMs + delay)
+        }, "page_key=?", arrayOf(key)) == 1)
+        db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        ensureDeliveryDurable()
+        return changed
     }
 
     internal fun completeBusinessRecovery(key: String, messages: List<TelegramOutboxMessage>,
@@ -313,13 +369,12 @@ class TelegramStore(
             val additional = messages.distinctBy { it.dedupeKey }.count {
                 telegramMessageByDedupeKey(it.dedupeKey) == null && telegramDeliveryReceipt(db, it.dedupeKey) == null
             }
-            check(queued + additional <= TelegramDatabaseHelper.MAX_PENDING) {
-                "Archived Telegram work retained until outbox has capacity: queued=$queued additional=$additional"
-            }
+            if (queued + additional > TelegramDatabaseHelper.MAX_PENDING)
+                throw TelegramRecoveryCapacityException(queued, additional)
             val receipt = "recovery:$key"
             val results = commitTelegramEvents(messages, null, nowMs, protectedTelegramIds = protectedIds,
                 businessPageKey = receipt, pageCompletions = completions.map { it.sequence to it.identity },
-                tripReportEvidence = evidence)
+                tripReportEvidence = evidence, updateLegacyPageReceipt = false)
             check(db.update("telegram_unconfirmed_business_recovery", ContentValues().apply {
                 put("status", if (unresolvedDiagnostic == null) "resolved" else "source_unavailable")
                 put("updated_at_ms", nowMs); put("last_error", unresolvedDiagnostic)
@@ -384,7 +439,8 @@ class TelegramStore(
             return TelegramEnqueueResult(inserted = false, expiredCount = 0, overflowCount = 0)
         }
         val waitsForSummaryKey = message.waitsForSummaryKey?.takeUnless {
-            telegramDeliveryReceipt(db, it) != null
+            telegramDeliveryReceipt(db, it) != null ||
+                (message.dedupeKey.endsWith(":final_summary") && !telegramMessageExists(db, it))
         }
         val inserted = db.insertWithOnConflict(
             "telegram_outbox",
@@ -695,58 +751,6 @@ class TelegramStore(
             }
             db.setTransactionSuccessful()
             return true
-        } finally {
-            db.endTransaction()
-        }
-    }
-
-    override fun quarantineConflictingTelegramAttempt(attempt: TelegramPersistedDeliveryAttempt, diagnostic: String) {
-        val db = helper.writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
-            check(readActiveTelegramDeliveryAttempt(db) == attempt) { "Telegram conflict no longer matches the active attempt" }
-            val entry = db.rawQuery("SELECT dedupe_key, event_type, payload FROM telegram_outbox WHERE id=?",
-                arrayOf(attempt.outboxId.toString())).use {
-                if (it.moveToFirst()) {
-                    check(it.getString(0) == attempt.dedupeKey && it.getString(1) == attempt.eventType) {
-                        "Telegram conflict outbox identity changed"
-                    }
-                    it.getString(2)
-                } else null
-            }
-            check(entry != null || attempt.localSettled) { "Telegram conflict outbox row is missing" }
-            db.insertOrThrow("telegram_conflicting_delivery", null, ContentValues().apply {
-                put("dedupe_key", attempt.dedupeKey)
-                put("attempt_id", attempt.attemptId)
-                put("owner_id", attempt.ownerId)
-                put("sequence", attempt.sequence)
-                put("event_type", attempt.eventType)
-                put("payload", entry)
-                put("key_json", JSONObject().put("outbox_id", attempt.outboxId)
-                    .put("request_digest", attempt.requestDigest).put("destination_digest", attempt.destinationDigest)
-                    .put("dedupe_ref", attempt.dedupeRef).put("bot_scope", attempt.botScope)
-                    .put("started_at_ms", attempt.startedAtMs).put("local_settled", attempt.localSettled).toString())
-                put("diagnostic", diagnostic)
-                put("archived_at_ms", clockMs())
-            })
-            if (entry != null) check(db.update("telegram_outbox", ContentValues().apply {
-                put("blocked", 1)
-                put("last_error", "helper_key_conflict_quarantined")
-            }, "id=? AND dedupe_key=?", arrayOf(attempt.outboxId.toString(), attempt.dedupeKey)) == 1) {
-                "Telegram conflict outbox row disappeared during quarantine"
-            }
-            check(db.delete("telegram_delivery_attempt", "id=1 AND attempt_id=?", arrayOf(attempt.attemptId)) == 1) {
-                "Telegram conflict attempt disappeared during quarantine"
-            }
-            // Keep the helper's old ledger intact. A different owner starts at sequence 1
-            // without reusing the conflicting key, acknowledging it, or retrying its outbox row.
-            check(db.update("telegram_delivery_owner", ContentValues().apply {
-                put("owner_id", UUID.randomUUID().toString())
-                put("last_sequence", 0L)
-            }, "id=1 AND owner_id=? AND last_sequence=?", arrayOf(attempt.ownerId, attempt.sequence.toString())) == 1) {
-                "Telegram delivery owner changed during conflict quarantine"
-            }
-            db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }

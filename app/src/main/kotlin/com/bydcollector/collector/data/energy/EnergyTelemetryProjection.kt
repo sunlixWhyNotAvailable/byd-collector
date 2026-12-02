@@ -16,8 +16,19 @@ object EnergyTelemetryProjection {
         continuity: Map<String, BusinessInputContinuity>, delta: BusinessInputDelta): EnergyIntervalContinuity? {
         // Optional charging evidence can veto a sample; its absence cannot invalidate the required sources.
         val keys = REQUIRED_KEYS
-        if (keys.none { it in continuity || delta.sourceInputs[it]?.stamp?.sourceEpoch != null ||
-                it in delta.continuityUpdates }) return null
+        val callbackModel = keys.any { it in continuity || previous[it]?.stamp?.sourceEpoch != null ||
+            delta.sourceInputs[it]?.stamp?.sourceEpoch != null || it in delta.continuityUpdates }
+        if (delta.ref.kind == BusinessInputKind.TIMER &&
+            (callbackModel || delta.timerProof != null || delta.ref.errorCategory != null)) {
+            val proof = delta.timerProof ?: return EnergyIntervalContinuity(null)
+            if (proof.bootId != delta.ref.bootId || proof.frontierElapsedMs != delta.ref.acquiredElapsedMs ||
+                keys.any { key -> continuity[key]?.let { it.helperGeneration == proof.helperGeneration &&
+                    it.stream == proof.stream && it.sourceEpoch == proof.sourceEpoch } != true })
+                return EnergyIntervalContinuity(null)
+        }
+        // Only old scalar recordings retain the existing bounded (2s) fallback. A new failed
+        // metadata read never turns into that fallback or an unbounded held-value proof.
+        if (!callbackModel) return null
         val unproven = EnergyIntervalContinuity(null)
         val boot = delta.ref.bootId ?: return unproven
         val elapsed = delta.ref.acquiredElapsedMs ?: return unproven
@@ -35,7 +46,7 @@ object EnergyTelemetryProjection {
         return EnergyIntervalContinuity(keys.maxOf { proven.getValue(it) })
     }
 
-    private val REQUIRED_KEYS = setOf("charging_charge_battery_volt", "charging_charge_current",
+    internal val REQUIRED_KEYS = setOf("charging_charge_battery_volt", "charging_charge_current",
         "bodywork_power_level", "charging_1009_876609586_5")
     private val EXACT_LOSS_REASONS = setOf("explicit_stop", "capture_ineligible", "consumer_rejected")
 

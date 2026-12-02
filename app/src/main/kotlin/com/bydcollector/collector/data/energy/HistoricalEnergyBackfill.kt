@@ -193,6 +193,7 @@ internal class HistoricalBusinessEnergyAccumulator(
     private var endedAtBoundary = false
     private var lastBoundaryReceipt: EnergyReceipt? = null
     private var lastIntegrationQuality = EnergyIntegrationQuality.ANCHOR_ONLY
+    private var observedOwnerBreak = false
 
     fun accept(ref: com.bydcollector.collector.data.input.BusinessInputRef, delta: BusinessInputDelta) {
         if (failure != null || endedAtBoundary) return
@@ -210,6 +211,13 @@ internal class HistoricalBusinessEnergyAccumulator(
         val mergedContinuity = BusinessInputReducer.mergeContinuity(continuity, delta.continuityUpdates, tripBootId, merged.inputs)
         val previousInputs = inputs
         val previousContinuity = continuity
+        if (sourceElapsed >= tripStart && EnergyTelemetryProjection.REQUIRED_KEYS.any { key ->
+                val before = previousInputs[key]?.stamp
+                val after = delta.sourceInputs[key]?.stamp
+                before?.sourceEpoch != null && after?.sourceEpoch != null &&
+                    (before.generatorId != after.generatorId || before.sourceEpoch != after.sourceEpoch) ||
+                    delta.continuityUpdates[key]?.let { it.state == com.bydcollector.collector.data.input.BusinessContinuityState.LOST } == true
+            }) observedOwnerBreak = true
         val energyUpdated = merged.updates.keys.any { it in BusinessInputProjection.energyKeys }
         inputs = merged.inputs
         continuity = mergedContinuity.continuity
@@ -295,9 +303,17 @@ internal class HistoricalBusinessEnergyAccumulator(
         if (totals.coveredMs <= 0L || totals.partial || totals.uncoveredMs != 0L) {
             return HistoricalEnergyResult.Rejected("zero_or_partial_coverage")
         }
-        val receipt = lastBoundaryReceipt ?: return HistoricalEnergyResult.Rejected("missing_end_bookend")
-        return HistoricalEnergyResult.Complete(
-            EnergySnapshot(
+        return HistoricalEnergyResult.Complete(checkNotNull(reviewSnapshot()))
+    }
+
+    /** A known break can correct false coverage; lack of old proof alone cannot justify rewriting all history. */
+    fun evidencedPartialRepair(): EnergySnapshot? = if (observedOwnerBreak) reviewSnapshot() else null
+
+    private fun reviewSnapshot(): EnergySnapshot? {
+        if (failure != null || !startedAtBoundary || !endedAtBoundary) return null
+        val receipt = lastBoundaryReceipt ?: return null
+        val partial = totals.partial || totals.uncoveredMs != 0L
+        return EnergySnapshot(
                 snapshotId = "historical-energy:${trip.tripId}",
                 sourceIdentity = receipt.sourceIdentity,
                 powerSessionId = trip.tripId,
@@ -306,16 +322,15 @@ internal class HistoricalBusinessEnergyAccumulator(
                 sourceBootId = requireNotNull(bootId),
                 sourceElapsedMs = requireNotNull(previousEvaluationElapsedMs),
                 active = false,
-                dischargedKwh = totals.dischargedKwh,
-                regeneratedKwh = totals.regeneratedKwh,
-                netKwh = totals.netKwh,
+                dischargedKwh = totals.dischargedKwh.takeIf { totals.coveredMs > 0 },
+                regeneratedKwh = totals.regeneratedKwh.takeIf { totals.coveredMs > 0 },
+                netKwh = totals.netKwh.takeIf { totals.coveredMs > 0 },
                 energyCoveredMs = totals.coveredMs,
                 energyUncoveredMs = totals.uncoveredMs,
-                energyPartial = false,
+                energyPartial = partial,
                 integrationQuality = lastIntegrationQuality,
-                reason = "historical_event_complete"
+                reason = if (partial) "historical_confirmed_source_break" else "historical_event_complete"
             )
-        )
     }
 
     private fun reject(reason: String) {

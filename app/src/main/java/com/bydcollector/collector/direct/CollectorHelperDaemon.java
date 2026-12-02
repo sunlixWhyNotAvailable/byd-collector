@@ -327,7 +327,22 @@ public final class CollectorHelperDaemon {
                                 : "callback stream credentials are stale or stopped");
                         return true;
                     }
-                    return callbackSpoolBinder.onTransact(code, stream, data, reply);
+                    long[] frontier = code == CollectorHelperProtocol.TX_CALLBACK_STATUS
+                        ? runtime.callbackContinuityFrontier(stream) : null;
+                    boolean handled = callbackSpoolBinder.onTransact(code, stream, data, reply);
+                    if (frontier != null && reply != null && handled) {
+                        int end = reply.dataPosition();
+                        reply.setDataPosition(0);
+                        int status = reply.readInt();
+                        reply.setDataPosition(end);
+                        // Failure replies already include an unknown frontier. Do not append a
+                        // second one and erase the original failure behind a parsing error.
+                        if (status == CollectorHelperProtocol.STATUS_OK) {
+                            reply.writeString(helperBootId); reply.writeString(helperGeneration);
+                            reply.writeLong(frontier[0]); reply.writeLong(frontier[1]); reply.writeInt((int) frontier[2]);
+                        }
+                    }
+                    return handled;
                 }
                 if (
                     code == CollectorHelperProtocol.TX_SECONDARY_PENDING_PAGE ||

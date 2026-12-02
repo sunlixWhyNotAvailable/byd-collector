@@ -102,14 +102,11 @@ class TelegramCoordinator internal constructor(
     internal fun hasBusinessPageReceipt(key: String): Boolean = telegramStore.hasBusinessPageReceipt(key)
 
     /** Runs on the Telegram owner; no network work or cross-owner waits occur in the commit. */
-    internal fun processBusinessPage(key: String, process: () -> Unit): Long? = processBusinessPage(key, null, process)
-
-    internal fun processBusinessPage(key: String, pageSources: String?, process: () -> Unit): Long? {
+    internal fun processBusinessPage(key: String, process: () -> Unit): Long? {
         check(businessBatch == null) { "Nested Telegram business page" }
         if (telegramStore.hasBusinessPageReceipt(key)) return nextWakeAt(futureDetectorDeadline(), pendingQueueDeadline())
         val batch = BusinessBatch()
         val previousStartup = startupRecoveryPending
-        val beforeState = engine.state.toJson()
         businessBatch = batch
         try {
             process()
@@ -118,8 +115,7 @@ class TelegramCoordinator internal constructor(
                 batch.messages, engine.state.toJson(), at,
                 protectedTelegramIds = protectedTelegramIds(), businessPageKey = key,
                 pageCompletions = batch.completions.map { it.key to it.value },
-                tripReportEvidence = batch.events.tripReportEvidence(),
-                beforePageState = beforeState, pageSources = pageSources
+                tripReportEvidence = batch.events.tripReportEvidence()
             )
             telegramStore.ensureDeliveryDurable()
             businessBatch = null
@@ -394,12 +390,12 @@ class TelegramCoordinator internal constructor(
     ): Long? {
         val attempt = outcome.attempt
         if (attempt.persisted != null) {
-            return delivery.settleReceivedAttempt(
+            return nextWakeAt(delivery.settleReceivedAttempt(
                 attempt = attempt,
                 result = outcome.result,
                 confirmedAtMs = outcome.confirmedAtMs,
                 onDurablySettled = onDurablySettled
-            )
+            ), telegramStore.businessRecoveryDeadline())
         }
         val result = delivery.settleReceivedConnectionTest(
             attempt = attempt,
@@ -502,7 +498,7 @@ class TelegramCoordinator internal constructor(
 
     private fun dispatchAttempt(attempt: TelegramDeliveryAttempt?): Long? {
         if (attempt != null) dispatchSend(attempt)
-        return delivery.pendingDeadline()
+        return pendingQueueDeadline()
     }
 
     internal fun restoreDeliveryAttempt(): TelegramDeliveryAttempt? =
@@ -517,10 +513,10 @@ class TelegramCoordinator internal constructor(
         delivery.reconcileConflictingAttempt(attempt, outcome, diagnostic)
 
     internal fun discardPreparedAttempt(attempt: TelegramDeliveryAttempt): Long? =
-        delivery.discardPreparedAttempt(attempt)
+        nextWakeAt(delivery.discardPreparedAttempt(attempt), telegramStore.businessRecoveryDeadline())
 
     internal fun acknowledgePersistedAttempt(attempt: TelegramDeliveryAttempt): Long? =
-        delivery.acknowledgePersistedAttempt(attempt)
+        nextWakeAt(delivery.acknowledgePersistedAttempt(attempt), telegramStore.businessRecoveryDeadline())
 
     private fun pendingQueueDeadline(): Long? {
         if (businessBatch != null) return null
@@ -548,8 +544,9 @@ class TelegramCoordinator internal constructor(
                     problems += error.diagnosticDetail("Archived completion $index")
                 }
             }
-            if (job.messagesJson == null && original.length() == 0) {
-                problems += "Legacy business page has no saved detector inputs/results or closed completion"
+            if (job.messagesJson == null) {
+                problems += "Full business-page event recovery is unproven: no saved detector inputs/results; " +
+                    "closed completions were examined separately"
             }
             val messages = job.messagesJson?.let(::decodeTelegramMessages)
                 ?: checkNotNull(renderTelegramBatch(events, ::render)) { "Recovered Telegram reports could not be rendered" }
@@ -560,11 +557,13 @@ class TelegramCoordinator internal constructor(
             recordQueued(messages, events, outcomes, at)
             eventStore.recordEvent("telegram_business_recovery", "Archived Telegram work examined",
                 "page_ref=${diagnosticSha256(job.pageKey)} restored=${messages.size} unresolved=${problems.size}")
+        } catch (error: com.bydcollector.collector.data.local.TelegramRecoveryCapacityException) {
+            telegramStore.waitForBusinessRecoveryCapacity(job.pageKey, error.queued, nowMs())
         } catch (error: Exception) {
             if (error is InterruptedException) throw error
-            try { telegramStore.failBusinessRecovery(job.pageKey, error, false, at) }
+            val changed = try { telegramStore.failBusinessRecovery(job.pageKey, error, false, nowMs()) }
             catch (persist: Exception) { error.addSuppressed(persist); throw error }
-            try {
+            if (changed) try {
                 eventStore.recordEvent("telegram_business_recovery_error", "Archived Telegram work remains pending",
                     error.diagnosticDetail())
             } catch (logging: Exception) {

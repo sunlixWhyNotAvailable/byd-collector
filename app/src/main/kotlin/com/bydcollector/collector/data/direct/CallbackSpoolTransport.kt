@@ -14,7 +14,12 @@ data class CallbackSpoolStatus(
     val quarantinedFiles: Int = 0,
     val loss: CallbackLoss? = null,
     val error: String? = null,
-    val liveRetainedBytes: Long = 0
+    val liveRetainedBytes: Long = 0,
+    val helperBootId: String? = null,
+    val helperGeneration: String? = null,
+    val sourceEpoch: Long = -1,
+    val frontierElapsedMs: Long = -1,
+    val capturePending: Boolean = true
 ) { val ok: Boolean get() = status == CollectorHelperProtocol.STATUS_OK }
 
 data class CallbackSpoolPage(

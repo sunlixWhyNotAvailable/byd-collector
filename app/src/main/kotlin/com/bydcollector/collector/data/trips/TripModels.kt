@@ -175,11 +175,14 @@ internal data class HistoricalEnergyBackfillRecord(
     val outcome: String,
     val reason: String,
     val updatedAt: String,
-    val algorithmVersion: Int = ALGORITHM_VERSION
+    val algorithmVersion: Int = ALGORITHM_VERSION,
+    val reviewStatus: String? = null,
+    val previousEnergyJson: String? = null,
+    val reviewedEnergyJson: String? = null
 ) {
     companion object {
         const val ALGORITHM_VERSION = 2
-        const val EVENT_ALGORITHM_VERSION = 4
+        const val EVENT_ALGORITHM_VERSION = 5
         const val RETRY_REASON = "final_off_uncovered_interval"
     }
 }

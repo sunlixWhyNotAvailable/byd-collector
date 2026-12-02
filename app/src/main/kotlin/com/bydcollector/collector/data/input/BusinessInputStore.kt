@@ -36,6 +36,10 @@ class BusinessInputStore(
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val businessInputKeys: Set<String> = BusinessInputCheckpointKeys.ALL
 ) {
+    private data class HistoryRange(val boot: String, val from: Long, val through: Long)
+    private val historyBounds = object : LinkedHashMap<HistoryRange, LongRange>(32, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<HistoryRange, LongRange>?) = size > 32
+    }
     private data class PollValueLayout(
         val database: SQLiteDatabase,
         val catalogVersionId: Long,
@@ -212,6 +216,7 @@ class BusinessInputStore(
         require(source.sequence >= 0L && source.wallMs >= 0L && source.elapsedMs >= 0L) {
             "timer source clocks and sequence must be non-negative"
         }
+        require(source.proofDiagnostic == null || source.proof == null && source.proofDiagnostic.isNotBlank())
         val db = database()
         var id = -1L
         db.beginTransaction()
@@ -230,11 +235,23 @@ class BusinessInputStore(
                     putNullable("session_id", sessionId)
                     put("origin", BusinessInputOrigin.TIMER.storageValue)
                     put("ok", 1)
-                    put("quality", "timer")
+                    put("quality", if (source.proofDiagnostic == null) "timer" else "timer_continuity_unproven")
+                    source.proofDiagnostic?.let {
+                        put("error_category", "continuity_metadata"); put("error_message", it)
+                    }
                     put("created_at_ms", nowMs())
                 }
             )
             require(id != -1L) { "failed to enqueue timer business input ${source.identity}" }
+            source.proof?.let { proof ->
+                require(proof.bootId == source.bootId && proof.frontierElapsedMs == source.elapsedMs &&
+                    proof.helperGeneration.isNotBlank() && proof.stream > 0 && proof.sourceEpoch >= 0)
+                db.insertOrThrow("business_input_timer_proofs", null, ContentValues().apply {
+                    put("input_id", id); put("boot_id", proof.bootId); put("helper_generation", proof.helperGeneration)
+                    put("stream", proof.stream); put("source_epoch", proof.sourceEpoch)
+                    put("frontier_elapsed_ms", proof.frontierElapsedMs)
+                })
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -337,7 +354,11 @@ class BusinessInputStore(
             BusinessInputKind.CALLBACK -> loadCallbackDelta(db, ref)
             BusinessInputKind.GET -> loadGetDelta(db, ref)
             BusinessInputKind.CONTINUITY -> loadContinuityDelta(db, ref)
-            BusinessInputKind.TIMER -> BusinessInputDelta(ref)
+            BusinessInputKind.TIMER -> BusinessInputDelta(ref, timerProof = db.rawQuery(
+                "SELECT boot_id, helper_generation, stream, source_epoch, frontier_elapsed_ms " +
+                    "FROM business_input_timer_proofs WHERE input_id = ?", arrayOf(ref.id.toString())
+            ).use { c -> if (c.moveToFirst()) BusinessInputSourceProof(c.getString(0), c.getString(1),
+                c.getInt(2), c.getLong(3), c.getLong(4)) else null })
         }
     }
 
@@ -551,13 +572,26 @@ class BusinessInputStore(
         }
         require(afterId >= 0L) { "business input history cursor must be non-negative" }
         require(limit in 1..MAX_HISTORY_PAGE) { "business input history limit must be 1..$MAX_HISTORY_PAGE" }
-        // Whole-prefix replay walks the INTEGER PRIMARY KEY once, instead of sorting the entire time range per page.
-        val access = if (fromElapsedMs == 0L) "NOT INDEXED" else ""
+        val range = HistoryRange(bootId, fromElapsedMs, throughElapsedMs)
+        // Pin a finite row-id range once for this replay. Late inserts belong to the next replay;
+        // acquisition clocks must not replace durable journal ordering.
+        val bounds = synchronized(historyBounds) {
+            if (afterId == 0L || range !in historyBounds) {
+                historyBounds[range] = database().rawQuery(
+                    "SELECT MIN(id), MAX(id) FROM $JOURNAL INDEXED BY idx_business_input_boot_elapsed_id " +
+                        "WHERE source_boot_id=? AND acquired_elapsed_ms>=? AND acquired_elapsed_ms<=?",
+                    arrayOf(bootId, fromElapsedMs.toString(), throughElapsedMs.toString())
+                ).use { c -> check(c.moveToFirst()); if (c.isNull(0)) LongRange.EMPTY else c.getLong(0)..c.getLong(1) }
+            }
+            historyBounds.getValue(range)
+        }
+        if (bounds.isEmpty() || afterId >= bounds.last) return emptyList()
         return database().rawQuery(
-            "SELECT ${REF_COLUMNS.joinToString(", ")} FROM $JOURNAL j $access " +
+            "SELECT ${REF_COLUMNS.joinToString(", ")} FROM $JOURNAL j NOT INDEXED " +
                 "WHERE j.source_boot_id = ? AND j.acquired_elapsed_ms >= ? AND j.acquired_elapsed_ms <= ? " +
-                "AND j.id > ? ORDER BY j.id LIMIT ?",
-            arrayOf(bootId, fromElapsedMs.toString(), throughElapsedMs.toString(), afterId.toString(), limit.toString())
+                "AND j.id >= ? AND j.id <= ? AND j.id > ? ORDER BY j.id LIMIT ?",
+            arrayOf(bootId, fromElapsedMs.toString(), throughElapsedMs.toString(), bounds.first.toString(),
+                bounds.last.toString(), afterId.toString(), limit.toString())
         ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.toBusinessInputRef()) } }
     }
 

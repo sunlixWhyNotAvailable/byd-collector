@@ -109,6 +109,7 @@ class TripDatabaseHelper(context: Context, databaseName: String = DATABASE_NAME)
         TripEnergyBoundaries.create(db)
         createEnergyQuarantine(db)
         createHistoricalEnergyBackfill(db)
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_historical_energy_updated ON historical_energy_backfill(updated_at DESC)")
         createTripCompletions(db)
         createBusinessInputCursor(db)
         db.execSQL("CREATE TABLE IF NOT EXISTS business_page_handoff (singleton INTEGER PRIMARY KEY CHECK(singleton=1), page_key TEXT NOT NULL, payload TEXT NOT NULL)")
@@ -136,6 +137,14 @@ class TripDatabaseHelper(context: Context, databaseName: String = DATABASE_NAME)
         if (oldVersion < 7) createBusinessInputCursor(db)
         if (oldVersion < 9) db.execSQL("ALTER TABLE trip_sessions ADD COLUMN counter_coverage TEXT")
         onCreate(db)
+        if (oldVersion < 11) {
+            val columns = db.rawQuery("PRAGMA table_info(historical_energy_backfill)", null).use { c ->
+                buildSet { while (c.moveToNext()) add(c.getString(1)) }
+            }
+            for (name in listOf("review_status", "previous_energy_json", "reviewed_energy_json")) {
+                if (name !in columns) db.execSQL("ALTER TABLE historical_energy_backfill ADD COLUMN $name TEXT")
+            }
+        }
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -189,6 +198,9 @@ class TripDatabaseHelper(context: Context, databaseName: String = DATABASE_NAME)
                 reason TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 algorithm_version INTEGER NOT NULL DEFAULT 2,
+                review_status TEXT,
+                previous_energy_json TEXT,
+                reviewed_energy_json TEXT,
                 FOREIGN KEY (trip_id) REFERENCES trip_sessions(trip_id) ON DELETE CASCADE
             )
             """.trimIndent()
@@ -251,6 +263,6 @@ class TripDatabaseHelper(context: Context, databaseName: String = DATABASE_NAME)
 
     companion object {
         const val DATABASE_NAME = "bydcollector_trips.db"
-        const val DATABASE_VERSION = 10
+        const val DATABASE_VERSION = 11
     }
 }

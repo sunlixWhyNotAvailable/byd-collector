@@ -34,7 +34,7 @@ import kotlin.test.assertTrue
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class)
 class TelegramLaneStorageTest {
-    @Test fun sameSequenceConflictRecoversTheArchivedAttemptAcrossReopenWithoutSending() {
+    @Test fun sameSequenceConflictReconcilesPersistedAttemptAcrossReopenWithoutSending() {
         val context = RuntimeEnvironment.getApplication()
         val name = "tg_conflict_" + System.nanoTime() + ".db"
         val directory = File(context.cacheDir, name + ".ledger")
@@ -51,16 +51,11 @@ class TelegramLaneStorageTest {
         val lane = HelperTelegramLane(directory)
         try {
             val attempt = openStore().use { store ->
-                val earlier = TelegramOutboxMessage("completed-earlier", "trip_summary", "earlier")
-                store.commitTelegramEvents(listOf(earlier, message, next), null, at)
-                val completed = store.prepare(earlier)
-                store.settleTelegramDeliverySuccess(completed.attemptId,
-                    TelegramDeliveryReceipt(earlier.dedupeKey, earlier.eventType, at, 42L), null)
-                store.acknowledgeTelegramDeliveryAttempt(completed.attemptId)
+                store.commitTelegramEvents(listOf(message, next), null, at)
                 store.prepare(message)
             }
             val persistedKey = key(attempt).copy(attemptId = UUID.randomUUID())
-            assertEquals(2L, persistedKey.sequence)
+            assertEquals(1L, persistedKey.sequence)
             assertEquals(TelegramHelperAmbiguity.LEDGER_RECOVERED, lane.telegramRecover(persistedKey).ambiguity)
             val original = assertFailsWith<IllegalArgumentException> { lane.telegramQuery(key(attempt)) }
             val parcel = Parcel.obtain()
@@ -72,34 +67,24 @@ class TelegramLaneStorageTest {
             assertTrue(conflict.isPersistedQueryKeyConflict())
             assertFalse(TelegramHelperRemoteFailure("telegram_submit", conflict.exceptionType, conflict.diagnostic)
                 .isPersistedQueryKeyConflict())
+            val retired = lane.telegramReconcile(key(attempt))
+            assertTrue(retired.ownerRetired)
+            assertEquals(persistedKey, retired.actualKey)
             openStore().use { store ->
                 assertFailsWith<IllegalStateException> {
-                    store.quarantineConflictingTelegramAttempt(attempt.copy(outboxId = -1), conflict.diagnostic)
+                    store.reconcileTelegramDeliveryAttempt(attempt.copy(outboxId = -1), retired, conflict.diagnostic)
                 }
                 assertEquals(attempt, store.activeTelegramDeliveryAttempt())
-                store.quarantineConflictingTelegramAttempt(attempt, conflict.diagnostic)
+                store.reconcileTelegramDeliveryAttempt(attempt, retired, conflict.diagnostic)
             }
             openStore().use { store ->
-                assertNull(store.activeTelegramDeliveryAttempt())
-                store.unblockTelegramMessages(at)
-                assertTrue(assertNotNull(store.telegramMessageByDedupeKey(message.dedupeKey)).blocked)
+                assertEquals(attempt.copy(reconciledOutcome = retired), store.activeTelegramDeliveryAttempt())
+                assertFalse(assertNotNull(store.telegramMessageByDedupeKey(message.dedupeKey)).blocked)
                 assertNull(store.telegramDeliveryReceipt(message.dedupeKey))
-                assertEquals(42L, assertNotNull(store.telegramDeliveryReceipt("completed-earlier")).telegramMessageId)
                 assertFalse(store.commitTelegramEvents(listOf(message), null, at).single().inserted)
-                assertEquals(next.dedupeKey, store.oldestDueTelegramMessage(at)?.dedupeKey)
-                // Legacy archives can outlive their old outbox row. A genuine SQLite
-                // write failure must leave that recovery pending, rather than reject its source.
-                context.openOrCreateDatabase(name, 0, null).use { db ->
-                    db.delete("telegram_outbox", "dedupe_key=?", arrayOf(message.dedupeKey))
-                    db.execSQL("CREATE TRIGGER reject_restore BEFORE INSERT ON telegram_outbox " +
-                        "BEGIN SELECT RAISE(ABORT, 'restoration write blocked'); END")
-                    assertFailsWith<android.database.sqlite.SQLiteException> { store.restoreConflictingTelegramAttempt() }
-                    db.rawQuery("SELECT resolution FROM telegram_conflicting_delivery WHERE dedupe_key=?",
-                        arrayOf(message.dedupeKey)).use { assertTrue(it.moveToFirst()); assertEquals("pending", it.getString(0)) }
-                    db.execSQL("DROP TRIGGER reject_restore")
-                }
+                assertNotNull(store.telegramMessageByDedupeKey(next.dedupeKey))
                 val restored = assertNotNull(store.restoreConflictingTelegramAttempt())
-                assertEquals(attempt.copy(outboxId = restored.outboxId), restored)
+                assertEquals(attempt.copy(reconciledOutcome = retired), restored)
                 val outcome = lane.telegramReconcile(key(restored))
                 assertTrue(outcome.ownerRetired)
                 assertEquals(persistedKey, outcome.actualKey)
@@ -128,7 +113,7 @@ class TelegramLaneStorageTest {
                 assertEquals(TelegramHelperAmbiguity.LEDGER_RECOVERED, lane.telegramQuery(persistedKey).ambiguity)
                 val diagnostic = store.recoveryDiagnosticLines().joinToString("\n")
                 assertTrue(diagnostic.contains("\"resolution\":\"settled\""))
-                assertTrue(diagnostic.contains("\"actual_sequence\":2"))
+                assertTrue(diagnostic.contains("\"actual_sequence\":1"))
                 assertTrue(diagnostic.contains("IllegalArgumentException"))
                 assertFalse(diagnostic.contains(message.payload))
                 assertFalse(diagnostic.contains(attempt.ownerId))

@@ -37,6 +37,153 @@ import kotlin.test.assertTrue
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class)
 class HistoricalBusinessInputPersistenceTest {
+    @Test fun reviewRepairsObservedHelperBreakButPreservesUnprovableLegacyEnergy() {
+        val context = RuntimeEnvironment.getApplication()
+        for (scenario in listOf("unproven", "same", "replacement", "epoch")) {
+            val mainName = "review-main-$scenario.db"
+            val tripName = "review-trips-$scenario.db"
+            val copyName = "review-copy-$scenario.db"
+            val helper = TelemetryDatabaseHelper(context, mainName)
+            val main = newTelemetryStore(context, helper)
+            var helperGeneration = "original"
+            var sourceEpoch = 1L
+            var sequence = 0L
+            fun value(key: String, raw: Int, ms: Long) {
+                val entry = DirectFidRegistry.entries.single { it.key == key }
+                val batch = TelemetryCallbackBatch("review-boot", helperGeneration, 1, 1, ++sequence, sourceEpoch,
+                    listOf(TelemetryCallbackBatch.Event(sequence, entry.dev, entry.fid,
+                        if (entry.tx == DirectFidRegistry.TX_GET_FLOAT) TelemetryCallbackBatch.TYPE_FLOAT else TelemetryCallbackBatch.TYPE_INT,
+                        raw, null, wallAtElapsed(ms), ms, null, "callback")), emptyList())
+                assertIs<CallbackImportResult.Committed>(main.importCallbackBatch(batch,
+                    TelemetryCallbackBatch.digest(batch.encode()), CallbackDelivery.REPLAY))
+            }
+            try {
+                main.openSession()
+                value(GUN_KEY, 1, 0); value(VOLTAGE_KEY, 400, 0)
+                value(CURRENT_KEY, 50f.toRawBits(), 0); value(POWER_KEY, 0, 0)
+                value(POWER_KEY, 1, 1000)
+                // Callback import/replay produces the availability state. Only acquisition metadata
+                // is controlled here; no helper response or internal AVAILABLE flag is substituted.
+                val proof = if (scenario == "unproven") null else
+                    com.bydcollector.collector.data.input.BusinessInputSourceProof("review-boot",
+                        if (scenario == "replacement") "replacement" else "original", 1,
+                        if (scenario == "epoch") 2 else 1, 61000)
+                main.enqueueEvaluation(BusinessInputTimerSource("legacy-timer", "review-boot", "app", 1,
+                    wallAtElapsed(61000), 61000, proof))
+                if (scenario == "replacement") helperGeneration = "replacement"
+                if (scenario == "epoch") sourceEpoch = 2
+                value(GUN_KEY, 1, 121000); value(VOLTAGE_KEY, 400, 121000)
+                value(CURRENT_KEY, 50f.toRawBits(), 121000); value(POWER_KEY, 1, 121000)
+                value(POWER_KEY, 0, 181000)
+                val history = BusinessInputStore({ helper.writableDatabase })
+                val old = closedTrip("private-review-trip", "review-boot", 1000, 181000).copy(
+                    dischargedKwh = 3.0, regeneratedKwh = 0.0, netKwh = 3.0,
+                    energyCoveredMs = 180000, energyUncoveredMs = 0, energyPartial = false, energyObservedAt = atElapsed(181000))
+                val accumulator = HistoricalBusinessEnergyAccumulator(old, main.businessInputGeneration(), emptyMap())
+                historyPages(history, "review-boot", 0, 181000, 7).forEach {
+                    accumulator.accept(it, history.loadBusinessInputDelta(it))
+                }
+                val result = accumulator.finish()
+                val repair = (result as? HistoricalEnergyResult.Complete)?.snapshot ?: accumulator.evidencedPartialRepair()
+                if (scenario in setOf("replacement", "epoch")) {
+                    assertIs<HistoricalEnergyResult.Rejected>(result)
+                    requireNotNull(repair)
+                    assertEquals(60000L, repair.energyCoveredMs)
+                    assertEquals(120000L, repair.energyUncoveredMs)
+                    assertEquals(1.0 / 3, requireNotNull(repair.dischargedKwh), 1e-10)
+                    assertTrue(repair.energyPartial)
+                } else if (scenario == "same") {
+                    assertIs<HistoricalEnergyResult.Complete>(result)
+                    assertEquals(180000L, result.snapshot.energyCoveredMs)
+                    assertEquals(0L, result.snapshot.energyUncoveredMs)
+                    assertEquals(1.0, requireNotNull(result.snapshot.dischargedKwh), 1e-10)
+                } else {
+                    assertIs<HistoricalEnergyResult.Rejected>(result)
+                    assertEquals(null, repair)
+                }
+                TripStore(TripDatabaseHelper(context, tripName)).use { trips ->
+                    trips.upsertSession(old)
+                }
+                context.openOrCreateDatabase(tripName, 0, null).use { db ->
+                    // Real v10 layout: the v11 migration must add review columns without losing its old record.
+                    db.execSQL("DROP TABLE historical_energy_backfill")
+                    db.execSQL("CREATE TABLE historical_energy_backfill (trip_id TEXT PRIMARY KEY NOT NULL, " +
+                        "started_at TEXT NOT NULL, ended_at TEXT NOT NULL, source_identity TEXT NOT NULL, " +
+                        "outcome TEXT NOT NULL CHECK(outcome IN ('complete','rejected')), reason TEXT NOT NULL, " +
+                        "updated_at TEXT NOT NULL, algorithm_version INTEGER NOT NULL DEFAULT 2, " +
+                        "FOREIGN KEY(trip_id) REFERENCES trip_sessions(trip_id) ON DELETE CASCADE)")
+                    db.execSQL("INSERT INTO historical_energy_backfill VALUES(?,?,?,?,?,?,?,4)",
+                        arrayOf(old.tripId, old.startedAt, old.endedAt, main.businessInputGeneration(), "complete", "complete", old.endedAt))
+                    db.version = 10
+                }
+                TripStore(TripDatabaseHelper(context, tripName)).use { trips ->
+                    assertEquals(old.tripId, trips.historicalEnergyBackfillRecords().single().tripId)
+                    assertEquals(listOf(old.tripId), trips.historicalBusinessEnergyCandidatePage(null, 10,
+                        main.businessInputGeneration()).map { it.tripId })
+                    val record = HistoricalEnergyBackfillRecord(old.tripId, old.startedAt, old.endedAt!!,
+                        main.businessInputGeneration(), if (result is HistoricalEnergyResult.Complete) "complete" else "rejected",
+                        repair?.reason ?: "unproven_legacy_timer", atElapsed(181000),
+                        HistoricalEnergyBackfillRecord.EVENT_ALGORITHM_VERSION, if (repair != null) "repaired" else "unverified")
+                    assertTrue(trips.commitHistoricalEnergyReview(record, old, repair))
+                    assertFalse(trips.commitHistoricalEnergyReview(record, old, repair))
+                }
+                TripStore(TripDatabaseHelper(context, tripName)).use { trips ->
+                    val saved = requireNotNull(trips.session(old.tripId))
+                    assertEquals(repair?.energyPartial ?: false, saved.energyPartial)
+                    assertEquals(repair?.dischargedKwh ?: 3.0, saved.dischargedKwh)
+                    val record = trips.historicalEnergyBackfillRecords().single()
+                    assertEquals(3.0, org.json.JSONObject(record.previousEnergyJson!!).getDouble("discharged_kwh"))
+                    assertFalse(trips.durabilityDiagnosticLines().joinToString().contains(old.tripId))
+                    TripStore(TripDatabaseHelper(context, copyName)).use { copy ->
+                        copy.upsertSession(saved)
+                        copy.replaceHistoricalEnergyBackfillRecords(trips.historicalEnergyBackfillRecords())
+                        assertEquals(trips.historicalEnergyBackfillRecords(), copy.historicalEnergyBackfillRecords())
+                    }
+                }
+            } finally { main.close(); listOf(mainName, tripName, copyName).forEach(context::deleteDatabase) }
+        }
+    }
+
+    @Test fun historicalReviewDefersCurrentEnergyOwnerUntilNextSession() {
+        val context = RuntimeEnvironment.getApplication()
+        val name = "review-owner.db"
+        try {
+            TripStore(TripDatabaseHelper(context, name)).use { trips ->
+                val engine = EnergySessionCoordinator(trips)
+                fun feed(id: String, ms: Long, on: Boolean): EnergySnapshot {
+                    val result = engine.process(EnergyReceipt(id, atElapsed(ms),
+                        EnergyInput("owner-boot", ms, 400.0, 50.0, on, true, false, EnergyIntervalContinuity(1000))))
+                    result.pendingProjection?.let { assertTrue(engine.confirmProjected(it.snapshot.snapshotId)) }
+                    return requireNotNull(result.snapshot)
+                }
+                feed("on", 1000, true)
+                val actual = feed("off", 61000, false)
+                val old = closedTrip(actual.powerSessionId!!, "owner-boot", 1000, 61000).copy(
+                    dischargedKwh = 3.0, regeneratedKwh = 0.0, netKwh = 3.0,
+                    energyCoveredMs = 60000, energyUncoveredMs = 0, energyPartial = false)
+                // The existing authoritative archive-copy path preserves its input row instead
+                // of overlaying the destination's checkpoint. The owner itself is a real coordinator.
+                val sourceName = "review-owner-source.db"
+                try {
+                    TripStore(TripDatabaseHelper(context, sourceName)).use { source ->
+                        source.upsertSession(old)
+                        trips.copySessionFrom(source, old.tripId)
+                    }
+                } finally { context.deleteDatabase(sourceName) }
+                val record = HistoricalEnergyBackfillRecord(old.tripId, old.startedAt, old.endedAt!!,
+                    "generation", "complete", "complete", atElapsed(61000),
+                    HistoricalEnergyBackfillRecord.EVENT_ALGORITHM_VERSION, "verified")
+                assertTrue(trips.commitHistoricalEnergyReview(record, old, actual))
+                assertEquals("deferred_live_owner", trips.historicalEnergyBackfillRecords().single().reviewStatus)
+                assertEquals(3.0, trips.session(old.tripId)?.dischargedKwh)
+                feed("next-on", 121000, true)
+                assertTrue(trips.commitHistoricalEnergyReview(record, old, actual))
+                assertEquals("repaired", trips.historicalEnergyBackfillRecords().single().reviewStatus)
+                assertEquals(actual.dischargedKwh, trips.session(old.tripId)?.dischargedKwh)
+            }
+        } finally { context.deleteDatabase(name) }
+    }
+
     @Test fun retainedCallbackPrefixSurvivesReopenButLossMustRecoverBeforeTrip() {
         val context = RuntimeEnvironment.getApplication()
         for (scenario in listOf("steady", "lost", "recovered", "charging", "gun", "invalid_current")) {

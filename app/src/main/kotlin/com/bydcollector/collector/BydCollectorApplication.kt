@@ -436,7 +436,7 @@ class BydCollectorApplication : Application() {
                 if (coverage.source != source) {
                     return HistoricalBusinessCandidateSearch.Retry("active_main_replaced")
                 }
-                if (coverage.startCovered && coverage.endCovered) {
+                if (candidate.energyPartial == false || coverage.startCovered && coverage.endCovered) {
                     return HistoricalBusinessCandidateSearch.Found(candidate, scanKey, scanState.epoch)
                 }
                 if (!advanceHistoricalBusinessScan(scanKey, scanState.epoch, candidate.tripId, true)) {
@@ -529,6 +529,9 @@ class BydCollectorApplication : Application() {
         if (finalSource != source) return historicalEnergyRetry("active_main_replaced")
 
         val result = accumulator.finish()
+        val review = candidate.energyPartial == false
+        val snapshot = (result as? HistoricalEnergyResult.Complete)?.snapshot
+            ?: if (review) accumulator.evidencedPartialRepair() else null
         val record = HistoricalEnergyBackfillRecord(
             tripId = candidate.tripId,
             startedAt = candidate.startedAt,
@@ -537,13 +540,17 @@ class BydCollectorApplication : Application() {
             outcome = if (result is HistoricalEnergyResult.Complete) "complete" else "rejected",
             reason = when (result) {
                 is HistoricalEnergyResult.Complete -> "complete"
-                is HistoricalEnergyResult.Rejected -> result.reason
+                is HistoricalEnergyResult.Rejected -> snapshot?.reason ?: result.reason
             }.take(128),
             updatedAt = Instant.now().toString(),
-            algorithmVersion = HistoricalEnergyBackfillRecord.EVENT_ALGORITHM_VERSION
+            algorithmVersion = HistoricalEnergyBackfillRecord.EVENT_ALGORITHM_VERSION,
+            reviewStatus = if (!review) null else when {
+                snapshot == null -> "unverified"
+                snapshot.energyPartial -> "repaired"
+                else -> "verified"
+            }
         )
-        val snapshot = (result as? HistoricalEnergyResult.Complete)?.snapshot
-        val committed = finalizeHistoricalEnergy(generation, trips, record, snapshot)
+        val committed = finalizeHistoricalEnergy(generation, trips, record, snapshot, candidate.takeIf { review })
         if (committed) {
             advanceHistoricalBusinessScan(search.scanKey, search.scanEpoch, candidate.tripId, false)
             recordHistoricalEnergyEvent(record.outcome, "trip=${candidate.tripId.take(80)} reason=${record.reason}")
@@ -597,12 +604,14 @@ class BydCollectorApplication : Application() {
         generation: Long,
         store: TripStore,
         record: HistoricalEnergyBackfillRecord,
-        snapshot: com.bydcollector.collector.data.energy.EnergySnapshot?
+        snapshot: com.bydcollector.collector.data.energy.EnergySnapshot?,
+        reviewedTrip: com.bydcollector.collector.data.trips.TripSession? = null
     ): Boolean {
         if (!tripsFileOperationLock.tryLock()) return false
         return try {
             historicalEnergyFinalization.finalizeIfCurrent(generation) {
-                store.commitHistoricalEnergyBackfill(record, snapshot)
+                if (reviewedTrip == null) store.commitHistoricalEnergyBackfill(record, snapshot)
+                else store.commitHistoricalEnergyReview(record, reviewedTrip, snapshot)
             } == true
         } finally {
             tripsFileOperationLock.unlock()

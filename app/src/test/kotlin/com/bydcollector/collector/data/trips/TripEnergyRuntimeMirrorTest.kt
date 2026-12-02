@@ -192,6 +192,7 @@ class TripEnergyRuntimeMirrorTest {
                         candidate.syncEnergyBoundariesFrom(store) {}
                         assertEquals(retained, candidate.energyAtBoundary(aId, "boot", 2_500L, 3_000L))
                         store.acknowledgeBusinessPage(assertNotNull(store.pendingBusinessPage()).key)
+                        store.maintainEnergyBoundaries()
                         candidate.syncEnergyBoundariesFrom(store) {}
                         assertNull(candidate.energyAtBoundary(aId, "boot", 2_500L, 3_000L))
                         assertNotNull(candidate.energyAtBoundary(bId, "boot", 4_500L, 5_000L))

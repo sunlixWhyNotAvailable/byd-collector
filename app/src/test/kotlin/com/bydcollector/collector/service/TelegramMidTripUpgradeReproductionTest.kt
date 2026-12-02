@@ -297,16 +297,18 @@ class TelegramMidTripUpgradeReproductionTest {
             val locationEvent = powerOff.events.single { it.type == TelegramEventType.TRIP_SUMMARY }
             assertFalse(locationEvent.locationOnly)
             assertTrue(locationEvent.omitCurrent)
-            assertNull(locationEvent.waitsForSummaryKey)
+            assertEquals(secondSummary.dedupeKey, locationEvent.waitsForSummaryKey)
             assertTrue(requireNotNull(locationEvent.textSuffix).contains("maps"))
             assertFalse(powerOff.state.tripSummaryCreatedInPowerSession)
             val locationPayload = assertNotNull(renderTelegramPayload(locationEvent, null, config.language).text)
             assertTrue(store.commitTelegramEvents(
-                listOf(TelegramOutboxMessage(locationEvent.dedupeKey, locationEvent.type.key, locationPayload)),
+                listOf(TelegramOutboxMessage(locationEvent.dedupeKey, locationEvent.type.key, locationPayload,
+                    locationEvent.waitsForSummaryKey)),
                 powerOff.state.toJson(),
                 nowMs = 10_000L
             ).single().inserted)
             assertNotNull(store.telegramMessageByDedupeKey(locationEvent.dedupeKey))
+            assertEquals(secondSummary.dedupeKey, store.telegramMessageByDedupeKey(locationEvent.dedupeKey)?.waitsForSummaryKey)
             store.close()
 
             helper = TelegramDatabaseHelper(context, name)

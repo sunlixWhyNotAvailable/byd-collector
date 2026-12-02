@@ -43,7 +43,17 @@ internal data class TripBusinessInputReplay(
 class TripStore(private val helper: TripDatabaseHelper) : AutoCloseable, EnergyRuntimeStorage {
     @Synchronized
     internal fun durabilityDiagnosticLines() =
-        com.bydcollector.collector.data.local.DurableSqlite.diagnosticLines(readableDb, "trips")
+        com.bydcollector.collector.data.local.DurableSqlite.diagnosticLines(readableDb, "trips") +
+            readableDb.rawQuery("SELECT trip_id, review_status, reason, previous_energy_json, reviewed_energy_json " +
+                "FROM historical_energy_backfill WHERE review_status IS NOT NULL ORDER BY updated_at DESC LIMIT 10", null).use { c ->
+                buildList { while (c.moveToNext()) add("historical_energy_review=" + org.json.JSONObject()
+                    .put("trip_ref", com.bydcollector.collector.diagnostics.diagnosticSha256(c.getString(0)))
+                    .put("status", c.getString(1)).put("reason", c.getString(2))
+                    .put("previous_energy", c.getString(3)?.let(::orgJsonEnergy))
+                    .put("reviewed_energy", c.getString(4)?.let(::orgJsonEnergy))) }
+            }
+
+    private fun orgJsonEnergy(value: String) = org.json.JSONObject(value)
 
     @Synchronized
     internal fun ensureCommitted() = com.bydcollector.collector.data.local.DurableSqlite.barrier(writableDb)
@@ -105,7 +115,6 @@ class TripStore(private val helper: TripDatabaseHelper) : AutoCloseable, EnergyR
             check(db.delete("business_page_handoff", "singleton=1 AND page_key=?", arrayOf(key)) == 1) {
                 "Business page acknowledgment identity changed"
             }
-            if (boundaryPruneNeeded) pruneEnergyBoundaries(db)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -126,6 +135,25 @@ class TripStore(private val helper: TripDatabaseHelper) : AutoCloseable, EnergyR
     internal fun energyBoundarySignature(): Pair<Long, Long> = TripEnergyBoundaries.signature(readableDb)
 
     private var boundaryPruneNeeded = true
+
+    @Synchronized
+    internal fun maintainEnergyBoundaries() {
+        if (!boundaryPruneNeeded || pendingBusinessPage() != null) return
+        val db = writableDb
+        var primary: Throwable? = null
+        try {
+            db.beginTransaction()
+            try {
+            pruneEnergyBoundaries(db)
+            db.setTransactionSuccessful()
+            } catch (error: Throwable) { primary = error; throw error }
+            finally {
+                try { db.endTransaction() }
+                catch (cleanup: Throwable) { if (primary != null) primary.addSuppressed(cleanup) else throw cleanup }
+            }
+            ensureCommitted()
+        } catch (error: Throwable) { boundaryPruneNeeded = true; throw error }
+    }
 
     private fun pruneEnergyBoundaries(db: SQLiteDatabase) {
         if (db.rawQuery("SELECT 1 FROM trip_completion_outbox LIMIT 1", null).use { it.moveToFirst() }) return
@@ -399,13 +427,13 @@ class TripStore(private val helper: TripDatabaseHelper) : AutoCloseable, EnergyR
             "AND start_boot_id IS NOT NULL AND end_boot_id = start_boot_id " +
             "AND start_elapsed_ms IS NOT NULL AND end_elapsed_ms IS NOT NULL " +
             "AND start_elapsed_ms >= 0 AND end_elapsed_ms >= start_elapsed_ms " +
-            "AND discharged_kwh IS NULL AND regenerated_kwh IS NULL AND net_kwh IS NULL " +
+            "AND ((discharged_kwh IS NULL AND regenerated_kwh IS NULL AND net_kwh IS NULL " +
             "AND energy_covered_ms IS NULL AND energy_uncovered_ms IS NULL AND energy_partial IS NULL " +
-            "AND energy_observed_at IS NULL " +
+            "AND energy_observed_at IS NULL) OR energy_partial = 0) " +
             "AND NOT EXISTS (SELECT 1 FROM historical_energy_backfill b " +
             "WHERE b.trip_id = trip_sessions.trip_id " +
             "AND b.algorithm_version >= ${HistoricalEnergyBackfillRecord.EVENT_ALGORITHM_VERSION} " +
-            "AND b.source_identity = ?)"
+            "AND b.source_identity = ? AND COALESCE(b.review_status,'') != 'deferred_live_owner')"
         val args = arrayOf(TripSession.STATE_CLOSED, businessGeneration)
         return if (afterTripId == null) {
             querySessions(eligibility, args, "trip_id", limit)
@@ -485,8 +513,65 @@ class TripStore(private val helper: TripDatabaseHelper) : AutoCloseable, EnergyR
     }
 
     @Synchronized
+    internal fun commitHistoricalEnergyReview(record: HistoricalEnergyBackfillRecord, expected: TripSession,
+        snapshot: EnergySnapshot?): Boolean {
+        require(record.algorithmVersion == HistoricalEnergyBackfillRecord.EVENT_ALGORITHM_VERSION)
+        require(record.tripId == expected.tripId && record.reviewStatus != null)
+        require(snapshot == null || snapshot.powerSessionId == expected.tripId && !snapshot.active)
+        val db = writableDb
+        var repaired = false
+        db.beginTransaction()
+        try {
+            val current = session(expected.tripId) ?: return false
+            if (current.state != TripSession.STATE_CLOSED || current.startedAt != expected.startedAt ||
+                current.endedAt != expected.endedAt || modelEnergyJson(current) != modelEnergyJson(expected)) return false
+            var previous: String? = null
+            db.rawQuery("SELECT algorithm_version, source_identity, review_status, previous_energy_json " +
+                "FROM historical_energy_backfill WHERE trip_id=?", arrayOf(record.tripId)).use { c ->
+                if (c.moveToFirst()) {
+                    if (c.getInt(0) >= record.algorithmVersion && c.getString(1) == record.sourceIdentity &&
+                        c.getString(2) != "deferred_live_owner") return false
+                    previous = c.getString(3)
+                }
+            }
+            val reviewed = snapshot?.let { modelEnergyJson(expected.withEnergySnapshot(it)) }
+            repaired = reviewed != null && reviewed != modelEnergyJson(expected)
+            // A live coordinator retains its own checkpoint. Do not race its next write or replace its state.
+            val deferred = repaired && readEnergyRuntimeRow()?.let {
+                EnergyStateCodec.decodeState(it.stateJson).powerSessionId == expected.tripId
+            } == true
+            val saved = record.copy(
+                reviewStatus = if (deferred) "deferred_live_owner" else if (repaired) "repaired" else record.reviewStatus,
+                reason = if (deferred) "current_energy_owner_retains_session" else record.reason,
+                previousEnergyJson = previous ?: modelEnergyJson(expected),
+                reviewedEnergyJson = reviewed)
+            if (repaired && !deferred) {
+                check(db.update("trip_sessions", checkNotNull(snapshot).toEnergyContentValues(), "trip_id=?",
+                    arrayOf(record.tripId)) == 1)
+            } else repaired = false
+            val updated = db.update("historical_energy_backfill", saved.toContentValues(), "trip_id=?", arrayOf(record.tripId))
+            if (updated == 0) db.insertOrThrow("historical_energy_backfill", null, saved.toContentValues())
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        if (repaired) markSessionChanged(record.tripId)
+        markHistoricalBackfillChanged()
+        return true
+    }
+
+    private fun modelEnergyJson(trip: TripSession): String = org.json.JSONObject().apply {
+        put("discharged_kwh", trip.dischargedKwh ?: org.json.JSONObject.NULL)
+        put("regenerated_kwh", trip.regeneratedKwh ?: org.json.JSONObject.NULL)
+        put("net_kwh", trip.netKwh ?: org.json.JSONObject.NULL)
+        put("covered_ms", trip.energyCoveredMs ?: org.json.JSONObject.NULL)
+        put("uncovered_ms", trip.energyUncoveredMs ?: org.json.JSONObject.NULL)
+        put("partial", trip.energyPartial ?: org.json.JSONObject.NULL)
+        put("observed_at", trip.energyObservedAt ?: org.json.JSONObject.NULL)
+    }.toString()
+
+    @Synchronized
     internal fun historicalEnergyBackfillRecords(): List<HistoricalEnergyBackfillRecord> = readableDb.rawQuery(
-        "SELECT trip_id, started_at, ended_at, source_identity, outcome, reason, updated_at, algorithm_version FROM historical_energy_backfill ORDER BY trip_id",
+        "SELECT trip_id, started_at, ended_at, source_identity, outcome, reason, updated_at, algorithm_version, " +
+            "review_status, previous_energy_json, reviewed_energy_json FROM historical_energy_backfill ORDER BY trip_id",
         null
     ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.toHistoricalEnergyBackfillRecord()) } }
 
@@ -650,7 +735,6 @@ class TripStore(private val helper: TripDatabaseHelper) : AutoCloseable, EnergyR
         ) == 1
         if (deleted) {
             markTripCompletionsChanged()
-            if (pendingBusinessPage() == null) pruneEnergyBoundaries(writableDb)
         }
         return deleted
     }
@@ -1437,6 +1521,9 @@ class TripStore(private val helper: TripDatabaseHelper) : AutoCloseable, EnergyR
         put("reason", reason)
         put("updated_at", updatedAt)
         put("algorithm_version", algorithmVersion)
+        putNullable("review_status", reviewStatus)
+        putNullable("previous_energy_json", previousEnergyJson)
+        putNullable("reviewed_energy_json", reviewedEnergyJson)
     }
 
     private fun Cursor.toHistoricalEnergyBackfillRecord() = HistoricalEnergyBackfillRecord(
@@ -1447,7 +1534,10 @@ class TripStore(private val helper: TripDatabaseHelper) : AutoCloseable, EnergyR
         outcome = getString(4),
         reason = getString(5),
         updatedAt = getString(6),
-        algorithmVersion = getInt(7)
+        algorithmVersion = getInt(7),
+        reviewStatus = if (isNull(8)) null else getString(8),
+        previousEnergyJson = if (isNull(9)) null else getString(9),
+        reviewedEnergyJson = if (isNull(10)) null else getString(10)
     )
 
     private fun EnergySnapshot.toEnergyContentValues() = ContentValues().apply {
