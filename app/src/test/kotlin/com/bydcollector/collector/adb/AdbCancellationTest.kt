@@ -22,7 +22,7 @@ class AdbCancellationTest {
                 Socket(listener.inetAddress, listener.localPort).use { socket ->
                     listener.accept().use { peer ->
                         val cancellation = AdbCancellation()
-                        cancellation.register(socket)
+                        val lease = cancellation.register(socket)
                         val reading = CountDownLatch(1)
                         val read = executor.submit<Int> {
                             val input = socket.getInputStream()
@@ -42,7 +42,7 @@ class AdbCancellationTest {
                         assertFailsWith<AdbOperationCancelledException> {
                             cancellation.throwIfCancelled()
                         }
-                        cancellation.unregister(socket)
+                        cancellation.unregister(lease)
                     }
                 }
             }
@@ -59,7 +59,7 @@ class AdbCancellationTest {
             repeat(5_000) {
                 Socket().use { socket ->
                     val cancellation = AdbCancellation()
-                    cancellation.register(socket)
+                    val lease = cancellation.register(socket)
                     val start = CountDownLatch(1)
                     val cancel = executor.submit {
                         check(start.await(5, TimeUnit.SECONDS))
@@ -68,7 +68,7 @@ class AdbCancellationTest {
                     val cleanup = executor.submit {
                         check(start.await(5, TimeUnit.SECONDS))
                         socket.close()
-                        cancellation.unregister(socket)
+                        cancellation.unregister(lease)
                     }
                     start.countDown()
                     cancel.get(5, TimeUnit.SECONDS)
@@ -83,6 +83,34 @@ class AdbCancellationTest {
         } finally {
             executor.shutdownNow()
             assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
+    fun retiredCancellationCannotCloseSocketBorrowedByNextOperation() {
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { listener ->
+            Socket(listener.inetAddress, listener.localPort).use { socket ->
+                listener.accept().use { peer ->
+                    socket.soTimeout = 5_000
+                    peer.soTimeout = 5_000
+                    val previous = AdbCancellation()
+                    val retired = previous.register(socket)
+                    previous.unregister(retired)
+                    val current = AdbCancellation()
+                    val lease = current.register(socket)
+                    // Also exercise an already-captured cancellation entry after its owner retired.
+                    retired.cancel()
+                    previous.cancel()
+                    peer.getOutputStream().write(73)
+                    assertEquals(73, socket.getInputStream().read())
+                    socket.getOutputStream().write(91)
+                    assertEquals(91, peer.getInputStream().read())
+                    current.cancel()
+                    assertTrue(socket.isClosed)
+                    assertEquals(-1, peer.getInputStream().read())
+                    current.unregister(lease)
+                }
+            }
         }
     }
 }

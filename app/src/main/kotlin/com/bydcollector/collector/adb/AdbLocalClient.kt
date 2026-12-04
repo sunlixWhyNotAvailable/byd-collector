@@ -37,6 +37,8 @@ class AdbLocalClient(
     private val endpoints: List<AdbEndpoint> = LOCAL_ADB_ENDPOINTS,
     private val cancellation: AdbCancellation = AdbCancellation()
 ) {
+    @Volatile private var lastSessionUse: AdbSessionUse? = null
+
     init {
         require(endpoints.all { it.isLoopbackHost() }) {
             "AdbLocalClient endpoints must use loopback hosts only"
@@ -83,31 +85,35 @@ class AdbLocalClient(
         timeoutMs: Int,
         allowAuthorizationPrompt: Boolean
     ): AdbShellResult {
+        var use: AdbSessionUse? = null
         return try {
-            useLocalAdbSocket(endpoint) { socket ->
-                val input = socket.getInputStream()
-                val output = socket.getOutputStream()
-                val authResult = connectAuthorized(socket, input, output, allowAuthorizationPrompt)
-                if (authResult.category != "adb_authorization_connected") {
-                    return AdbShellResult(
-                        ok = false,
-                        output = "",
-                        error = "${authResult.category}: ${authResult.message}",
-                        elapsedMs = 0
-                    )
+            use = acquireSession(endpoint, allowAuthorizationPrompt)
+            val session = use.session
+            val commandResult = runShell(session.socket, session.input, session.output,
+                command, timeoutMs, session.nextStreamId++)
+            if (!commandResult.reusable) {
+                val cleanup = discardSession(session)
+                return commandResult.result.let { result ->
+                    if (cleanup == null) result else result.copy(error = "${result.error}\nADB cleanup: ${cleanup.stackTraceToString()}")
                 }
-                runShell(socket, input, output, command, timeoutMs)
             }
+            commandResult.result
+        } catch (error: AdbAuthorizationFailed) {
+            AdbShellResult(false, "", "${error.result.category}: ${error.result.message}\n${error.stackTraceToString()}", 0)
         } catch (error: AdbOperationCancelledException) {
+            use?.let { discardSession(it.session)?.let(error::addSuppressed) }
             throw error
         } catch (error: Exception) {
-            cancellation.throwIfCancelled()
+            use?.let { discardSession(it.session)?.let(error::addSuppressed) }
+            cancellation.throwIfCancelled(error)
             AdbShellResult(
                 ok = false,
                 output = "",
-                error = "${error::class.java.simpleName}: ${error.message ?: "no message"}",
+                error = "${error::class.java.simpleName}: ${error.message}\n${error.stackTraceToString()}",
                 elapsedMs = 0
             )
+        } finally {
+            use?.let { cancellation.unregister(it.lease) }
         }
     }
 
@@ -175,41 +181,137 @@ class AdbLocalClient(
         timeoutMessage: String,
         keyPair: KeyPair? = null
     ): AdbAuthorizationResult {
+        var use: AdbSessionUse? = null
         return try {
-            useLocalAdbSocket(endpoint) { socket ->
-                val input = socket.getInputStream()
-                val output = socket.getOutputStream()
-                connectAuthorized(socket, input, output, allowAuthorizationPrompt, keyPair)
-            }
+            // An explicit check proves current authorization, not merely an old connection flag.
+            use = acquireSession(endpoint, allowAuthorizationPrompt, fresh = true, keyPair = keyPair)
+            use.authorization
+        } catch (error: AdbAuthorizationFailed) {
+            error.result.copy(detail = error.stackTraceToString())
         } catch (error: AdbOperationCancelledException) {
+            use?.let { discardSession(it.session)?.let(error::addSuppressed) }
             throw error
         } catch (error: ConnectException) {
             AdbAuthorizationResult(
                 category = "adb_authorization_unavailable",
                 message = "Local ADB daemon is not reachable",
-                detail = "target=${endpoint.host}:${endpoint.port} ${error.message ?: "connect failed"}"
+                detail = "target=${endpoint.host}:${endpoint.port}\n${error.stackTraceToString()}"
             )
         } catch (error: SocketTimeoutException) {
             AdbAuthorizationResult(
                 category = "adb_authorization_timeout",
                 message = timeoutMessage,
-                detail = "target=${endpoint.host}:${endpoint.port} ${error.message ?: "timeout"}"
+                detail = "target=${endpoint.host}:${endpoint.port}\n${error.stackTraceToString()}"
             )
         } catch (error: SocketException) {
-            cancellation.throwIfCancelled()
+            cancellation.throwIfCancelled(error)
             AdbAuthorizationResult(
                 category = "adb_authorization_error",
                 message = "ADB authorization check failed",
-                detail = "${error::class.java.simpleName}: ${error.message ?: "no message"}"
+                detail = error.stackTraceToString()
             )
         } catch (error: Exception) {
-            cancellation.throwIfCancelled()
+            cancellation.throwIfCancelled(error)
             AdbAuthorizationResult(
                 category = "adb_authorization_error",
                 message = "ADB authorization check failed",
-                detail = "${error::class.java.simpleName}: ${error.message ?: "no message"}"
+                detail = error.stackTraceToString()
             )
+        } finally {
+            use?.let { cancellation.unregister(it.lease) }
         }
+    }
+
+    private fun acquireSession(
+        endpoint: AdbEndpoint,
+        allowAuthorizationPrompt: Boolean,
+        fresh: Boolean = false,
+        keyPair: KeyPair? = null
+    ): AdbSessionUse {
+        check(AUTH_LOCK.isHeldByCurrentThread)
+        cancellation.throwIfCancelled()
+        var lease: AdbSocketLease? = null
+        try {
+            val keys = keyPair ?: loadOrCreateKeyPair()
+            val digest = MessageDigest.getInstance("SHA-256")
+            digest.update(keys.private.encoded)
+            val identity = digest.digest(keys.public.encoded)
+            val directory = keyDir.canonicalPath
+            var session = retainedSession
+            if (session != null && (fresh || session.directory != directory || !session.identity.contentEquals(identity) ||
+                    session.endpoint != endpoint || session.socket.isClosed || session.nextStreamId == Int.MAX_VALUE)) {
+                discardSession(session)?.let { throw it }
+                session = null
+            }
+            val authorization: AdbAuthorizationResult
+            if (session == null) {
+                lease = openLocalAdbSocket(endpoint)
+                val socket = lease.socket
+                val input = socket.getInputStream()
+                val output = socket.getOutputStream()
+                authorization = connectAuthorized(socket, input, output, allowAuthorizationPrompt, keys)
+                if (authorization.category != "adb_authorization_connected") throw AdbAuthorizationFailed(authorization)
+                cancellation.throwIfCancelled()
+                session = AdbSession(socket, input, output, directory, identity, endpoint)
+                retainedSession = session
+            } else {
+                lease = cancellation.register(session.socket)
+                authorization = AdbAuthorizationResult("adb_authorization_connected", "ADB authorized", "existing authenticated transport")
+            }
+            val use = AdbSessionUse(session, lease, ++nextUseId, authorization)
+            session.lastUseId = use.id
+            lastSessionUse = use
+            return use
+        } catch (error: Exception) {
+            // Never retain a connection after identity/authentication failure or partial acquisition.
+            retainedSession?.let { discardSession(it)?.let(error::addSuppressed) }
+            lease?.let {
+                try { it.socket.close() } catch (cleanup: Exception) { error.addSuppressed(cleanup) }
+                cancellation.unregister(it)
+            }
+            cancellation.throwIfCancelled(error)
+            throw error
+        }
+    }
+
+    /** Teardown may close only the session last used by this caller, never newer work. */
+    internal fun closeLastOwnedSession(authLockTimeoutMs: Long = AUTH_LOCK_TIMEOUT_MS) {
+        val use = lastSessionUse ?: return
+        if (!tryAcquireAuthLock(authLockTimeoutMs)) throw IllegalStateException("ADB teardown lock timeout")
+        try {
+            if (retainedSession === use.session && use.session.lastUseId == use.id) {
+                discardSession(use.session)?.let { throw it }
+            }
+        } finally {
+            AUTH_LOCK.unlock()
+        }
+    }
+
+    private class AdbAuthorizationFailed(val result: AdbAuthorizationResult) :
+        RuntimeException("${result.category}: ${result.message}\n${result.detail.orEmpty()}")
+
+    private class AdbSession(
+        val socket: Socket,
+        val input: InputStream,
+        val output: OutputStream,
+        val directory: String,
+        val identity: ByteArray,
+        val endpoint: AdbEndpoint,
+        var nextStreamId: Int = 1,
+        var lastUseId: Long = 0L
+    )
+
+    private class AdbSessionUse(
+        val session: AdbSession,
+        val lease: AdbSocketLease,
+        val id: Long,
+        val authorization: AdbAuthorizationResult
+    )
+
+    private fun discardSession(session: AdbSession): Exception? {
+        check(AUTH_LOCK.isHeldByCurrentThread)
+        if (retainedSession === session) retainedSession = null
+        return try { session.socket.close(); null } catch (error: Exception) { error }
     }
 
     fun keyFingerprint(): String {
@@ -218,9 +320,9 @@ class AdbLocalClient(
         return digest.joinToString(separator = "") { byte -> "%02x".format(byte.toInt() and 0xff) }
     }
 
-    private fun openLocalAdbSocket(endpoint: AdbEndpoint): Socket {
+    private fun openLocalAdbSocket(endpoint: AdbEndpoint): AdbSocketLease {
         val socket = Socket()
-        cancellation.register(socket)
+        val lease = cancellation.register(socket)
         try {
             cancellation.throwIfCancelled()
             //normalizes local adb endpoints to loopback because the app must never shell out to remote hosts
@@ -237,16 +339,17 @@ class AdbLocalClient(
                 "Connected to local ADB daemon",
                 "target=${endpoint.host}:${endpoint.port} connect_timeout_ms=$ADB_CONNECT_TIMEOUT_MS"
             )
-            return socket
+            return lease
         } catch (error: Exception) {
-            runCatching { socket.close() }
-            cancellation.unregister(socket)
-            cancellation.throwIfCancelled()
-            eventSink?.invoke(
-                "adb_socket_unavailable",
-                "Local ADB endpoint is not reachable",
-                "target=${endpoint.host}:${endpoint.port} ${error::class.java.simpleName}: ${error.message ?: "no message"}"
-            )
+            try { socket.close() } catch (cleanup: Exception) { error.addSuppressed(cleanup) }
+            cancellation.unregister(lease)
+            cancellation.throwIfCancelled(error)
+            try {
+                eventSink?.invoke("adb_socket_unavailable", "Local ADB connection setup failed",
+                    "target=${endpoint.host}:${endpoint.port}\n${error.stackTraceToString()}")
+            } catch (loggingError: Exception) {
+                error.addSuppressed(loggingError)
+            }
             throw error
         }
     }
@@ -265,9 +368,10 @@ class AdbLocalClient(
         try {
             var lastError: Throwable? = null
             for (endpoint in endpoints) {
-                var socket: Socket? = null
+                var lease: AdbSocketLease? = null
                 try {
-                    socket = openLocalAdbSocket(endpoint)
+                    lease = openLocalAdbSocket(endpoint)
+                    val socket = lease.socket
                     val input = socket.getInputStream()
                     val socketOutput = socket.getOutputStream()
                     val authResult = connectAuthorized(socket, input, socketOutput, allowAuthorizationPrompt)
@@ -294,28 +398,25 @@ class AdbLocalClient(
                     }
                     // Only an established stream may wait indefinitely; opening still holds AUTH_LOCK.
                     socket.soTimeout = 0
-                    return AdbShellStream(socket, input, socketOutput, output, localId, remoteId)
+                    return AdbShellStream(lease, input, socketOutput, output, localId, remoteId)
                 } catch (error: AdbOperationCancelledException) {
-                    socket?.let { runCatching { it.close() }; cancellation.unregister(it) }
+                    lease?.let {
+                        try { it.socket.close() } catch (cleanup: Exception) { error.addSuppressed(cleanup) }
+                        cancellation.unregister(it)
+                    }
                     throw error
                 } catch (error: Exception) {
                     lastError = error
-                    socket?.let { runCatching { it.close() }; cancellation.unregister(it) }
+                    lease?.let {
+                        try { it.socket.close() } catch (cleanup: Exception) { error.addSuppressed(cleanup) }
+                        cancellation.unregister(it)
+                    }
                     if (!shouldTryNextEndpoint(error.message)) throw error
                 }
             }
             throw lastError ?: IllegalStateException("adb_authorization_unavailable: Local ADB daemon is not reachable")
         } finally {
             AUTH_LOCK.unlock()
-        }
-    }
-
-    private inline fun <T> useLocalAdbSocket(endpoint: AdbEndpoint, block: (Socket) -> T): T {
-        val socket = openLocalAdbSocket(endpoint)
-        return try {
-            socket.use(block)
-        } finally {
-            cancellation.unregister(socket)
         }
     }
 
@@ -362,7 +463,7 @@ class AdbLocalClient(
                     return AdbAuthorizationResult(
                         category = "adb_authorization_timeout",
                         message = "ADB RSA prompt timed out; accept RSA, then tap Grant ADB",
-                        detail = "prompt_sent=true ${error.message ?: "timeout"}"
+                        detail = "prompt_sent=true\n${error.stackTraceToString()}"
                     )
                 }
                 throw error
@@ -445,51 +546,63 @@ class AdbLocalClient(
         input: InputStream,
         output: OutputStream,
         command: String,
-        timeoutMs: Int
-    ): AdbShellResult {
+        timeoutMs: Int,
+        localId: Int
+    ): AdbCommandResult {
         val startedAt = System.currentTimeMillis()
-        val localId = 1
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong())
         //adds an explicit marker because adb shell streams do not otherwise expose the remote exit code
         val service = "shell:($command); echo __BYDCOLLECTOR_EXIT_${'$'}?__\u0000"
-        writePacket(output, COMMAND_OPEN, localId, 0, service.toByteArray())
-
         var remoteId = 0
         val outputBuilder = StringBuilder()
-        val deadline = startedAt + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
+        var stage = "open"
+        try {
             cancellation.throwIfCancelled()
-            socket.soTimeout = (deadline - System.currentTimeMillis()).coerceIn(100, timeoutMs.toLong()).toInt()
-            val packet = try {
-                readPacket(input)
-            } catch (_: SocketTimeoutException) {
-                break
-            }
-            when (packet.command) {
-                COMMAND_OKAY -> {
-                    if (packet.arg1 == localId) remoteId = packet.arg0
-                }
-                COMMAND_WRTE -> {
-                    if (packet.arg0 == remoteId && packet.arg1 == localId) {
+            // Once OPEN starts writing, execution is uncertain on failure: never replay here.
+            writePacket(output, COMMAND_OPEN, localId, 0, service.toByteArray())
+            stage = "read"
+            while (true) {
+                cancellation.throwIfCancelled()
+                val remaining = deadlineNanos - System.nanoTime()
+                if (remaining <= 0L) throw SocketTimeoutException("ADB shell deadline exceeded")
+                socket.soTimeout = TimeUnit.NANOSECONDS.toMillis(remaining).coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+                val packet = readPacket(input)
+                // ADB permits late packets for a closed stream; never attribute them to the next one.
+                if (packet.arg1 in 1 until localId &&
+                    (packet.command == COMMAND_OKAY || packet.command == COMMAND_WRTE || packet.command == COMMAND_CLSE)) continue
+                check(packet.arg1 == localId) { "ADB stream mismatch: expected=$localId ${packet.summary()}" }
+                when (packet.command) {
+                    COMMAND_OKAY -> {
+                        check(remoteId == 0 && packet.arg0 != 0) { "Unexpected ADB OKAY: ${packet.summary()}" }
+                        remoteId = packet.arg0
+                    }
+                    COMMAND_WRTE -> {
+                        check(remoteId != 0 && packet.arg0 == remoteId) { "Unexpected ADB WRTE: ${packet.summary()}" }
                         outputBuilder.append(String(packet.payload))
                         writePacket(output, COMMAND_OKAY, localId, remoteId, ByteArray(0))
                     }
-                }
-                COMMAND_CLSE -> {
-                    if (remoteId != 0 && packet.arg0 == remoteId) {
+                    COMMAND_CLSE -> {
+                        check(packet.arg0 == remoteId) { "Unexpected ADB CLSE: ${packet.summary()}" }
+                        check(remoteId != 0) { "ADB shell stream rejected during open" }
                         writePacket(output, COMMAND_CLSE, localId, remoteId, ByteArray(0))
-                        return shellResult(outputBuilder.toString(), startedAt, timedOut = false)
+                        return AdbCommandResult(shellResult(outputBuilder.toString(), startedAt), reusable = true)
                     }
+                    else -> error("Unexpected ADB shell packet: ${packet.summary()}")
                 }
             }
+        } catch (error: Exception) {
+            cancellation.throwIfCancelled(error)
+            val result = shellResult(outputBuilder.toString(), startedAt)
+            return AdbCommandResult(result.copy(
+                ok = false,
+                error = "ADB shell stage=$stage command_may_have_started=true\n${error.stackTraceToString()}"
+            ), reusable = false)
         }
-
-        if (remoteId != 0) {
-            runCatching { writePacket(output, COMMAND_CLSE, localId, remoteId, ByteArray(0)) }
-        }
-        return shellResult(outputBuilder.toString(), startedAt, timedOut = true)
     }
 
-    private fun shellResult(output: String, startedAt: Long, timedOut: Boolean): AdbShellResult {
+    private data class AdbCommandResult(val result: AdbShellResult, val reusable: Boolean)
+
+    private fun shellResult(output: String, startedAt: Long): AdbShellResult {
         val marker = "__BYDCOLLECTOR_EXIT_"
         val markerStart = output.lastIndexOf(marker)
         val markerEnd = if (markerStart >= 0) output.indexOf("__", markerStart + marker.length) else -1
@@ -504,10 +617,9 @@ class AdbLocalClient(
             output.trim()
         }
         return AdbShellResult(
-            ok = !timedOut && exitCode == 0,
+            ok = exitCode == 0,
             output = cleanOutput,
             error = when {
-                timedOut -> "shell command timed out"
                 exitCode == null -> "shell exit marker missing"
                 exitCode != 0 -> "shell exit code $exitCode"
                 else -> null
@@ -517,13 +629,14 @@ class AdbLocalClient(
     }
 
     inner class AdbShellStream internal constructor(
-        private val socket: Socket,
+        private val lease: AdbSocketLease,
         private val input: InputStream,
         private val socketOutput: OutputStream,
         private val output: OutputStream,
         private val localId: Int,
         private val remoteId: Int
     ) : AutoCloseable {
+        private val socket = lease.socket
         private val closed = AtomicBoolean(false)
         private val cleaned = AtomicBoolean(false)
         private val outputLock = Any()
@@ -585,7 +698,7 @@ class AdbLocalClient(
             if (!cleaned.compareAndSet(false, true)) return
             closed.set(true)
             runCatching { socket.close() }
-            cancellation.unregister(socket)
+            cancellation.unregister(lease)
             runCatching { output.close() }
         }
     }
@@ -738,13 +851,7 @@ class AdbLocalClient(
                 "command=0x${Integer.toHexString(command)} payload=$payloadLength"
             )
         }
-        if (magic != command.inv()) {
-            eventSink?.invoke(
-                "adb_packet_magic_mismatch",
-                "ADB packet magic mismatch ignored",
-                "command=0x${Integer.toHexString(command)} payload=$payloadLength"
-            )
-        }
+        check(magic == command.inv()) { "ADB packet magic mismatch: command=0x${Integer.toHexString(command)} magic=0x${Integer.toHexString(magic)}" }
         return AdbPacket(command, arg0, arg1, payload)
     }
 
@@ -793,6 +900,9 @@ class AdbLocalClient(
         private const val SHELL_TIMEOUT_MS = 15_000
         private const val STREAM_CLOSE_JOIN_MS = 1_000L
         private val AUTH_LOCK = ReentrantLock()
+        // Owned by this process, guarded by AUTH_LOCK; no Activity, sink or operation token is retained.
+        private var retainedSession: AdbSession? = null
+        private var nextUseId = 0L
         private val LOCAL_ADB_ENDPOINTS = listOf(
             AdbEndpoint("127.0.0.1", 5555)
         )
@@ -806,7 +916,8 @@ class AdbLocalClient(
 
 class AdbCancellation {
     private val cancelled = AtomicBoolean(false)
-    private val sockets = ConcurrentHashMap.newKeySet<Socket>()
+    private val sockets = ConcurrentHashMap.newKeySet<AdbSocketLease>()
+    @Volatile private var closeFailure: Exception? = null
 
     val isCancelled: Boolean
         get() = cancelled.get()
@@ -814,30 +925,57 @@ class AdbCancellation {
     fun cancel() {
         if (!cancelled.compareAndSet(false, true)) return
         // Concurrent removal can invalidate toList's size-based singleton path.
-        for (socket in sockets) runCatching { socket.close() }
+        for (lease in sockets) recordCloseFailure(lease.cancel())
     }
 
-    internal fun register(socket: Socket) {
-        throwIfCancelled()
-        sockets += socket
-        if (cancelled.get() && sockets.remove(socket)) {
-            runCatching { socket.close() }
-            throw AdbOperationCancelledException()
-        }
-    }
-
-    internal fun unregister(socket: Socket) {
-        sockets -= socket
-    }
-
-    fun throwIfCancelled() {
+    internal fun register(socket: Socket): AdbSocketLease {
+        val lease = AdbSocketLease(socket)
         if (cancelled.get() || Thread.currentThread().isInterrupted) {
-            throw AdbOperationCancelledException()
+            recordCloseFailure(lease.cancel())
+            throwIfCancelled()
         }
+        sockets += lease
+        try {
+            throwIfCancelled()
+            return lease
+        } catch (error: AdbOperationCancelledException) {
+            lease.cancel()?.let(error::addSuppressed)
+            unregister(lease)
+            throw error
+        }
+    }
+
+    internal fun unregister(lease: AdbSocketLease) {
+        // Retire before another operation borrows the socket, even if cancel already took a snapshot.
+        lease.release()
+        sockets -= lease
+    }
+
+    fun throwIfCancelled(cause: Throwable? = null) {
+        if (cancelled.get() || Thread.currentThread().isInterrupted) {
+            throw AdbOperationCancelledException(cause).also { error ->
+                closeFailure?.let { if (it !== cause) error.addSuppressed(it) }
+            }
+        }
+    }
+
+    @Synchronized private fun recordCloseFailure(error: Exception?) {
+        if (error == null) return
+        val first = closeFailure
+        if (first == null) closeFailure = error else if (first !== error) first.addSuppressed(error)
     }
 }
 
-class AdbOperationCancelledException : RuntimeException("ADB operation cancelled")
+internal class AdbSocketLease(val socket: Socket) {
+    private var active = true
+
+    @Synchronized fun release() { active = false }
+
+    @Synchronized fun cancel(): Exception? =
+        if (!active) null else try { socket.close(); null } catch (error: Exception) { error }
+}
+
+class AdbOperationCancelledException(cause: Throwable? = null) : RuntimeException("ADB operation cancelled", cause)
 
 data class AdbEndpoint(
     val host: String,

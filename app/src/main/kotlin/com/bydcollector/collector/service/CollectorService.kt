@@ -2092,7 +2092,8 @@ class CollectorService : Service() {
             if (telegramDeliveryRuntime.hasPendingResult) telegramDeliveryRuntime.retryPendingResult()
             // This supervisor checks its own daemon/config cache; one periodic health signal remains.
             if (demand.keepAlive || settings.hasPendingWifiPolicy() || force) {
-                keepAliveSupervisor.reconcile(settings.keepAliveConfig(), forceStatusCheck = force)
+                val keepAliveConfig = settings.keepAliveConfig()
+                keepAliveSupervisor.reconcile(keepAliveConfig, forceStatusCheck = force && keepAliveConfig.anyEnabled)
             }
             if (repaired.isNotEmpty()) {
                 configureDesiredStreams()
@@ -2831,8 +2832,8 @@ class CollectorService : Service() {
         val workers = Executors.newFixedThreadPool(16) { runnable ->
             Thread(runnable, "byd-user-shutdown-worker").apply { isDaemon = true }
         }
+        val adb = AdbLocalClient(File(applicationContext.filesDir, "adb_keys"))
         try {
-            val adb = AdbLocalClient(File(applicationContext.filesDir, "adb_keys"))
             if (previousToken != null) {
                 val retired = adb.execShell(
                     UserShutdownShellPlanner.awaitFinalizerCommand(previousToken, cancel = true),
@@ -3007,6 +3008,16 @@ class CollectorService : Service() {
             failUserShutdown(token, "${error::class.java.simpleName}: ${error.message ?: "shutdown coordinator failed"}")
         } finally {
             workers.shutdownNow()
+            try {
+                adb.closeLastOwnedSession(SHUTDOWN_ADB_AUTH_LOCK_TIMEOUT_MS)
+            } catch (error: Exception) {
+                try {
+                    store.recordEvent("user_shutdown_adb_close_error", "Could not close shutdown ADB session", error.diagnosticDetail())
+                } catch (loggingError: Exception) {
+                    error.addSuppressed(loggingError)
+                    Log.e(TAG, "Could not record shutdown ADB cleanup failure", error)
+                }
+            }
         }
     }
 

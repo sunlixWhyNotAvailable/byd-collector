@@ -110,7 +110,7 @@ object AdbAuthorizationManager {
         return submitted
     }
 
-    /** Refreshes only current OS permissions and the existing local ADB identity. */
+    /** Refreshes OS permissions without opening ADB or changing its last observed status. */
     fun requestObservation(context: Context): Boolean {
         val appContext = context.applicationContext
         if (isUserShutdownRequested(appContext)) return false
@@ -138,18 +138,29 @@ object AdbAuthorizationManager {
             "source=$source mode=${mode.name.lowercase()}"
         )
 
+        var permissionsGranted = runtimeSnapshot.permissionsGranted
+        var adbAuthorized = runtimeSnapshot.adbAuthorized
         try {
             val cancellation = lease.cancellation
-            var permissionsGranted = !RequiredAccessChecker.hasMissingRequiredAccess(appContext)
+            permissionsGranted = !RequiredAccessChecker.hasMissingRequiredAccess(appContext)
             var helperReady = helperReadyAfterRebind(cancellation)
-            var adbAuthorized = runtimeSnapshot.adbAuthorized
             val repairNeeded = !permissionsGranted || !helperReady
             val repairAllowed = repairNeeded && (
                 mode == AccessCheckMode.FORCE || repairThrottle.tryAcquire(SystemClock.elapsedRealtime())
             )
 
-            if (mode == AccessCheckMode.FORCE || !adbAuthorized || repairAllowed) {
+            val needsAuthorization = mode == AccessCheckMode.FORCE ||
+                mode == AccessCheckMode.COLD_START || repairAllowed
+            if (repairNeeded && !repairAllowed) {
+                store.recordEvent(
+                    "adb_repair_rate_limited",
+                    "ADB access repair skipped by cooldown",
+                    "source=$source cooldown_ms=$REPAIR_COOLDOWN_MS"
+                )
+            }
+            if (needsAuthorization) {
                 val client = adbClient(appContext, store, cancellation)
+                adbAuthorized = false
                 val authorization = authorize(store, client, source, mode)
                 cancellation.throwIfCancelled()
                 adbAuthorized = authorization.category == "adb_authorization_connected"
@@ -171,12 +182,6 @@ object AdbAuthorizationManager {
                     )
                     permissionsGranted = !RequiredAccessChecker.hasMissingRequiredAccess(appContext)
                     helperReady = DirectVehicleHelperClient().isAlive()
-                } else if (repairNeeded && !repairAllowed) {
-                    store.recordEvent(
-                        "adb_repair_rate_limited",
-                        "ADB access repair skipped by cooldown",
-                        "source=$source cooldown_ms=$REPAIR_COOLDOWN_MS"
-                    )
                 }
             }
 
@@ -193,7 +198,8 @@ object AdbAuthorizationManager {
             store.recordEvent(
                 "required_access_self_check_result",
                 "Required access self-check completed",
-                "source=$source permissions=${completed.permissionsGranted} adb=${completed.adbAuthorized} helper=$helperReady"
+                "source=$source permissions=${completed.permissionsGranted} adb=${completed.adbAuthorized} " +
+                    "helper=$helperReady adb_handshake=$needsAuthorization"
             )
         } catch (_: AdbOperationCancelledException) {
             store.recordEvent(
@@ -210,10 +216,8 @@ object AdbAuthorizationManager {
             )
         } catch (error: Exception) {
             val failed = AccessRuntimeSnapshot(
-                permissionsGranted = runCatching {
-                    !RequiredAccessChecker.hasMissingRequiredAccess(appContext)
-                }.getOrDefault(false),
-                adbAuthorized = false
+                permissionsGranted = permissionsGranted,
+                adbAuthorized = adbAuthorized
             )
             if (publishSnapshot(appContext, lease, failed) {
                     onComplete?.invoke(failed)
@@ -222,7 +226,7 @@ object AdbAuthorizationManager {
                 store.recordEvent(
                     "adb_self_check_error",
                     "ADB access self-check failed",
-                    "source=$source ${error::class.java.simpleName}: ${error.message ?: "no message"}"
+                    error.diagnosticDetail("source=$source")
                 )
             }
         }
@@ -233,12 +237,10 @@ object AdbAuthorizationManager {
             if (isUserShutdownRequested(appContext)) return
             lease.cancellation.throwIfCancelled()
             val permissionsGranted = !RequiredAccessChecker.hasMissingRequiredAccess(appContext)
-            val adbAuthorized = adbClient(appContext, null, lease.cancellation)
-                .checkAuthorizationReadOnly()
             lease.cancellation.throwIfCancelled()
             val completed = AccessRuntimeSnapshot(
                 permissionsGranted,
-                adbAuthorized.category == "adb_authorization_connected"
+                runtimeSnapshot.adbAuthorized
             )
             if (publishSnapshot(
                 appContext,
@@ -247,8 +249,9 @@ object AdbAuthorizationManager {
             )) {
                 recordObservation(
                     appContext,
-                    "completed",
-                    "permissions=${completed.permissionsGranted} adb=${completed.adbAuthorized} category=${adbAuthorized.category}"
+                    "permissions_completed",
+                    "permissions=${completed.permissionsGranted} adb=${completed.adbAuthorized} " +
+                        "adb_source=last_observation adb_handshake=false"
                 )
             }
         } catch (_: AdbOperationCancelledException) {
@@ -256,15 +259,11 @@ object AdbAuthorizationManager {
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         } catch (error: Exception) {
-            val permissionsGranted = runCatching {
-                !RequiredAccessChecker.hasMissingRequiredAccess(appContext)
-            }.getOrDefault(false)
-            val failed = AccessRuntimeSnapshot(permissionsGranted, false)
-            if (publishSnapshot(appContext, lease, failed)) {
+            coordinator.publishIfCurrent(lease) {
                 recordObservation(
                     appContext,
-                    "error",
-                    error.diagnosticDetail("permissions=${failed.permissionsGranted}")
+                    "permissions_error",
+                    error.diagnosticDetail("permissions=last_observation adb=last_observation adb_handshake=false")
                 )
             }
         }
