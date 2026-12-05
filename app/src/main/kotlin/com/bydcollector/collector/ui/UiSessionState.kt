@@ -11,6 +11,9 @@ class UiSessionState {
     var selectedTab by mutableStateOf(AppTab.MAIN)
         private set
 
+    var telegramCommandsSelected by mutableStateOf(false)
+    var telegramAutomaticScroll = 0
+    var telegramCommandsScroll = 0
     private val tabScrollOffsets = mutableStateMapOf<AppTab, Int>()
 
     var expandedTripYears by mutableStateOf<Set<String>>(emptySet())
@@ -88,6 +91,9 @@ class UiSessionState {
         generation += 1L
         selectedTab = AppTab.MAIN
         tabScrollOffsets.clear()
+        telegramCommandsSelected = false
+        telegramAutomaticScroll = 0
+        telegramCommandsScroll = 0
         expandedTripYears = emptySet()
         expandedTripMonths = emptySet()
         expandedTripDays = emptySet()

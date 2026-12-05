@@ -22,6 +22,7 @@ class TelegramDatabaseHelper(
     }
 
     override fun onCreate(db: SQLiteDatabase) {
+        TelegramCommandStore.create(db)
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS telegram_outbox (
@@ -111,6 +112,7 @@ class TelegramDatabaseHelper(
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 11) TelegramCommandStore.create(db)
         if (oldVersion < 2) {
             db.execSQL("ALTER TABLE telegram_outbox ADD COLUMN waits_for_summary_key TEXT")
         }
@@ -188,7 +190,7 @@ class TelegramDatabaseHelper(
 
     companion object {
         const val DATABASE_NAME = "bydcollector_telegram.db"
-        const val DATABASE_VERSION = 10
+        const val DATABASE_VERSION = 11
         const val MAX_PENDING = 1_000L
         const val RETENTION_MS = 30L * 24L * 60L * 60L * 1_000L
         const val LEGACY_UNCLAIMED_BOT_SCOPE = "__legacy_unclaimed__"

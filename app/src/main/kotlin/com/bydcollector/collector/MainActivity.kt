@@ -3188,6 +3188,8 @@ class MainActivity : ComponentActivity() {
         return TelegramUiState(
             config = TelegramConfig(
                 enabled = settings.isTelegramEnabled(),
+                commandsEnabled = settings.isTelegramCommandsEnabled(),
+                commands = settings.telegramCommandConfig(),
                 botToken = botToken,
                 botTokenSet = includeTokenState && settings.isTelegramBotTokenSet(),
                 chatId = settings.telegramChatId(),
@@ -3201,6 +3203,7 @@ class MainActivity : ComponentActivity() {
                 navigatorMask = settings.telegramNavigatorMask(),
                 messages = messages
             ),
+            commandStatus = settings.telegramCommandStatus(),
             testStatus = telegramTestStatus(settings.telegramConnectionStatus()),
             tripTemplateLimitState = settings.telegramTripTemplateLimitState()
         )
@@ -3212,7 +3215,7 @@ class MainActivity : ComponentActivity() {
         val revision = ++telegramConfigRevision
         val source = settings
         val language = uiLanguage
-        val captured = config.copy(messages = config.messages.toMap())
+        val captured = config.copy(messages = config.messages.toMap(), commands = config.commands.toMap())
         telegramUiState = telegramUiState.copy(config = captured)
         submitUiOwnerAction("telegramSave", allowDuplicate = true, work = {
             persistTelegramConfig(source, captured, language)
@@ -3223,6 +3226,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun persistTelegramConfig(settings: CollectorSettings, config: TelegramConfig, language: UiLanguage): TelegramUiState {
+        require(com.bydcollector.collector.telegram.TelegramCommands.validate(config.commands)) { "Invalid Telegram command configuration" }
         val previousState = loadTelegramUiState(settings, language, includeTokenState = true)
         val previous = previousState.config.copy(botToken = settings.telegramBotToken())
         val previousTrip = previous.messages[TelegramMessageType.TRIP_SUMMARY]
@@ -3235,6 +3239,8 @@ class MainActivity : ComponentActivity() {
         var secretWriteFailed = false
 
         if (previous.enabled != config.enabled) settings.setTelegramEnabled(config.enabled)
+        if (previous.commandsEnabled != config.commandsEnabled) settings.setTelegramCommandsEnabled(config.commandsEnabled)
+        if (previous.commands != config.commands) settings.setTelegramCommandConfig(config.commands)
         if (previous.chatId != config.chatId) settings.setTelegramChatId(config.chatId)
         if (config.botToken.isNotBlank() && config.botToken != previous.botToken) {
             tokenSet = settings.setTelegramBotToken(config.botToken)
@@ -3317,6 +3323,8 @@ class MainActivity : ComponentActivity() {
         val enabledChanged = previous.enabled != effectiveConfig.enabled
         if (enabledChanged || secretWriteFailed || (credentialsChanged && effectiveConfig.enabled)) {
             CollectorServiceController.reconcileTelegram(applicationContext)
+        } else if (previous.commandsEnabled != config.commandsEnabled || previous.commands != config.commands) {
+            CollectorServiceController.reconcileTelegram(applicationContext, unblockBlocked = false)
         }
         return saved
     }
@@ -3369,6 +3377,7 @@ class MainActivity : ComponentActivity() {
             config = telegramUiState.config.copy(
                 enabled = settings.isTelegramEnabled()
             ),
+            commandStatus = settings.telegramCommandStatus(),
             testStatus = telegramTestStatus(settings.telegramConnectionStatus()),
             tripTemplateLimitState = settings.telegramTripTemplateLimitState()
         )

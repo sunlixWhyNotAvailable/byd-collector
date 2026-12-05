@@ -127,6 +127,7 @@ class BydCollectorApplication : Application() {
     private val historicalEnergyExecutorDelegate = lazy { namedSingleThreadExecutor("byd-historical-energy") }
     private val dashboardMetricsWorkerDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) { DashboardMetricsWorker(this) }
     private val telegramDeliveryRuntimeDelegate = lazy { TelegramDeliveryRuntime() }
+    private val telegramCommandRuntimeDelegate = lazy { com.bydcollector.collector.telegram.TelegramCommandRuntime(this) }
     private val historicalEnergyScheduled = AtomicBoolean(false)
     private val historicalEnergyFinished = AtomicBoolean(false)
     private val historicalEnergyRescanRequested = AtomicBoolean(false)
@@ -166,6 +167,7 @@ class BydCollectorApplication : Application() {
         )
     }
     val telegramDeliveryRuntime by telegramDeliveryRuntimeDelegate
+    internal val telegramCommandRuntime by telegramCommandRuntimeDelegate
     internal val updateHints by lazy { UpdateHintOverlay(this) }
     private val archiveStorageSnapshotCacheDelegate = lazy {
         ArchiveStorageSnapshotCache(
@@ -206,6 +208,7 @@ class BydCollectorApplication : Application() {
         if (dashboardMetricsWorkerDelegate.isInitialized()) dashboardMetricsWorkerDelegate.value.close()
         if (updateCheckExecutorDelegate.isInitialized()) updateCheckExecutorDelegate.value.shutdownNow()
         if (historicalEnergyExecutorDelegate.isInitialized()) historicalEnergyExecutorDelegate.value.shutdownNow()
+        if (telegramCommandRuntimeDelegate.isInitialized()) telegramCommandRuntime.close()
         if (telegramDeliveryRuntimeDelegate.isInitialized()) telegramDeliveryRuntime.close()
         tripsFileOperationLock.withLock {
             tripsStoreLock.withLock {

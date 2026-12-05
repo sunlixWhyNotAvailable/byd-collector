@@ -49,6 +49,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.graphics.graphicsLayer
+import com.bydcollector.collector.telegram.TelegramTemplateLanguage
+import com.bydcollector.collector.telegram.TelegramCommand
+import com.bydcollector.collector.telegram.TelegramCommandConfig
+import com.bydcollector.collector.telegram.TelegramCommands
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
@@ -169,6 +176,7 @@ fun BydCollectorApp(
     onDismissBackgroundSetupPrompt: () -> Unit = {}
 ) {
     val s = strings(language)
+    val telegramFormState = rememberSaveableStateHolder()
     //renders the operational dashboard directly; this app intentionally has no landing/marketing screen
     BydCollectorTheme(darkTheme) {
         val p = LocalBydPalette.current
@@ -245,7 +253,7 @@ fun BydCollectorApp(
                                          actions.onRefreshMqttCleanup()
                                      }
                                  )
-                                AppTab.TELEGRAM -> TelegramTab(s, telegramUiState, telegramActions, actionUiState, navigationSession)
+                                AppTab.TELEGRAM -> telegramFormState.SaveableStateProvider("telegram") { TelegramTab(s, language, telegramUiState, telegramActions, actionUiState, navigationSession) }
                                  AppTab.STORAGE -> StorageTab(
                                     state = state,
                                     strings = s,
@@ -2325,6 +2333,7 @@ private fun CredentialGridInflux(
 @Composable
 private fun TelegramTab(
     strings: UiStrings,
+    language: UiLanguage,
     uiState: TelegramUiState,
     actions: TelegramUiActions,
     actionUiState: BydCollectorActionUiState,
@@ -2336,19 +2345,44 @@ private fun TelegramTab(
         actions.onConfigChanged(next)
     }
 
+    val messageStates = rememberSaveableStateHolder()
+    fun selectCommands(selected: Boolean) {
+        if (selected == session.telegramCommandsSelected) return
+        if (session.telegramCommandsSelected) session.telegramCommandsScroll = session.scrollOffset(AppTab.TELEGRAM)
+        else session.telegramAutomaticScroll = session.scrollOffset(AppTab.TELEGRAM)
+        session.telegramCommandsSelected = selected
+        session.updateScrollOffset(AppTab.TELEGRAM, if (selected) session.telegramCommandsScroll else session.telegramAutomaticScroll)
+    }
+    key(session.telegramCommandsSelected) {
     TabScrollColumn(AppTab.TELEGRAM, session, contentReady = true) {
         ScreenTitle(strings.telegram.tab, strings.telegram.subtitle)
         TelegramConnectionCard(
             strings = strings,
             config = config,
             testStatus = uiState.testStatus,
+            language = language,
+            commandStatus = uiState.commandStatus,
             clearPending = actionUiState.isPending("telegramClear"),
             testPending = actionUiState.isPending("telegramTest"),
             onConfigChanged = updateConfig,
             onClearBotToken = actions.onClearBotToken,
             onTestConnection = actions.onTestConnection
         )
-        TelegramMessageDefinitionRows.forEach { messages ->
+        SegmentedControl(
+            left = if (language == UiLanguage.UK) "Автоматичні повідомлення" else "Automatic notifications",
+            right = if (language == UiLanguage.UK) "Команди бота" else "Bot commands",
+            leftSelected = !session.telegramCommandsSelected,
+            onLeft = { selectCommands(false) }, onRight = { selectCommands(true) },
+            leftWidth = 260.dp, rightWidth = 190.dp, animateSelection = true)
+        messageStates.SaveableStateProvider(session.telegramCommandsSelected) {
+        if (session.telegramCommandsSelected) {
+            TelegramCommand.entries.chunked(2).forEach { row ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.Top) {
+                    row.forEach { command -> TelegramCommandCard(strings, language, command, config, updateConfig, Modifier.weight(1f)) }
+                    if (row.size == 1) Spacer(Modifier.weight(1f))
+                }
+            }
+        } else TelegramMessageDefinitionRows.forEach { messages ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -2367,12 +2401,16 @@ private fun TelegramTab(
                 if (messages.size == 1) Spacer(Modifier.weight(1f))
             }
         }
+        }
+    }
     }
 }
 
 @Composable
 private fun TelegramConnectionCard(
     strings: UiStrings,
+    language: UiLanguage,
+    commandStatus: String?,
     config: TelegramConfig,
     testStatus: TelegramTestStatus,
     clearPending: Boolean,
@@ -2382,9 +2420,10 @@ private fun TelegramConnectionCard(
     onTestConnection: () -> Unit
 ) {
     SectionCard(title = strings.telegram.connection, modifier = Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
         SwitchControlRow(
             SwitchToggle(config.enabled, { onConfigChanged(config.copy(enabled = it)) }),
-            modifier = Modifier.fillMaxWidth().height(42.dp)
+            modifier = Modifier.weight(1f).height(42.dp)
         ) {
             Text(
                 strings.telegram.enable,
@@ -2393,6 +2432,22 @@ private fun TelegramConnectionCard(
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f)
             )
+        }
+        Box(Modifier.width(1.dp).height(32.dp).background(LocalBydPalette.current.border))
+        SwitchControlRow(
+            SwitchToggle(config.commandsEnabled, { onConfigChanged(config.copy(commandsEnabled = it)) }, enabled = config.enabled),
+            modifier = Modifier.weight(1f).height(42.dp).graphicsLayer { alpha = if (config.enabled) 1f else 0.62f }
+        ) {
+            Text(if (language == UiLanguage.UK) "Команди бота" else "Bot commands", color = LocalBydPalette.current.text,
+                fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+        }
+        Box(Modifier.width(1.dp).height(32.dp).background(LocalBydPalette.current.border))
+        Row(Modifier.weight(1f).height(42.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            ActionButton(text = if (language == UiLanguage.UK) "Тест" else "Test", onClick = onTestConnection, primary = true,
+                enabled = config.botTokenSet && config.chatId.isNotBlank() && testStatus != TelegramTestStatus.TESTING && !testPending,
+                modifier = Modifier.weight(1f))
+            StatusPill(text = telegramTestStatusText(testStatus, strings.telegram), kind = telegramTestStatusKind(testStatus), compact = true)
+        }
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -2420,23 +2475,8 @@ private fun TelegramConnectionCard(
                 placeholder = "-1001234567890"
             )
         }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            ActionButton(
-                text = strings.testConnection,
-                onClick = onTestConnection,
-                primary = true,
-                enabled = config.botTokenSet && config.chatId.isNotBlank() && testStatus != TelegramTestStatus.TESTING && !testPending,
-                modifier = Modifier.width(180.dp)
-            )
-            StatusPill(
-                text = telegramTestStatusText(testStatus, strings.telegram),
-                kind = telegramTestStatusKind(testStatus),
-                compact = true
-            )
+        if (config.enabled && config.commandsEnabled && commandStatus != null && commandStatus != "receiving") {
+            Text(commandStatus, color = LocalBydPalette.current.red, fontSize = 12.sp)
         }
     }
 }
@@ -4335,4 +4375,59 @@ private fun channelStatusKind(
     runtimeStatus: RuntimeActionStatus? = null
 ): StatusKind {
     return ChannelStatusFormatter.kind(status, enabled, runtimeStatus)
+}
+
+@Composable
+private fun TelegramCommandCard(strings: UiStrings, language: UiLanguage, command: TelegramCommand,
+    config: TelegramConfig, onConfigChanged: (TelegramConfig) -> Unit, modifier: Modifier = Modifier) {
+    val lang = if (language == UiLanguage.UK) TelegramTemplateLanguage.UK else TelegramTemplateLanguage.EN
+    val uk = language == UiLanguage.UK
+    val saved = config.commands.getValue(command)
+    val spec = TelegramCommands.spec(command, lang)
+    val default = if (command == TelegramCommand.HELP) config.commands.filterValues { it.enabled }.entries.joinToString("\n") {
+        "/${it.value.name} — ${it.key.title(lang)}"
+    } else spec.defaultTemplate
+    val shown = saved.template ?: default
+    var name by rememberSaveable(command.name) { mutableStateOf("/" + saved.name) }
+    var template by rememberSaveable(command.name, stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(shown)) }
+    var picker by remember { mutableStateOf(false) }
+    var previousShown by rememberSaveable(command.name) { mutableStateOf(shown) }
+    LaunchedEffect(shown) {
+        if (template.text == previousShown && template.text != shown) template = TextFieldValue(shown)
+        previousShown = shown
+    }
+    fun update(value: TelegramCommandConfig) { onConfigChanged(config.copy(commands = config.commands + (command to value))) }
+    val cleanName = name.removePrefix("/")
+    val validName = TelegramCommands.validate(config.commands + (command to saved.copy(name = cleanName)))
+    val errors = TelegramTemplateRenderer.validate(template.text, spec.allowedVariables)
+    SectionCard(title = command.title(lang), modifier = modifier,
+        headerToggle = SwitchToggle(saved.enabled, { update(saved.copy(enabled = it)) })) {
+        TextInput(if (uk) "Команда" else "Command", name, {
+            name = it
+            val clean = it.removePrefix("/")
+            if (TelegramCommands.validate(config.commands + (command to saved.copy(name = clean)))) update(saved.copy(name = clean))
+        }, Modifier.fillMaxWidth())
+        if (!validName) Text(if (uk) "1–32: a–z, 0–9, _. Назва має бути унікальною." else "1–32: a–z, 0–9, _. Names must be unique.",
+            color = LocalBydPalette.current.red, fontSize = 12.sp)
+        Row(Modifier.fillMaxWidth().height(42.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(strings.telegram.messageTemplate, color = LocalBydPalette.current.muted, fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            if (spec.allowedVariables.isNotEmpty()) ActionButton("{}", { picker = true }, modifier = Modifier.width(48.dp))
+        }
+        TextValueInput("", template, { next ->
+            template = next
+            if (TelegramTemplateRenderer.validate(next.text, spec.allowedVariables).isEmpty()) update(saved.copy(template = next.text.takeUnless { it == default }))
+        }, Modifier.fillMaxWidth(), multiline = true)
+        if (errors.isNotEmpty() && template.text.isNotBlank()) Text(
+            if (uk) "Перевірте змінні та обмеження 4 096 символів." else "Check variables and the 4,096-character limit.",
+            color = LocalBydPalette.current.red, fontSize = 12.sp)
+    }
+    if (picker) TelegramVariableDialog(strings, spec.allowedVariables.map { variable ->
+        "{$variable}" to (strings.telegram.variableDescriptions[variable] ?: TelegramCommands.variableDescription(variable, lang))
+    }, onSelect = { variable ->
+        val next = insertTelegramTemplateVariable(template, variable)
+        template = next
+        if (TelegramTemplateRenderer.validate(next.text, spec.allowedVariables).isEmpty()) update(saved.copy(template = next.text))
+        picker = false
+    }, onDismiss = { picker = false })
 }

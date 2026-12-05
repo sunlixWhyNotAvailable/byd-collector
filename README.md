@@ -162,12 +162,28 @@ Despite the switch's name, this is an outgoing connection: it does not publish a
 
 ### Telegram notifications
 
-Telegram is optional and off by default. It sends text messages through your bot; it does not accept remote commands or send route images.
+Telegram is optional and off by default. It sends text notifications and can answer report commands through your own bot.
 
 1. Enter your bot token and chat ID on `Telegram`.
-2. Use `Test connection`.
+2. Use `Test`.
 3. Enable the events you want: charging start/progress/full/stop, cable connection changes, low 12 V battery voltage, missing telemetry, or trip summaries.
 4. Adjust delays, thresholds, and message templates if needed. Custom templates are preserved.
+
+To request reports, enable Telegram and then `Bot commands`. On the `Bot commands` tab, enable the commands you need. Each command name and message template can be edited; command replies and automatic notifications have separate settings. Commands are off by default.
+
+| Default command | Reply |
+| --- | --- |
+| /status | Vehicle status and battery overview |
+| /battery | Battery voltage/current, temperature and cells |
+| /charging | Current charging and cable state |
+| /trip | Current trip, otherwise the last completed trip |
+| /location | Last trusted location and its observation time |
+| /collector | Collectors, exports, version and Telegram queue |
+| /help | Enabled commands and their current names |
+
+Commands work only in the configured private chat, using the same token and Chat ID. They read existing data and do not wake or query the vehicle. Reports retain their observation times; unavailable data is shown as unavailable. A location request uses the selected navigators, or Google Maps when none is selected. It does not depend on automatic location notifications being enabled.
+
+Commands sent while reception is enabled can be processed after connectivity or Collector recovers. Telegram retains unreceived updates for at most 24 hours. Explicitly disabled intervals are excluded; already accepted work is retained. A fully sleeping/offline tablet cannot be awakened by a Telegram command. Use one update receiver per bot; an existing webhook must be handled by its owner, and Collector will not remove it.
 
 Trip summaries can be sent after the configured parking delay in `P`. When the vehicle switches off, the app attempts delivery immediately; network availability still determines whether it arrives then. A charging report covers only the part observed while collection was running.
 

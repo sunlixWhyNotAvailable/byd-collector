@@ -6,7 +6,7 @@ import com.bydcollector.collector.data.local.TelegramPersistedDeliveryAttempt
 import java.security.MessageDigest
 import java.util.UUID
 
-internal data class TelegramDeliveryCredentials(val enabled: Boolean, val token: String, val chatId: String)
+internal data class TelegramDeliveryCredentials(val enabled: Boolean, val token: String, val chatId: String, val commandsEnabled: Boolean = false)
 
 /** Immutable hand-off from the ordered local owner to the HTTP executor. */
 internal data class TelegramDeliveryAttempt(
@@ -125,6 +125,7 @@ internal class TelegramDeliveryQueue(
             TelegramHelperProtocol.dedupeReference(entry.dedupeKey) != persisted.dedupeRef) {
             return TelegramPreparedAttemptAction.DISCARD
         }
+        if (entry.eventType == "command_reply" && !config.commandsEnabled) return TelegramPreparedAttemptAction.DISCARD
         return if (config.enabled) TelegramPreparedAttemptAction.SUBMIT else TelegramPreparedAttemptAction.WAIT
     }
 
@@ -206,6 +207,11 @@ internal class TelegramDeliveryQueue(
         }
         if (Thread.currentThread().isInterrupted) {
             finishDrain(pendingDeadline())
+            return null
+        }
+        if (entry.eventType == "command_reply" && !config.commandsEnabled || !store.telegramDestinationAllowed(entry, config.token, config.chatId)) {
+            store.markTelegramBlocked(entry.id, if (!config.commandsEnabled) "commands_disabled" else "command_destination_changed", now)
+            store.ensureDeliveryDurable()
             return null
         }
         lastWait = null

@@ -946,6 +946,7 @@ object DiagnosticLogRecorder {
                 lines += runCatching { store.recoveryDiagnosticLines() }.getOrElse {
                     listOf("telegram_recovery_status=error", "telegram_recovery_error=${it.diagnosticDetail("read recovery evidence")}")
                 }
+                lines += store.commands.diagnostics()
                 telegram = store.diagnosticSnapshot(TELEGRAM_EVIDENCE_ROW_LIMIT)
                 telegramStatus = telegram?.status ?: "error"
             }

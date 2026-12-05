@@ -58,6 +58,63 @@ class TelegramCoordinator internal constructor(
     private var startupRecoveryPending = true
     private var historyRepairAttempted = false
 
+    /** Runs on the existing ordered owner, without invoking a detector or making a vehicle GET. */
+    internal fun processCommands(runtime: Map<String, String>, location: () -> TelegramLocationSnapshot?, latestTrip: () -> org.json.JSONObject?) {
+        if (!settings.isTelegramEnabled() || !settings.isTelegramCommandsEnabled()) return
+        val scope = TelegramCommands.scope(settings.telegramBotToken(), settings.telegramChatId())
+        val language = telegramLanguage()
+        repeat(20) {
+            val request = telegramStore.commands.pending(scope) ?: return
+            try {
+                if (request.payload == null) {
+                    val observations = if (request.command in setOf(TelegramCommand.HELP, TelegramCommand.COLLECTOR)) emptyList()
+                        else eventStore.normalizedCurrentState()
+                    fun value(key: String) = observations.firstOrNull { it.fieldKey == key }
+                        ?.takeIf(TelegramCommandReports::usable)?.valueNumber
+                    val charging = engine.commandChargingReport(value("soc"), value("battery_remaining_energy_kwh"),
+                        value("battery_charge_power_kw"), language) + mapOf("charging_status" to when (engine.state.chargingActive) {
+                            true -> if (language == TelegramTemplateLanguage.UK) "триває" else "active"
+                            false -> if (language == TelegramTemplateLanguage.UK) "не триває" else "inactive"
+                            null -> "n/a"
+                        })
+                    val trip = if (request.command == TelegramCommand.TRIP) (engine.commandTripReport(currentEnergySnapshot(), language) ?: latestTrip()) else null
+                    val latitude = observations.firstOrNull { it.fieldKey == "location_latitude" }?.takeIf(TelegramCommandReports::usable)
+                    val longitude = observations.firstOrNull { it.fieldKey == "location_longitude" }?.takeIf(TelegramCommandReports::usable)
+                    val reportLocation = if (request.command != TelegramCommand.LOCATION) null
+                    else if (latitude?.valueNumber != null && longitude?.valueNumber != null && latitude.observedAt == longitude.observedAt &&
+                        latitude.valueNumber in -90.0..90.0 && longitude.valueNumber in -180.0..180.0) {
+                        com.bydcollector.collector.service.telegramLocationSnapshot(com.bydcollector.collector.data.trips.TripCompletionLocation(
+                            latitude.valueNumber, longitude.valueNumber, latitude.observedAt))
+                    } else location()
+                    val payload = TelegramCommandReports.render(request.command, request.template, language,
+                        settings.telegramCommandConfig(), observations, trip, charging, runtime,
+                        reportLocation, settings.telegramNavigatorMask())
+                    telegramStore.commands.freeze(request, payload)
+                    val quality = observations.joinToString(";") { "${it.fieldKey}:${it.quality}:${it.observedAt}" }
+                    try {
+                        eventStore.recordEvent("telegram_command_rendered", "Telegram command reply prepared",
+                            "command=${request.command.name} energy_reason=${trip?.optString("energy_reason")} sources=$quality")
+                    } catch (logging: Exception) {
+                        android.util.Log.e("TelegramCommands", "Reply is durable; source diagnostic failed", logging)
+                    }
+                }
+                val frozen = checkNotNull(telegramStore.commands.pending(scope))
+                if (!telegramStore.enqueueCommand(frozen)) return
+            } catch (error: Exception) {
+                if (error is InterruptedException) throw error
+                val diagnostic = com.bydcollector.collector.diagnostics.DiagnosticShareSanitizer()
+                    .sanitizeText(error.diagnosticDetail("stage=telegram_command_reply command=${request.command.name}"))
+                try { telegramStore.commands.postpone(request, diagnostic) }
+                catch (retention: Exception) { error.addSuppressed(retention); throw error }
+                try { eventStore.recordEvent("telegram_command_reply_error", "Telegram command reply retained for retry", diagnostic) }
+                catch (logging: Exception) {
+                    error.addSuppressed(logging)
+                    android.util.Log.e("TelegramCommands", diagnostic, logging)
+                }
+            }
+        }
+    }
+
     /** Called on the owner at a completed Main frontier, before the next business page. */
     internal fun recoverInitialHistory(history: (String, Long) -> Sequence<com.bydcollector.collector.data.input.BusinessInputDelta>) {
         if (historyRepairAttempted) return
@@ -145,7 +202,7 @@ class TelegramCoordinator internal constructor(
     private val sourceOrigins = linkedSetOf<String>()
     private val delivery = TelegramDeliveryQueue(
         store = telegramStore,
-        credentials = { TelegramDeliveryCredentials(settings.isTelegramEnabled(), settings.telegramBotToken(), settings.telegramChatId()) },
+        credentials = { TelegramDeliveryCredentials(settings.isTelegramEnabled(), settings.telegramBotToken(), settings.telegramChatId(), settings.isTelegramCommandsEnabled()) },
         commitDelivery = ::commitDelivery,
         record = ::recordDelivery,
         nowMs = nowMs,
@@ -920,6 +977,7 @@ class TelegramCoordinator internal constructor(
         return TelegramEventConfig(
             enabledEvents = enabled,
             chargeStepPercent = settings.telegramChargeStepPercent(),
+            commandReportsEnabled = settings.isTelegramCommandsEnabled(),
             acEtaSelection = settings.telegramAcEtaSelection(),
             dcEtaSelection = settings.telegramDcEtaSelection(),
             lowVoltageThreshold = settings.telegramLowVoltageThreshold().toDouble(),

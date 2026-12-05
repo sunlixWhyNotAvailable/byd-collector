@@ -23,6 +23,8 @@ public interface TelegramDeliveryStore {
 
     fun nextTelegramAttemptAtMs(eventType: String? = null): Long?
 
+    fun telegramDestinationAllowed(entry: TelegramOutboxEntry, token: String, chat: String): Boolean = true
+
     fun telegramMessageByDedupeKey(dedupeKey: String): TelegramOutboxEntry?
 
     fun markTelegramRetry(

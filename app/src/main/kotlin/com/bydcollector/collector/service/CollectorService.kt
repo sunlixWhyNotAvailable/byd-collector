@@ -242,6 +242,7 @@ class CollectorService : Service() {
     }
     @Volatile private var kpiWorker: Thread? = null
     @Volatile private var kpiPowerOn = false
+    @Volatile private var commandPowerSource: KpiPowerSourceState? = null
     private lateinit var energyCoordinator: EnergySessionCoordinator
     private var energyHydrated = false
     private val secondaryCallbackFinished = AtomicBoolean(true)
@@ -295,6 +296,7 @@ class CollectorService : Service() {
     private val influxDiagnosticRuntimeId = java.util.UUID.randomUUID().toString()
     private val telegramExecutorLock = Any()
     private val telegramExecutor: ExecutorService get() = telegramDeliveryRuntime.executor
+    private val telegramCommandWorkInFlight = AtomicBoolean(false)
     private val telegramStorageRecoveryInFlight = AtomicBoolean(false)
     private val telegramRecoveryCoalescer = TelegramRecoveryCoalescer()
     private val telegramNetworkRecoveryEdge = TelegramNetworkRecoveryEdge()
@@ -838,7 +840,7 @@ class CollectorService : Service() {
             ACTION_START_INFLUX_EXPORT -> startInfluxExport(clearManualStop = true)
             ACTION_RECONCILE_INFLUX_EXPORT -> reconcileInfluxAutoStart()
             ACTION_STOP_INFLUX_EXPORT -> stopInfluxExport(manualStop = true)
-            ACTION_RECONCILE_TELEGRAM -> reconcileTelegramRuntime(unblockBlocked = true)
+            ACTION_RECONCILE_TELEGRAM -> reconcileTelegramRuntime(unblockBlocked = intent?.getBooleanExtra("unblockBlocked", true) ?: true)
             ACTION_TEST_TELEGRAM -> testTelegramConnection()
             ACTION_ARCHIVE_DATABASE -> startDatabaseMaintenance(DbMaintenanceOperation.ARCHIVE)
             ACTION_ARCHIVE_DEBUG_DATABASE -> startDatabaseMaintenance(DbMaintenanceOperation.DEBUG_ARCHIVE)
@@ -2049,6 +2051,7 @@ class CollectorService : Service() {
             if (!running.get() || serviceDestroyed.get() || settings.isUserShutdownRequested() ||
                 maintenanceBlocksRuntimeStart()) return@post
             val demand = settings.runtimeDemand()
+            reconcileTelegramCommands()
             val repaired = mutableListOf<String>()
             fun repair(channel: String, needed: Boolean, action: () -> Unit) {
                 if (!needed) return
@@ -3685,6 +3688,7 @@ class CollectorService : Service() {
     private fun applyKpiSourceUpdate(update: KpiSourceUpdate, runtimeGeneration: Long): Long {
         val generation = if (update.helperGenerationChanged) invalidateKpiUiSources() else kpiUiGeneration.get()
         if (update.powerStateChanged) {
+            commandPowerSource = update.powerState
             val level = update.powerState?.level
             val on = level != null && level > 0
             val changed = on != kpiPowerOn
@@ -4766,6 +4770,7 @@ class CollectorService : Service() {
 
     private fun reconcileTelegramRuntime(unblockBlocked: Boolean = false) {
         if (maintenanceBlocksRuntimeStart()) return
+        reconcileTelegramCommands()
         if (!settings.isTelegramEnabled()) {
             telegramRecoveryCoalescer.invalidate()
             if (!telegramDeliveryRuntime.hasInFlightDelivery) {
@@ -4829,6 +4834,47 @@ class CollectorService : Service() {
         }
         scheduleTelegramTick()
         CollectorAutoStart.scheduleWatchdog(applicationContext, settings, store)
+    }
+
+    private fun reconcileTelegramCommands() {
+        val app = applicationContext as BydCollectorApplication
+        app.telegramCommandRuntime.reconcile(this) {
+            val done = CompletableFuture<Unit>()
+            val coordinator = telegramCoordinator
+            if (coordinator == null || !telegramCommandWorkInFlight.compareAndSet(false, true)) {
+                done.complete(Unit)
+            } else executeTelegram("telegram_command_work_error", onSettled = {
+                telegramCommandWorkInFlight.set(false)
+                done.complete(Unit)
+            }) {
+                if (telegramCoordinator === coordinator && settings.isTelegramEnabled() && settings.isTelegramCommandsEnabled()) {
+                    app.withDatabaseRead {
+                        val tripStore = BydCollectorApplication.trips(app)
+                        val uk = settings.uiLanguageCode() != "en"
+                        val runtime = mapOf(
+                            "app_version" to BuildConfig.VERSION_NAME,
+                            "main_status" to mainRuntimeStatus().name.lowercase(),
+                            "secondary_status" to debugRuntimeStatus().name.lowercase(),
+                            "mqtt_status" to mqttRuntimeStatus().name.lowercase(),
+                            "influx_status" to influxRuntimeStatus().name.lowercase(),
+                            "telegram_queue" to (app.telegramStoreOrNull()?.commands?.queueSize()?.toString() ?: "n/a"),
+                            "vehicle_state" to when (commandPowerSource?.level) {
+                                null -> "n/a"
+                                0 -> if (uk) "вимкнено" else "off"
+                                else -> if (uk) "увімкнено" else "on"
+                            },
+                            "time" to com.bydcollector.collector.telegram.TelegramCommandReports.time(java.time.Instant.now().toString())
+                        )
+                        coordinator.processCommands(runtime, { tripStore.commandLastLocation()?.let(::telegramLocationSnapshot) }) { tripStore.diagnosticLatestClosedSession()?.let {
+                            completedCommandTripReport(it, if (uk) com.bydcollector.collector.telegram.TelegramTemplateLanguage.UK else com.bydcollector.collector.telegram.TelegramTemplateLanguage.EN)
+                        } }
+                        coordinator.flushPending()
+                    }
+                    mainHandler.post { scheduleTelegramTick() }
+                }
+            }
+            done
+        }
     }
 
     private fun testTelegramConnection() {
@@ -5920,11 +5966,13 @@ class CollectorService : Service() {
     }
 
     private fun quiesceTelegramForUserShutdown(): Boolean {
+        (applicationContext as BydCollectorApplication).telegramCommandRuntime.detach(this)
         telegramWorkGeneration.incrementAndGet()
         return telegramDeliveryRuntime.quiesceAndAwait(TELEGRAM_MAINTENANCE_STOP_TIMEOUT_MS)
     }
 
     private fun shutdownTelegramExecutor() {
+        (applicationContext as BydCollectorApplication).telegramCommandRuntime.detach(this)
         telegramWorkGeneration.incrementAndGet()
         // Process ownership keeps a returned HTTP result commit-able across Service recreation.
         telegramDeliveryRuntime.detach(this)

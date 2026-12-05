@@ -46,7 +46,8 @@ data class TelegramEventConfig(
     val language: TelegramTemplateLanguage = TelegramTemplateLanguage.UK,
     val navigatorMask: Int = TelegramNavigatorMask.NONE,
     val acEtaSelection: ChargingEtaSelection = ChargingEtaSelection.CALCULATED,
-    val dcEtaSelection: ChargingEtaSelection = ChargingEtaSelection.CALCULATED
+    val dcEtaSelection: ChargingEtaSelection = ChargingEtaSelection.CALCULATED,
+    val commandReportsEnabled: Boolean = false
 )
 
 data class TelegramLocationSnapshot(
@@ -135,6 +136,7 @@ data class TelegramEventState(
     val fullSent: Boolean = false,
     val lowVoltageSinceMs: Long? = null,
     val lowVoltageSent: Boolean = false,
+    val lastCommandTripJson: String? = null,
     val lastSuccessfulPollAtMs: Long? = null,
     val telemetryExpectedSinceMs: Long? = null,
     val telemetryOutageSent: Boolean = false,
@@ -246,6 +248,7 @@ data class TelegramEventState(
         put("fullSent", fullSent)
         putNullable("lowVoltageSinceMs", lowVoltageSinceMs)
         put("lowVoltageSent", lowVoltageSent)
+        putNullable("lastCommandTripJson", lastCommandTripJson)
         putNullable("lastSuccessfulPollAtMs", lastSuccessfulPollAtMs)
         putNullable("telemetryExpectedSinceMs", telemetryExpectedSinceMs)
         put("telemetryOutageSent", telemetryOutageSent)
@@ -366,6 +369,7 @@ data class TelegramEventState(
                     fullSent = json.optBoolean("fullSent"),
                     lowVoltageSinceMs = json.optLongOrNull("lowVoltageSinceMs"),
                     lowVoltageSent = json.optBoolean("lowVoltageSent"),
+                    lastCommandTripJson = json.optStringOrNull("lastCommandTripJson"),
                     lastSuccessfulPollAtMs = json.optLongOrNull("lastSuccessfulPollAtMs"),
                     telemetryExpectedSinceMs = json.optLongOrNull("telemetryExpectedSinceMs"),
                     telemetryOutageSent = json.optBoolean("telemetryOutageSent"),
@@ -436,6 +440,7 @@ class TelegramEventEngine(
     private val ecMeanKwhPer100Km: () -> Double? = { null },
     private val retainedEnergyAtBoundary: (String, String, Long, Long) -> EnergySnapshot? = { _, _, _, _ -> null }
 ) {
+    private var commandEta: ChargingEtaPresentation? = null
     private var chargingEtaCalculator = ChargingEtaCalculator()
     private var chargingEtaSession: ChargingEtaSessionId? = null
     private var chargingEtaType: ChargingType? = null
@@ -1089,6 +1094,12 @@ class TelegramEventEngine(
                 )
             }
         } else null
+        if (config.commandReportsEnabled && freshness != null && socFresh && etaCurrentBootId != null &&
+            etaCycleBootId == etaCurrentBootId && etaCycleElapsedMs != null && etaCycleTimeValid) {
+            commandEta = chargingEtaPresentation(freshness, etaCurrentBootId, etaCycleElapsedMs, soc, remainingEnergy,
+                batteryChargePower, etaPreviousEnergyKwh, etaPreviousEnergyStamp, resolvedChargeType,
+                etaSelection(resolvedChargeType, config), state.chargingActive == true && evidence.active != false, paused)
+        }
         val fullFinished = evidence.active != null && (state.chargingSessionId != null || stopCharging) &&
             if (usable("soc") && (socFresh || timerEvaluation)) evaluateChargingProgress(
                 freshness?.sourceStamp("soc")?.wallMs ?: nowMs,
@@ -1307,6 +1318,9 @@ class TelegramEventEngine(
             else -> null
         }
         clearPendingPowerOffLocation()
+        if (tripId != null) commandTripReport(snapshot.energySnapshot, config.language, nowMs)?.let { report ->
+            state = state.copy(lastCommandTripJson = report.put("completed", true).put("omit_current", !hasSummary).toString())
+        }
         clearTrip()
         clearPowerSessionTotals()
         return persistedResult(events, nowMs, true, config, locationReason)
@@ -1749,6 +1763,7 @@ class TelegramEventEngine(
         val tripId = state.tripId ?: return
         if (!ignoreDeadline && (state.gear != PARK || state.detectorTiming.pending["park"]?.let(::due) != true)) return
         recoverLegEnergy(energySnapshot)
+        val commandReport = commandTripReport(energySnapshot, config.language)
         val tripEndAtMs = state.tripEndedAtMs ?: parkedSince
         val distance = state.tripDistance.completeKm
         val energy = currentTripEnergy()
@@ -1819,6 +1834,7 @@ class TelegramEventEngine(
                 )
             }
         }
+        state = state.copy(lastCommandTripJson = commandReport?.toString() ?: state.lastCommandTripJson)
         clearTrip()
     }
 
@@ -1970,6 +1986,30 @@ class TelegramEventEngine(
             lastTripEnergyCounterKwh = startEnergy
         )
     }
+
+    /** Pure command projection: the live detector, deadlines and report counters are untouched. */
+    internal fun commandTripReport(energy: EnergySnapshot?, language: TelegramTemplateLanguage, endAtMs: Long? = null): JSONObject? {
+        val started = state.tripStartedAtMs ?: return state.lastCommandTripJson?.let(::JSONObject)
+        val end = state.tripEndedAtMs ?: endAtMs ?: energy?.observedAt?.let { TripTime.instant(it)?.toEpochMilli() }
+            ?: state.lastSuccessfulPollAtMs ?: started
+        val point = state.tripEndEnergyPoint ?: TelegramEnergyPoint.fromSnapshot(energy) ?: state.powerEnergyPoint
+        val leg = energyLegMetrics(state.tripStartEnergyPoint, point)
+        val total = energyTotalMetrics(point, state.tripPowerSessionId)
+        val power = state.tripEndPowerSession ?: state.powerSession
+        val distance = state.tripDistance.completeKm
+        val variables = tripSummaryVariables(distance, leg.netKwh, (end - started).coerceAtLeast(0),
+            power?.distance?.completeKm ?: distance?.takeIf { state.bootTotalDistanceComplete }?.plus(state.bootTotalDistanceKm),
+            total.netKwh, (end - (power?.startedAtMs ?: state.bootTotalStartedAtMs ?: started)).coerceAtLeast(0),
+            state.tripStartSoc, state.tripEndSoc, power?.startSoc ?: state.bootStartSoc,
+            power?.endSoc ?: state.bootEndSoc, started, end,
+            power?.startedAtMs ?: state.bootTotalStartedAtMs ?: started, end, leg, total, language, end)
+        return JSONObject().put("variables", JSONObject(variables)).put("omit_current", !state.tripSummaryCreatedInPowerSession)
+            .put("completed", state.tripEndedAtMs != null).put("energy_reason", leg.unavailableReason ?: JSONObject.NULL)
+    }
+
+    internal fun commandChargingReport(soc: Double?, remaining: Double?, power: Double?, language: TelegramTemplateLanguage): Map<String, String> =
+        chargingProgressVariables(state.lastSuccessfulPollAtMs ?: 0L, soc, remaining, power, language, commandEta)
+            .mapValues { (key, value) -> if (state.chargingSessionId == null && key.startsWith("charge_") && key != "charge_type") "n/a" else value }
 
     private fun chargingVariables(
         nowMs: Long,
@@ -2406,6 +2446,7 @@ class TelegramEventEngine(
     }
 
     private fun clearChargingEtaHistory() {
+        commandEta = null
         chargingEtaCalculator = ChargingEtaCalculator()
         chargingEtaSession = null
         chargingEtaType = null
@@ -2599,6 +2640,23 @@ private fun formatLocalTime(timeMs: Long?): String {
 
 private fun formatTime(timeMs: Long): String {
     return java.text.SimpleDateFormat("dd.MM.yyyy HH:mm", java.util.Locale.getDefault()).format(java.util.Date(timeMs))
+}
+
+internal fun completedCommandTripReport(session: com.bydcollector.collector.data.trips.TripSession,
+    language: TelegramTemplateLanguage): JSONObject {
+    val start = TripTime.instant(session.startedAt)?.toEpochMilli()
+    val end = session.endedAt?.let { TripTime.instant(it)?.toEpochMilli() }
+    val coverage = session.counterCoverage
+    val distance = session.distanceKm.takeIf { coverage?.odometerStartKnown == true &&
+        coverage.odometerEndKnown != false && "odometer_end_missing" !in session.quality && "odometer_reset" !in session.quality }
+    val metrics = TelegramEnergyMetrics(session.dischargedKwh, session.regeneratedKwh, session.netKwh, session.energyPartial == true)
+    val startSoc = session.startSoc.takeIf { coverage?.socStartKnown == true }
+    val endSoc = session.endSoc.takeIf { coverage?.socEndKnown != false && "soc_end_missing" !in session.quality }
+    val duration = session.durationMs ?: if (start != null && end != null) (end - start).coerceAtLeast(0) else 0
+    return JSONObject().put("variables", JSONObject(tripSummaryVariables(distance, session.netKwh, duration,
+        distance, session.netKwh, duration, startSoc, endSoc, startSoc, endSoc,
+        start, end, start, end, metrics, metrics, language, end ?: start ?: 0)))
+        .put("completed", true).put("omit_current", true)
 }
 
 private fun tripSummaryVariables(

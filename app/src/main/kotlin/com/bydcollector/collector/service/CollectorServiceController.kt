@@ -154,9 +154,9 @@ object CollectorServiceController {
         }
     }
 
-    fun reconcileTelegram(context: Context) {
-        if (RuntimeEndpoint.forward(context, "reconcileTelegram")) return
-        val intent = CollectorService.reconcileTelegramIntent(context)
+    fun reconcileTelegram(context: Context, unblockBlocked: Boolean = true) {
+        if (RuntimeEndpoint.forward(context, "reconcileTelegram", Bundle().apply { putBoolean("unblockBlocked", unblockBlocked) })) return
+        val intent = CollectorService.reconcileTelegramIntent(context).putExtra("unblockBlocked", unblockBlocked)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             context.startForegroundService(intent)
         } else {

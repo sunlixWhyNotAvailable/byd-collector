@@ -21,6 +21,27 @@ class TelegramStore(
     private val clockMs: () -> Long = System::currentTimeMillis
 ) : Closeable, TelegramDeliveryStore {
 
+    internal val commands = TelegramCommandStore(helper)
+
+    internal fun enqueueCommand(request: TelegramCommandRequest): Boolean {
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            val count = db.rawQuery("SELECT COUNT(*) FROM telegram_outbox", null).use { it.moveToFirst(); it.getLong(0) }
+            if (count >= TelegramDatabaseHelper.MAX_PENDING) return false
+            enqueueTelegramMessage(db, TelegramOutboxMessage(request.dedupeKey, "command_reply", checkNotNull(request.payload)), clockMs())
+            check(db.update("telegram_command_inbox", ContentValues().apply { put("state", "queued") },
+                "scope=? AND update_id=? AND state='pending'", arrayOf(request.scope, request.updateId.toString())) == 1)
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        ensureDeliveryDurable()
+        return true
+    }
+
+    override fun telegramDestinationAllowed(entry: TelegramOutboxEntry, token: String, chat: String): Boolean =
+        entry.eventType != "command_reply" || entry.dedupeKey.startsWith(
+            "command:${com.bydcollector.collector.telegram.TelegramCommands.scope(token, chat)}:")
+
     override fun close() = helper.close()
 
     fun databaseFile() = helper.databaseFile()
@@ -467,10 +488,17 @@ class TelegramStore(
         }
         var removed = 0
         val protected = if (protectedIds.isEmpty()) "0" else "id IN (${protectedIds.joinToString(",")})"
+        val inFlightCommandSlots = if (pending <= TelegramDatabaseHelper.MAX_PENDING || protectedIds.isEmpty()) 0L
+            else db.rawQuery("SELECT COUNT(*) FROM telegram_outbox WHERE event_type='command_reply' AND ($protected)", null)
+                .use { check(it.moveToFirst()); it.getLong(0) }
         while (pending > TelegramDatabaseHelper.MAX_PENDING) {
             val root = db.rawQuery("SELECT COALESCE(waits_for_summary_key, dedupe_key) AS root " +
                 "FROM telegram_outbox GROUP BY root HAVING SUM(CASE WHEN $protected THEN 1 ELSE 0 END) = 0 " +
-                "ORDER BY MIN(id) LIMIT 1", emptyArray()).use { if (it.moveToFirst()) it.getString(0) else null } ?: break
+                "ORDER BY MIN(CASE WHEN event_type='command_reply' THEN 0 ELSE 1 END), MIN(id) LIMIT 1", emptyArray()).use { if (it.moveToFirst()) it.getString(0) else null } ?: break
+            // An immutable HTTP attempt cannot yield its slot until settlement. It must not evict an automatic event.
+            if (!root.startsWith("command:") && pending <= TelegramDatabaseHelper.MAX_PENDING + inFlightCommandSlots) break
+            // Commands can relinquish their queue slot without losing the frozen reply.
+            db.execSQL("UPDATE telegram_command_inbox SET state='pending' WHERE 'command:' || scope || ':' || update_id=? AND state='queued'", arrayOf(root))
             val count = db.delete("telegram_outbox", "dedupe_key = ? OR waits_for_summary_key = ?", arrayOf(root, root))
             check(count > 0) { "Telegram retention selected an empty dependency group" }
             pending -= count
@@ -985,6 +1013,7 @@ class TelegramStore(
                 return false
             }
             db.execSQL(TelegramDatabaseSql.DELETE_OUTBOX_BY_KEY, arrayOf(receipt.dedupeKey))
+            db.execSQL("UPDATE telegram_command_inbox SET state='delivered', last_error=NULL WHERE 'command:' || scope || ':' || update_id=?", arrayOf(receipt.dedupeKey))
             db.execSQL(TelegramDatabaseSql.RELEASE_SUMMARY_DEPENDENTS, arrayOf(receipt.dedupeKey))
             stateJson?.let { saveTelegramRuntimeState(db, it, receipt.confirmedAtMs) }
             db.setTransactionSuccessful()
@@ -1041,6 +1070,7 @@ class TelegramStore(
             check(db.delete("telegram_outbox", "id = ? AND dedupe_key = ?", arrayOf(
                 attempt.outboxId.toString(), receipt.dedupeKey
             )) == 1) { "Telegram outbox row disappeared before local success settlement" }
+            db.execSQL("UPDATE telegram_command_inbox SET state='delivered', last_error=NULL WHERE 'command:' || scope || ':' || update_id=?", arrayOf(receipt.dedupeKey))
             db.execSQL(TelegramDatabaseSql.RELEASE_SUMMARY_DEPENDENTS, arrayOf(receipt.dedupeKey))
             stateJson?.let { saveTelegramRuntimeState(db, it, receipt.confirmedAtMs) }
             check(db.update(

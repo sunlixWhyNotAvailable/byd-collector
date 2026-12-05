@@ -219,6 +219,8 @@ data class TelegramMessageConfig(
 
 data class TelegramConfig(
     val enabled: Boolean = false,
+    val commandsEnabled: Boolean = false,
+    val commands: Map<com.bydcollector.collector.telegram.TelegramCommand, com.bydcollector.collector.telegram.TelegramCommandConfig> = com.bydcollector.collector.telegram.TelegramCommands.defaults(),
     val botToken: String = "",
     val botTokenSet: Boolean = false,
     val chatId: String = "",
@@ -242,6 +244,7 @@ enum class TelegramTestStatus {
 }
 
 data class TelegramUiState(
+    val commandStatus: String? = null,
     val config: TelegramConfig = TelegramConfig(),
     val testStatus: TelegramTestStatus = TelegramTestStatus.NOT_TESTED,
     val tripTemplateLimitState: TelegramPayloadLimitState = TelegramPayloadLimitState.NONE

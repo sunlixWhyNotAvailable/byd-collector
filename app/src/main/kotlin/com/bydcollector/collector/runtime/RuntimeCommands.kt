@@ -26,7 +26,7 @@ internal object RuntimeCommands {
             "startInfluxExport" -> Controller.startInfluxExport(context)
             "stopInfluxExport" -> Controller.stopInfluxExport(context)
             "reconcileInfluxExport" -> Controller.reconcileInfluxExport(context)
-            "reconcileTelegram" -> Controller.reconcileTelegram(context)
+            "reconcileTelegram" -> Controller.reconcileTelegram(context, args.getBoolean("unblockBlocked", true))
             "testTelegram" -> Controller.testTelegram(context)
             "archiveDatabase" -> Controller.archiveDatabase(context)
             "archiveDebugDatabase" -> Controller.archiveDebugDatabase(context)

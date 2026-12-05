@@ -495,7 +495,10 @@ enum class TelegramPayloadLimitState {
 }
 
 object TelegramTemplateRenderer {
-    fun validate(event: TelegramEventType, template: String): List<TelegramTemplateError> {
+    fun validate(event: TelegramEventType, template: String): List<TelegramTemplateError> =
+        validate(template, TelegramTemplateCatalog.spec(event).allowedVariables)
+
+    fun validate(template: String, allowed: Set<String>): List<TelegramTemplateError> {
         val parsed = TelegramTemplateParser.parse(template)
         val errors = parsed.errors.toMutableList()
         val length = template.codePointCount(0, template.length)
@@ -503,7 +506,6 @@ object TelegramTemplateRenderer {
         if (length > TELEGRAM_MESSAGE_MAX_CHARS) {
             errors += TelegramTemplateError(TelegramTemplateErrorKind.TOO_LONG, actualLength = length)
         }
-        val allowed = TelegramTemplateCatalog.spec(event).allowedVariables
         parsed.tokens.filterIsInstance<TelegramTemplateToken.Variable>().forEach { token ->
             if (token.name !in allowed) {
                 errors += TelegramTemplateError(
@@ -520,9 +522,11 @@ object TelegramTemplateRenderer {
         event: TelegramEventType,
         template: String,
         values: Map<String, String>
-    ): TelegramTemplateRenderResult {
+    ): TelegramTemplateRenderResult = render(template, values, TelegramTemplateCatalog.spec(event).allowedVariables)
+
+    fun render(template: String, values: Map<String, String>, allowed: Set<String>): TelegramTemplateRenderResult {
         val parsed = TelegramTemplateParser.parse(template)
-        val errors = validate(event, template).toMutableList()
+        val errors = validate(template, allowed).toMutableList()
         parsed.tokens.filterIsInstance<TelegramTemplateToken.Variable>().forEach { token ->
             if (token.name !in values) {
                 errors += TelegramTemplateError(

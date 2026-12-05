@@ -18,6 +18,30 @@ import kotlin.test.*
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
 class TelegramCallbackDeadlineTest {
+    @Test fun commandTripProjectionLeavesTheDetectorUntouchedAndRetainsTheLatestCompletedLeg() {
+        var engine = TelegramEventEngine()
+        input(engine, 0, GEAR to "1", ODOMETER to "1000", SOC to "75", startedPowerSessionId = "on:command")
+        input(engine, 100, GEAR to "4")
+        input(engine, 1000, ODOMETER to "1010", SOC to "74")
+        val before = engine.state.toJson()
+        val active = assertNotNull(engine.commandTripReport(null, TelegramTemplateLanguage.EN))
+        assertFalse(active.getBoolean("completed"))
+        assertTrue(active.getBoolean("omit_current"))
+        assertEquals("1", active.getJSONObject("variables").getString("trip_distance_km"))
+        assertEquals(before, engine.state.toJson())
+        input(engine, 2000, GEAR to "1")
+        tick(engine, 32_000)
+        engine = TelegramEventEngine(TelegramEventState.fromJson(engine.state.toJson()))
+        assertTrue(assertNotNull(engine.commandTripReport(null, TelegramTemplateLanguage.EN)).getBoolean("completed"))
+        input(engine, 40_000, GEAR to "4")
+        input(engine, 41_000, ODOMETER to "1020", SOC to "73")
+        engine.onPowerOffConfirmed(config, TelegramPowerOffSnapshot(odometerKm = 102.0, soc = 73.0), nowMs = base + 42_000)
+        engine = TelegramEventEngine(TelegramEventState.fromJson(engine.state.toJson()))
+        val latest = assertNotNull(engine.commandTripReport(null, TelegramTemplateLanguage.EN))
+        assertTrue(latest.getBoolean("completed"))
+        assertEquals("2", latest.getJSONObject("variables").getString("total_distance_km"))
+    }
+
     private val config = TelegramEventConfig(TelegramEventType.entries.toSet(), 5, 12.0,
         60_000L, 30_000L, language = TelegramTemplateLanguage.EN)
     private val normalizer = VehicleStateNormalizer()

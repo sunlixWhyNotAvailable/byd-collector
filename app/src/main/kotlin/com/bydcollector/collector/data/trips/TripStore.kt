@@ -1083,6 +1083,22 @@ class TripStore(private val helper: TripDatabaseHelper) : AutoCloseable, EnergyR
         limit = 1
     ).firstOrNull()
 
+    /** Keep only the newest trusted point in memory, including compressed historical routes. */
+    @Synchronized internal fun commandLastLocation(): TripCompletionLocation? {
+        var location = readableDb.rawQuery("SELECT latitude,longitude,observed_at FROM route_points WHERE kind=? ORDER BY observed_at DESC LIMIT 1",
+            arrayOf(RoutePoint.KIND_VALID)).use { if (!it.moveToFirst()) null else TripCompletionLocation(it.getDouble(0), it.getDouble(1), it.getString(2)) }
+        readableDb.rawQuery("SELECT trip_id,MAX(last_observed_at) FROM route_chunks GROUP BY trip_id ORDER BY MAX(last_observed_at) DESC", null).use { chunks ->
+        while (chunks.moveToNext()) {
+            if (location?.let { it.capturedAt >= chunks.getString(1) } == true) break
+            forEachRoutePoint(chunks.getString(0)) { point ->
+                if (point.kind == RoutePoint.KIND_VALID && (location == null || point.observedAt > checkNotNull(location).capturedAt)) location = TripCompletionLocation(
+                    checkNotNull(point.latitude), checkNotNull(point.longitude), point.observedAt)
+            }
+        }
+        }
+        return location
+    }
+
     /** Streams a route under the store monitor and reports only redacted proof fields. */
     @Synchronized
     internal fun diagnosticRouteEvidence(tripId: String): TripRouteDiagnosticEvidence {

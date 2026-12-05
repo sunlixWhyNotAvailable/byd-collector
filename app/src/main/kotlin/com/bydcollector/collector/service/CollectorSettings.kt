@@ -669,26 +669,47 @@ class CollectorSettings(
     fun isTelegramEnabled(): Boolean = prefs.getBoolean(KEY_TELEGRAM_ENABLED, false)
 
     fun setTelegramEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_TELEGRAM_ENABLED, enabled).apply()
+        com.bydcollector.collector.telegram.TelegramCommandActivation.set(prefs, KEY_TELEGRAM_ENABLED, enabled)
         recordEvent(
             category = if (enabled) "telegram_enabled" else "telegram_disabled",
             message = "Telegram ${if (enabled) "enabled" else "disabled"}"
         )
     }
 
+    fun isTelegramCommandsEnabled(): Boolean = prefs.getBoolean(KEY_TELEGRAM_COMMANDS_ENABLED, false)
+    fun setTelegramCommandsEnabled(enabled: Boolean) =
+        com.bydcollector.collector.telegram.TelegramCommandActivation.set(prefs, KEY_TELEGRAM_COMMANDS_ENABLED, enabled)
+    fun telegramCommandConfig() = com.bydcollector.collector.telegram.TelegramCommands.decode(prefs.getString("telegramCommandConfig", null))
+    fun setTelegramCommandConfig(value: Map<com.bydcollector.collector.telegram.TelegramCommand, com.bydcollector.collector.telegram.TelegramCommandConfig>) {
+        check(prefs.edit().putString("telegramCommandConfig", com.bydcollector.collector.telegram.TelegramCommands.encode(value)).commit())
+    }
+    fun telegramCommandPeriods(): String = prefs.getString(com.bydcollector.collector.telegram.TelegramCommandActivation.PERIODS, "[]")!!
+    fun telegramCommandCredentialsAt(): Long = prefs.getLong("telegramCommandCredentialsAt", 0)
+    fun telegramCommandCredentialRevision(): Long = prefs.getLong("telegramCommandCredentialRevision", 0)
+    fun telegramCommandStatus(): String? = prefs.getString("telegramCommandStatus", null)
+    fun setTelegramCommandStatus(value: String?) { prefs.edit().putString("telegramCommandStatus", value).apply() }
+
     fun telegramChatId(): String = prefs.getString(KEY_TELEGRAM_CHAT_ID, "") ?: ""
 
     fun setTelegramChatId(chatId: String) {
-        prefs.edit().putString(KEY_TELEGRAM_CHAT_ID, chatId.trim()).apply()
+        prefs.edit().putString(KEY_TELEGRAM_CHAT_ID, chatId.trim())
+            .putLong("telegramCommandCredentialsAt", System.currentTimeMillis() / 1000 * 1000)
+            .putLong("telegramCommandCredentialRevision", telegramCommandCredentialRevision() + 1).apply()
     }
 
     fun telegramBotToken(): String = secretStore.read(SECRET_TELEGRAM_BOT_TOKEN).orEmpty()
 
     fun isTelegramBotTokenSet(): Boolean = secretStore.contains(SECRET_TELEGRAM_BOT_TOKEN)
 
-    fun setTelegramBotToken(token: String): Boolean = writeSecret(SECRET_TELEGRAM_BOT_TOKEN, token.trim())
+    fun setTelegramBotToken(token: String): Boolean = writeSecret(SECRET_TELEGRAM_BOT_TOKEN, token.trim()).also {
+        if (it) prefs.edit().putLong("telegramCommandCredentialsAt", System.currentTimeMillis() / 1000 * 1000)
+            .putLong("telegramCommandCredentialRevision", telegramCommandCredentialRevision() + 1).apply()
+    }
 
-    fun clearTelegramBotToken(): Boolean = secretStore.clear(SECRET_TELEGRAM_BOT_TOKEN)
+    fun clearTelegramBotToken(): Boolean = secretStore.clear(SECRET_TELEGRAM_BOT_TOKEN).also {
+        if (it) prefs.edit().putLong("telegramCommandCredentialsAt", System.currentTimeMillis() / 1000 * 1000)
+            .putLong("telegramCommandCredentialRevision", telegramCommandCredentialRevision() + 1).apply()
+    }
 
     fun isTelegramSendLocationEnabled(): Boolean = prefs.getBoolean(KEY_TELEGRAM_SEND_LOCATION, false)
 
@@ -1643,6 +1664,7 @@ class CollectorSettings(
         const val KEY_INFLUX_VEHICLE_ID = "influxVehicleId"
         const val KEY_INFLUX_CATEGORIES = "influxCategories"
         const val KEY_INFLUX_LOCATION = "influxLocation"
+        const val KEY_TELEGRAM_COMMANDS_ENABLED = "telegramCommandsEnabled"
         const val KEY_TELEGRAM_ENABLED = "telegramEnabled"
         const val KEY_TELEGRAM_CHAT_ID = "telegramChatId"
         const val KEY_TELEGRAM_EVENT_PREFIX = "telegramEvent."
