@@ -174,6 +174,7 @@ To request reports, enable Telegram and then `Bot commands`. On the `Bot command
 | Default command | Reply |
 | --- | --- |
 | /status | Vehicle status and battery overview |
+| /status_detailed | All dashboard KPI values, charging state and observation time |
 | /battery | Battery voltage/current, temperature and cells |
 | /charging | Current charging and cable state |
 | /trip | Current trip, otherwise the last completed trip |
@@ -182,6 +183,8 @@ To request reports, enable Telegram and then `Bot commands`. On the `Bot command
 | /help | Enabled commands and their current names |
 
 Commands work only in the configured private chat, using the same token and Chat ID. They read existing data and do not wake or query the vehicle. Reports retain their observation times; unavailable data is shown as unavailable. A location request uses the selected navigators, or Google Maps when none is selected. It does not depend on automatic location notifications being enabled.
+
+Status and battery reports include charging state and power. Charging types are shown as `AC (slow)` or `DC (fast)`; the charging report omits unavailable step, session and forecast sections. Updates preserve edited command names and custom templates; only exact built-in templates follow the updated defaults and app language.
 
 Commands sent while reception is enabled can be processed after connectivity or Collector recovers. Telegram retains unreceived updates for at most 24 hours. Explicitly disabled intervals are excluded; already accepted work is retained. A fully sleeping/offline tablet cannot be awakened by a Telegram command. Use one update receiver per bot; an existing webhook must be handled by its owner, and Collector will not remove it.
 

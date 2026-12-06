@@ -37,6 +37,8 @@ object InfluxActions {
             store = store,
             client = client,
             configProvider = { settings.influxConfig() },
+            liveConfigProvider = { settings.influxConfig(includeCredentials = false) },
+            enabledProvider = settings::isInfluxEnabled,
             diagnostics = diagnostics
         )
     }

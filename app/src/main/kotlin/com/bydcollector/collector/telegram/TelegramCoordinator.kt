@@ -88,7 +88,8 @@ class TelegramCoordinator internal constructor(
                     } else location()
                     val payload = TelegramCommandReports.render(request.command, request.template, language,
                         settings.telegramCommandConfig(), observations, trip, charging, runtime,
-                        reportLocation, settings.telegramNavigatorMask())
+                        reportLocation, settings.telegramNavigatorMask(), chargingActive = engine.state.chargingActive,
+                        ecMeanKwhPer100Km = ecMeanKwhPer100Km())
                     telegramStore.commands.freeze(request, payload)
                     val quality = observations.joinToString(";") { "${it.fieldKey}:${it.quality}:${it.observedAt}" }
                     try {

@@ -25,6 +25,82 @@ import kotlin.test.*
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class)
 class InfluxStorageRecoveryTest {
+    @Test fun frozenSessionControlUsesRealSettingsWithoutReadingAnUnavailableSecretAgain() {
+        val context = RuntimeEnvironment.getApplication()
+        // Native SQLite still obeys Windows path limits under Robolectric's method-specific directory.
+        val name = "is_${UUID.randomUUID().toString().take(8)}.db"
+        println("Influx control database path length=${context.getDatabasePath(name).absolutePath.length}")
+        val settings = com.bydcollector.collector.service.CollectorSettings(context)
+        settings.setInfluxHost("127.0.0.1")
+        settings.setInfluxAutoStartEnabled(true)
+        settings.setInfluxEnabled(true)
+        val payloads = context.getSharedPreferences("keystore_secret_payloads", android.content.Context.MODE_PRIVATE)
+        val key = "secret.${com.bydcollector.collector.service.CollectorSettings.SECRET_INFLUX_USERNAME}"
+        TelemetryStore(context, TelemetryDatabaseHelper(context, name), operationalEventJournal = OperationalEventJournal(context)).use { store ->
+            val coordinator = InfluxExportCoordinator(store, HttpInfluxClient(), { settings.influxConfig() },
+                liveConfigProvider = { settings.influxConfig(includeCredentials = false) }, enabledProvider = settings::isInfluxEnabled)
+            try {
+                val started = coordinator.startExport()
+                assertTrue(started.ok, "${started.category}: ${started.message}")
+                assertTrue(payloads.edit().putString(key, "invalid-envelope").commit())
+                assertFailsWith<com.bydcollector.collector.security.SecretAccessException> { settings.influxConfig() }
+                assertNull(coordinator.retryDelayMs())
+                assertTrue(coordinator.resumeExport().ok)
+                assertTrue(coordinator.stopExport().ok)
+                coordinator.endSession()
+                assertEquals("influx_credentials_unavailable", coordinator.startExport().category)
+                assertEquals("invalid-envelope", payloads.getString(key, null))
+            } finally { payloads.edit().remove(key).commit() }
+        }
+        context.deleteDatabase(name)
+    }
+
+    @Test fun sparseSummaryRetainsPendingRowsAcrossBlockCursorsCategoriesAndReopen() {
+        val context = RuntimeEnvironment.getApplication()
+        val name = "influx_blocks_${UUID.randomUUID()}.db"
+        val fields = setOf(NormalizedFieldCatalog.soc.fieldKey, NormalizedFieldCatalog.batterySoh.fieldKey)
+        var helper = TelemetryDatabaseHelper(context, name)
+        var store = TelemetryStore(context, helper, operationalEventJournal = OperationalEventJournal(context))
+        var reader = com.bydcollector.collector.data.local.BoundedInfluxPendingSummaryReader(pageSize = 3)
+        fun append(index: Int) {
+            val field = if (index % 3 == 0) NormalizedFieldCatalog.batterySoh else NormalizedFieldCatalog.soc
+            store.applyNormalizedObservations(listOf(NormalizedObservation(field,
+                NormalizedValue(NormalizedValueType.NUMBER, number = 50.0 + index), NormalizedQuality.OK,
+                null, field.sourceKeys.firstOrNull(), Instant.parse("2026-12-05T08:00:00Z").plusSeconds(index.toLong()).toString())))
+        }
+        fun checkSummary(selected: Set<String>) {
+            val expected = store.pendingInfluxRows(selected, 100)
+            val summary = reader.refresh(helper.readableDatabase, helper.isCompactV2(), selected)
+            assertTrue(summary.complete)
+            assertEquals(expected.size.toLong(), summary.rows)
+            assertEquals(expected.minOfOrNull { it.observedAt }, summary.oldestObservedAt)
+        }
+        try {
+            repeat(12, ::append)
+            store.ensureInfluxCursors(fields)
+            checkSummary(fields)
+            val rows = store.pendingInfluxRows(fields, 100)
+            store.updateInfluxCursorSuccess(NormalizedFieldCatalog.soc.fieldKey, rows[7].id, "2026-12-05T09:00:00Z")
+            checkSummary(fields)
+            checkSummary(setOf(NormalizedFieldCatalog.soc.fieldKey))
+            store.updateInfluxCursorSuccess(NormalizedFieldCatalog.batterySoh.fieldKey, rows[6].id, "2026-12-05T09:00:00Z")
+            checkSummary(fields)
+            append(12)
+            checkSummary(fields)
+            store.close()
+            helper = TelemetryDatabaseHelper(context, name)
+            store = TelemetryStore(context, helper, operationalEventJournal = OperationalEventJournal(context))
+            reader = com.bydcollector.collector.data.local.BoundedInfluxPendingSummaryReader(pageSize = 3)
+            checkSummary(fields)
+            val last = store.pendingInfluxRows(fields, 100).last().id
+            fields.forEach { store.updateInfluxCursorSuccess(it, last, "2026-12-05T09:01:00Z") }
+            checkSummary(fields)
+        } finally {
+            store.close()
+            context.deleteDatabase(name)
+        }
+    }
+
     @Test fun oversizedPointRetainsCursorAndQueueAcrossReopenWithoutHttp() {
         val context = RuntimeEnvironment.getApplication()
         val databaseName = "influx_oversize_${UUID.randomUUID()}.db"

@@ -488,7 +488,7 @@ private val telegramUk = TelegramStrings(
     variableDescriptions = mapOf(
         "soc" to "Поточний заряд батареї, %",
         "battery_power_kw" to "Поточна потужність заряджання, кВт",
-        "charge_type" to "Тип заряджання: AC, DC або —, якщо невідомий",
+        "charge_type" to "Тип заряджання: AC (повільний), DC (швидкий) або —, якщо невідомий",
         "charge_time_to_full" to "Прогноз часу до 100%, наприклад 5д 10год 15хв",
         "charge_full_time" to "Прогноз повного заряду, dd.MM.yyyy HH:mm",
         "charge_step_added_percent" to "Доданий заряд за поточний крок, %",
@@ -611,7 +611,7 @@ private val telegramEn = TelegramStrings(
     variableDescriptions = mapOf(
         "soc" to "Current battery charge, %",
         "battery_power_kw" to "Current charging power, kW",
-        "charge_type" to "Charging type: AC, DC or — when unknown",
+        "charge_type" to "Charging type: AC (slow), DC (fast) or — when unknown",
         "charge_time_to_full" to "Estimated time to 100%, for example 5d 10h 15m",
         "charge_full_time" to "Estimated full-charge time, dd.MM.yyyy HH:mm",
         "charge_step_added_percent" to "Charge added during the current step, %",

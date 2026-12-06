@@ -13,6 +13,28 @@ import kotlin.test.*
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class)
 class TelegramCommandStorageTest {
+    @Test fun oldCommandPreferencesUpgradeWithoutChangingNamesCustomTextOrActivation() {
+        val context = RuntimeEnvironment.getApplication()
+        val custom = "  Мій SOC: {soc}%\n\n"
+        val before = TelegramCommands.defaults() +
+            (TelegramCommand.STATUS to com.bydcollector.collector.telegram.TelegramCommandConfig(true, "status_detailed", custom)) +
+            (TelegramCommand.BATTERY to com.bydcollector.collector.telegram.TelegramCommandConfig(true, "status_detailed_2")) +
+            (TelegramCommand.STATUS_DETAILED to com.bydcollector.collector.telegram.TelegramCommandConfig(false, "absent_in_old_settings"))
+        val old = org.json.JSONObject(TelegramCommands.encode(before)).apply { remove("STATUS_DETAILED") }.toString()
+        val prefs = com.bydcollector.collector.runtime.RuntimePreferences.get(context)
+        assertTrue(prefs.edit().putString("telegramCommandConfig", old).commit())
+        val settings = com.bydcollector.collector.service.CollectorSettings(context)
+        val upgraded = settings.telegramCommandConfig()
+        assertEquals(before.getValue(TelegramCommand.STATUS), upgraded.getValue(TelegramCommand.STATUS))
+        assertEquals(before.getValue(TelegramCommand.BATTERY), upgraded.getValue(TelegramCommand.BATTERY))
+        assertEquals("status_detailed_3", upgraded.getValue(TelegramCommand.STATUS_DETAILED).name)
+        assertFalse(upgraded.getValue(TelegramCommand.STATUS_DETAILED).enabled)
+        settings.setTelegramCommandConfig(upgraded)
+        val reopened = com.bydcollector.collector.service.CollectorSettings(context).telegramCommandConfig()
+        assertEquals(upgraded, reopened)
+        assertEquals(custom, reopened.getValue(TelegramCommand.STATUS).template)
+    }
+
     @Test fun consecutiveCredentialEditsPersistDistinctReceiverRevisions() {
         val context = RuntimeEnvironment.getApplication()
         val settings = com.bydcollector.collector.service.CollectorSettings(context)

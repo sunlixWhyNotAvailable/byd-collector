@@ -25,6 +25,7 @@ class TelegramCommandsTest {
     @Test fun onlyConfiguredPrivateSenderAndExactEnabledCommandAreAccepted() {
         fun accept(update: JSONObject) = TelegramCommands.authorizedCommand(update, "123", "my_bot", config)
         assertEquals(TelegramCommand.STATUS, accept(message("/status")))
+        assertEquals(TelegramCommand.STATUS_DETAILED, accept(message("/status_detailed")))
         assertEquals(TelegramCommand.STATUS, accept(message("/status@my_bot")))
         assertNull(accept(message("/status@other_bot")))
         assertNull(accept(message("/status", sender = 456)))

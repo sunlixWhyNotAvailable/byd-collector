@@ -4,6 +4,7 @@ import org.json.JSONObject
 
 enum class TelegramCommand(val defaultName: String, val uk: String, val en: String) {
     STATUS("status", "Стан авто", "Vehicle status"),
+    STATUS_DETAILED("status_detailed", "Детальний стан авто", "Detailed vehicle status"),
     BATTERY("battery", "Батарея", "Battery"),
     CHARGING("charging", "Заряджання", "Charging"),
     TRIP("trip", "Поїздка", "Trip"),
@@ -25,6 +26,15 @@ object TelegramCommands {
         val labels = when (key) {
             "vehicle_state" -> "Стан авто" to "Vehicle state"
             "soh" -> "Здоров’я батареї, %" to "Battery health, %"
+            "battery_temp_c" -> "Середня температура батареї, °C" to "Average battery temperature, °C"
+            "cabin_temp_c" -> "Температура салону, °C" to "Cabin temperature, °C"
+            "battery_power_signed_kw" -> "Потужність ВВБ: − витрата, + прийом, кВт" to "HV power: − consumption, + reception, kW"
+            "compressor_power_kw" -> "Потужність компресора зі знаком −, кВт" to "Compressor consumption with a negative sign, kW"
+            "average_consumption_kwh_per_100km" -> "Середня витрата, кВт·год/100 км" to "Average consumption, kWh/100 km"
+            "cell_voltage_delta_mv" -> "Різниця напруг комірок, мВ" to "Cell voltage difference, mV"
+            "perfume_1_percent" -> "Залишок ароматизатора 1, %" to "Fragrance 1 remaining, %"
+            "perfume_2_percent" -> "Залишок ароматизатора 2, %" to "Fragrance 2 remaining, %"
+            "perfume_3_percent" -> "Залишок ароматизатора 3, %" to "Fragrance 3 remaining, %"
             "battery_voltage_v" -> "Напруга ВВБ, В" to "HV battery voltage, V"
             "battery_current_a" -> "Струм ВВБ, А" to "HV battery current, A"
             "battery_temp_min_c" -> "Мінімальна температура батареї, °C" to "Minimum battery temperature, °C"
@@ -33,6 +43,10 @@ object TelegramCommands {
             "cell_voltage_max_v" -> "Максимальна напруга комірки, В" to "Maximum cell voltage, V"
             "cell_voltage_delta_v" -> "Різниця напруг комірок, В" to "Cell voltage difference, V"
             "charging_status" -> "Поточний стан заряджання" to "Current charging state"
+            "charging_summary" -> "Стан заряджання; під час заряджання також тип AC (повільний) / DC (швидкий) і потужність прийому зі знаком +" to "Charging state; while charging, includes AC (slow) / DC (fast) and positive charging power"
+            "charge_step_summary" -> "Дані кроку заряджання; порожньо, якщо крок відсутній або заряджання не триває" to "Charging step; empty when unavailable or not charging"
+            "charge_session_summary" -> "Дані сесії заряджання; порожньо, якщо сесія відсутня або заряджання не триває" to "Charging session; empty when unavailable or not charging"
+            "charge_forecast" -> "Заряд до 100% і повний заряд об; порожньо, якщо прогноз відсутній або заряджання не триває" to "Time to 100% and full charge at; empty when unavailable or not charging"
             "cable_status" -> "Стан зарядного кабелю" to "Charge cable state"
             "trip_status" -> "Поточна або завершена поїздка" to "Current or completed trip"
             "last_location_time" -> "Час останніх валідних координат" to "Last valid coordinate time"
@@ -65,9 +79,17 @@ object TelegramCommands {
         if (json == null) return defaults()
         val root = JSONObject(json)
         return TelegramCommand.entries.associateWith { key ->
-            val item = root.getJSONObject(key.name)
-            TelegramCommandConfig(item.getBoolean("enabled"), item.getString("name"),
-                if (item.isNull("template")) null else item.getString("template"))
+            if (key == TelegramCommand.STATUS_DETAILED && !root.has(key.name)) {
+                val usedNames = root.keys().asSequence().mapNotNull { root.optJSONObject(it)?.optString("name") }.toSet()
+                var name = key.defaultName
+                var suffix = 2
+                while (name in usedNames) name = "${key.defaultName}_${suffix++}"
+                TelegramCommandConfig(name = name)
+            } else {
+                val item = root.getJSONObject(key.name)
+                TelegramCommandConfig(item.getBoolean("enabled"), item.getString("name"),
+                    templateOverride(key, if (item.isNull("template")) null else item.getString("template")))
+            }
         }.also { require(validate(it)) { "Stored Telegram command configuration is invalid" } }
     }
 
@@ -91,6 +113,33 @@ object TelegramCommands {
     }
 
     fun spec(command: TelegramCommand, language: TelegramTemplateLanguage): TelegramTemplateSpec {
+        val previous = previousSpec(command, language)
+        val uk = language == TelegramTemplateLanguage.UK
+        val text = when (command) {
+            TelegramCommand.STATUS -> previous.defaultTemplate.replaceFirst("\n", "\n{charging_summary}\n")
+            TelegramCommand.STATUS_DETAILED -> if (uk)
+                "🚗 Авто: {vehicle_state}\n{charging_summary}\n\n🔋 SOC: {soc}% / SOH: {soh}%\n⚡ Залишок: {remaining_energy_kwh} кВт·год\n🌡️ Батарея: {battery_temp_c} °C / салон: {cabin_temp_c} °C\n\n⚡ Потужність ВВБ: {battery_power_signed_kw} кВт\n🔌 ВВБ: {battery_voltage_v} В / {battery_current_a} А\n❄️ Компресор: {compressor_power_kw} кВт\n\n📊 Сер. витрата: {average_consumption_kwh_per_100km} кВт·год/100 км\n🛣️ Запас ходу: {range_km} км\n\n🔬 Комірки мін/макс: {cell_voltage_min_v} / {cell_voltage_max_v} В\n↔️ Дельта: {cell_voltage_delta_mv} мВ\n🔌 АКБ 12 В: {battery_12v} В\n🌸 Ароматизатори 1/2/3: {perfume_1_percent}% / {perfume_2_percent}% / {perfume_3_percent}%\n\n🕒 Дані станом на: {last_data_time}"
+                else "🚗 Vehicle: {vehicle_state}\n{charging_summary}\n\n🔋 SOC: {soc}% / SOH: {soh}%\n⚡ Remaining energy: {remaining_energy_kwh} kWh\n🌡️ Battery: {battery_temp_c} °C / cabin: {cabin_temp_c} °C\n\n⚡ HV battery power: {battery_power_signed_kw} kW\n🔌 HV battery: {battery_voltage_v} V / {battery_current_a} A\n❄️ Compressor: {compressor_power_kw} kW\n\n📊 Avg. consumption: {average_consumption_kwh_per_100km} kWh/100 km\n🛣️ Range: {range_km} km\n\n🔬 Cell min/max: {cell_voltage_min_v} / {cell_voltage_max_v} V\n↔️ Delta: {cell_voltage_delta_mv} mV\n🔌 12 V battery: {battery_12v} V\n🌸 Fragrances 1/2/3: {perfume_1_percent}% / {perfume_2_percent}% / {perfume_3_percent}%\n\n🕒 Data as of: {last_data_time}"
+            TelegramCommand.BATTERY -> "{charging_summary}\n" + previous.defaultTemplate
+            TelegramCommand.CHARGING -> if (uk)
+                "{charging_summary}\n🔗 Кабель: {cable_status}\n🔋 SOC: {soc}%\n\n{charge_step_summary}\n{charge_session_summary}\n{charge_forecast}\n🕒 Дані станом на: {last_data_time}"
+                else "{charging_summary}\n🔗 Cable: {cable_status}\n🔋 SOC: {soc}%\n\n{charge_step_summary}\n{charge_session_summary}\n{charge_forecast}\n🕒 Data as of: {last_data_time}"
+            else -> previous.defaultTemplate
+        }
+        // Previous variables remain valid in exact custom templates.
+        return TelegramTemplateSpec(text, previous.allowedVariables + TelegramTemplateParser.parse(text).tokens
+            .filterIsInstance<TelegramTemplateToken.Variable>().map { it.name })
+    }
+
+    fun templateOverride(command: TelegramCommand, template: String?): String? = template?.takeUnless { saved ->
+        TelegramTemplateLanguage.entries.any { language ->
+            val current = spec(command, language).defaultTemplate
+            val previous = previousSpec(command, language).defaultTemplate
+            (current.isNotBlank() && saved == current) || (previous.isNotBlank() && saved == previous)
+        }
+    }
+
+    private fun previousSpec(command: TelegramCommand, language: TelegramTemplateLanguage): TelegramTemplateSpec {
         val uk = language == TelegramTemplateLanguage.UK
         val text = when (command) {
             TelegramCommand.STATUS -> if (uk) "🚗 Авто: {vehicle_state}\n🔋 SOC: {soc}%\n⚡ Залишок: {remaining_energy_kwh} кВт·год\n🛣️ Запас ходу: {range_km} км\n🔌 АКБ 12 В: {battery_12v} В\n🕒 Дані станом на: {last_data_time}" else "🚗 Vehicle: {vehicle_state}\n🔋 SOC: {soc}%\n⚡ Remaining energy: {remaining_energy_kwh} kWh\n🛣️ Range: {range_km} km\n🔌 12 V battery: {battery_12v} V\n🕒 Data as of: {last_data_time}"
@@ -102,6 +151,7 @@ object TelegramCommands {
             TelegramCommand.LOCATION -> if (uk) "📍 Останнє відоме місцезнаходження\n{location_links}\n🕒 Координати станом на: {last_location_time}" else "📍 Last known location\n{location_links}\n🕒 Coordinates as of: {last_location_time}"
             TelegramCommand.COLLECTOR -> if (uk) "📱 Collector: {app_version}\n📊 Основний збір: {main_status}\n📋 Вторинний збір: {secondary_status}\n📡 MQTT: {mqtt_status}\n📤 InfluxDB: {influx_status}\n✉️ Черга Telegram: {telegram_queue}\n🕒 Час: {time}" else "📱 Collector: {app_version}\n📊 Main collection: {main_status}\n📋 Secondary collection: {secondary_status}\n📡 MQTT: {mqtt_status}\n📤 InfluxDB: {influx_status}\n✉️ Telegram queue: {telegram_queue}\n🕒 Time: {time}"
             TelegramCommand.HELP -> ""
+            TelegramCommand.STATUS_DETAILED -> ""
         }
         return TelegramTemplateSpec(text, TelegramTemplateParser.parse(text).tokens
             .filterIsInstance<TelegramTemplateToken.Variable>().map { it.name }.toSet())

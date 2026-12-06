@@ -56,6 +56,7 @@ internal class DashboardMetricsWorker(
     private var retryTask: ScheduledFuture<*>? = null
     private var periodicTask: ScheduledFuture<*>? = null
     private var requestPending = false
+    private var rowCountsRequested = false
     private var listenerRegistered = false
     private var categoryRevision = 0L
     private var lastFieldSelection: Set<String>? = null
@@ -100,9 +101,10 @@ internal class DashboardMetricsWorker(
         }
     }
 
-    fun requestDashboardMetricsRefresh() {
+    fun requestDashboardMetricsRefresh(includeRowCounts: Boolean = true) {
         synchronized(lock) {
             if (!active || closed) return
+            rowCountsRequested = rowCountsRequested || includeRowCounts
             if (activeRunId != null) {
                 requestPending = true
                 return
@@ -164,7 +166,7 @@ internal class DashboardMetricsWorker(
                     differs
                 }
                 if (changed) state.invalidateQueueMetrics()
-                requestDashboardMetricsRefresh()
+                requestDashboardMetricsRefresh(includeRowCounts = false)
             }
         }
     }
@@ -172,6 +174,7 @@ internal class DashboardMetricsWorker(
     private fun launchPass() {
         val runId: Long
         val runGeneration: Long
+        val includeRowCounts: Boolean
         val cancellation = CancellationSignal()
         synchronized(lock) {
             retryTask = null
@@ -182,6 +185,8 @@ internal class DashboardMetricsWorker(
             activeRunId = runId
             activeCancellation = cancellation
             requestPending = false
+            includeRowCounts = rowCountsRequested
+            rowCountsRequested = false
         }
         val timeout = control.schedule({ cancellation.cancel() }, DASHBOARD_METRICS_QUERY_BUDGET_MS, TimeUnit.MILLISECONDS)
         synchronized(lock) {
@@ -190,7 +195,7 @@ internal class DashboardMetricsWorker(
         try {
             reads.execute {
                 val disposition = try {
-                    refresh(runId, runGeneration, cancellation)
+                    refresh(runId, runGeneration, cancellation, includeRowCounts)
                 } catch (error: Throwable) {
                     if (!isCancellation(error, cancellation)) {
                         invalidateQueueMetricsIfKnown(runId, runGeneration)
@@ -198,18 +203,19 @@ internal class DashboardMetricsWorker(
                     }
                     DashboardMetricsPassDisposition.DEFERRED
                 }
-                runCatching { control.execute { finishPass(runId, runGeneration, disposition) } }
+                runCatching { control.execute { finishPass(runId, runGeneration, disposition, includeRowCounts) } }
             }
         } catch (error: Throwable) {
             logFailure("Dashboard metrics refresh was rejected", error)
-            finishPass(runId, runGeneration, DashboardMetricsPassDisposition.DEFERRED)
+            finishPass(runId, runGeneration, DashboardMetricsPassDisposition.DEFERRED, includeRowCounts)
         }
     }
 
     private fun refresh(
         runId: Long,
         runGeneration: Long,
-        cancellation: CancellationSignal
+        cancellation: CancellationSignal,
+        includeRowCounts: Boolean
     ): DashboardMetricsPassDisposition {
         if (!isCurrent(runId, runGeneration)) return DashboardMetricsPassDisposition.DEFERRED
         Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
@@ -221,12 +227,16 @@ internal class DashboardMetricsWorker(
             debugCountState.reset()
             lastStorageGeneration = expectedStorageGeneration
             synchronized(lock) { queueMetricsKnown = false }
+            if (!includeRowCounts) synchronized(lock) {
+                rowCountsRequested = true
+                requestPending = true
+            }
         }
-        val countGeneration = state.beginCountBootstrap(force = true)
-            ?: return DashboardMetricsPassDisposition.DEFERRED
+        val countGeneration = if (includeRowCounts) state.beginCountBootstrap(force = true)
+            ?: return DashboardMetricsPassDisposition.DEFERRED else null
         synchronized(lock) {
             if (!isCurrentLocked(runId, runGeneration)) {
-                state.failCountBootstrap(countGeneration)
+                countGeneration?.let(state::failCountBootstrap)
                 return DashboardMetricsPassDisposition.DEFERRED
             }
             activeCountGeneration = countGeneration
@@ -238,7 +248,7 @@ internal class DashboardMetricsWorker(
                 MainMetricsRead(
                     mqtt = runCatching { store.refreshMqttPendingCount(cancellation) },
                     influx = runCatching { store.refreshInfluxPendingSummary(categories.fields, cancellation) },
-                    counts = runCatching { store.dashboardRowCounts(cancellation) }
+                    counts = if (includeRowCounts) runCatching { store.dashboardRowCounts(cancellation) } else null
                 )
             } ?: return DashboardMetricsPassDisposition.DEFERRED
 
@@ -259,14 +269,14 @@ internal class DashboardMetricsWorker(
                 deferred = true
                 null
             }
-            val mainCounts = reads.counts.getOrElse { error ->
+            val mainCounts = reads.counts?.getOrElse { error ->
                 if (isCancellation(error, cancellation)) return DashboardMetricsPassDisposition.DEFERRED
                 logFailure("Dashboard row counts failed", error)
                 deferred = true
                 null
             }
 
-            val debugReady = application.isDebugStorageReady()
+            val debugReady = includeRowCounts && application.isDebugStorageReady()
             val debugCount = if (!debugReady) {
                 UNKNOWN_DASHBOARD_COUNT
             } else {
@@ -299,7 +309,7 @@ internal class DashboardMetricsWorker(
                         debugCount
                     )
                     rowCountsPublished = publishRowCounts(
-                        runId, runGeneration, countGeneration, counts, measuredAt, expectedStorageGeneration
+                        runId, runGeneration, requireNotNull(countGeneration), counts, measuredAt, expectedStorageGeneration
                     )
                     if (!rowCountsPublished) incomplete = true
                 } else {
@@ -331,7 +341,7 @@ internal class DashboardMetricsWorker(
                 else -> DashboardMetricsPassDisposition.COMPLETE
             }
         } finally {
-            if (!rowCountsPublished) state.failCountBootstrap(countGeneration)
+            if (!rowCountsPublished) countGeneration?.let(state::failCountBootstrap)
             synchronized(lock) {
                 if (activeCountGeneration == countGeneration) activeCountGeneration = null
             }
@@ -378,7 +388,8 @@ internal class DashboardMetricsWorker(
     private fun finishPass(
         runId: Long,
         runGeneration: Long,
-        disposition: DashboardMetricsPassDisposition
+        disposition: DashboardMetricsPassDisposition,
+        includeRowCounts: Boolean
     ) {
         synchronized(lock) {
             if (activeRunId != runId) return
@@ -387,6 +398,7 @@ internal class DashboardMetricsWorker(
             timeoutTask?.cancel(false)
             timeoutTask = null
             if (!active || lifecycleGeneration != runGeneration) return
+            if (includeRowCounts && disposition != DashboardMetricsPassDisposition.COMPLETE) rowCountsRequested = true
             val delay = if (requestPending) 0L else dashboardMetricsRetryDelayMs(disposition)
             requestPending = false
             if (delay != null) retryTask = control.schedule({ launchPass() }, delay, TimeUnit.MILLISECONDS)
@@ -478,7 +490,7 @@ internal class DashboardMetricsWorker(
     private data class MainMetricsRead(
         val mqtt: Result<Long>,
         val influx: Result<InfluxPendingSummary>,
-        val counts: Result<TelemetryRowCounts>
+        val counts: Result<TelemetryRowCounts>?
     )
 
     private data class CategorySnapshot(

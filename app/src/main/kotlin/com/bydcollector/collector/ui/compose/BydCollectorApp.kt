@@ -4387,13 +4387,14 @@ private fun TelegramCommandCard(strings: UiStrings, language: UiLanguage, comman
     val default = if (command == TelegramCommand.HELP) config.commands.filterValues { it.enabled }.entries.joinToString("\n") {
         "/${it.value.name} — ${it.key.title(lang)}"
     } else spec.defaultTemplate
-    val shown = saved.template ?: default
+    val shown = TelegramCommands.templateOverride(command, saved.template) ?: default
     var name by rememberSaveable(command.name) { mutableStateOf("/" + saved.name) }
     var template by rememberSaveable(command.name, stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(shown)) }
     var picker by remember { mutableStateOf(false) }
     var previousShown by rememberSaveable(command.name) { mutableStateOf(shown) }
     LaunchedEffect(shown) {
-        if (template.text == previousShown && template.text != shown) template = TextFieldValue(shown)
+        if ((template.text == previousShown || TelegramCommands.templateOverride(command, template.text) == null) &&
+            template.text != shown) template = TextFieldValue(shown)
         previousShown = shown
     }
     fun update(value: TelegramCommandConfig) { onConfigChanged(config.copy(commands = config.commands + (command to value))) }

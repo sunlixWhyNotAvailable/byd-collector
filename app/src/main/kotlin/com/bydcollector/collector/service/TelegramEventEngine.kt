@@ -29,6 +29,8 @@ import com.bydcollector.collector.telegram.DcChargingProfile
 import com.bydcollector.collector.telegram.TelegramEventType
 import com.bydcollector.collector.telegram.TelegramNavigatorMask
 import com.bydcollector.collector.telegram.TelegramTemplateLanguage
+import com.bydcollector.collector.telegram.formatTelegramChargeType
+import com.bydcollector.collector.telegram.resolveTelegramChargingType
 import org.json.JSONObject
 import java.util.UUID
 import java.util.Locale
@@ -876,7 +878,7 @@ class TelegramEventEngine(
         ).rangeKm
         val rawGun = values.bool("charge_gun_connected_raw")
         val bmsState = values.text("charging_battery_device_state")
-        val resolvedChargeType = resolveChargingType(
+        val resolvedChargeType = resolveTelegramChargingType(
             values.text("charging_type").takeIf {
                 freshness == null || freshness.hasCurrentBoot("charging_type")
             },
@@ -2007,9 +2009,33 @@ class TelegramEventEngine(
             .put("completed", state.tripEndedAtMs != null).put("energy_reason", leg.unavailableReason ?: JSONObject.NULL)
     }
 
-    internal fun commandChargingReport(soc: Double?, remaining: Double?, power: Double?, language: TelegramTemplateLanguage): Map<String, String> =
-        chargingProgressVariables(state.lastSuccessfulPollAtMs ?: 0L, soc, remaining, power, language, commandEta)
+    internal fun commandChargingReport(soc: Double?, remaining: Double?, power: Double?, language: TelegramTemplateLanguage): Map<String, String> {
+        val values = chargingProgressVariables(state.lastSuccessfulPollAtMs ?: 0L, soc, remaining, power, language, commandEta)
             .mapValues { (key, value) -> if (state.chargingSessionId == null && key.startsWith("charge_") && key != "charge_type") "n/a" else value }
+            .toMutableMap()
+        val uk = language == TelegramTemplateLanguage.UK
+        val activeSession = state.chargingActive == true && state.chargingSessionId != null
+        fun section(percentKey: String, energyKey: String, durationKey: String, started: Long?, title: String, durationTitle: String): String {
+            if (!activeSession || started == null) return ""
+            val deltas = buildList {
+                values[percentKey]?.takeUnless { it == "n/a" || it == "—" }?.let { add("+$it%") }
+                values[energyKey]?.takeUnless { it == "n/a" || it == "—" }?.let { add("+$it ${if (uk) "кВт·год" else "kWh"}") }
+            }
+            return buildList {
+                if (deltas.isNotEmpty()) add("$title: ${deltas.joinToString(" / ")}")
+                add("$durationTitle: ${values.getValue(durationKey)}")
+            }.joinToString("\n")
+        }
+        values["charge_step_summary"] = section("charge_step_added_percent", "charge_step_added_kwh", "charge_step_duration",
+            state.chargingStepStartedAtMs.takeIf { state.chargingProgressBaselineSoc != null || state.chargingProgressBaselineEnergyKwh != null },
+            if (uk) "📈 За крок" else "📈 This step", if (uk) "⏱️ Час кроку" else "⏱️ Step time")
+        values["charge_session_summary"] = section("charge_added_percent", "charge_added_kwh", "charge_duration",
+            state.chargingStartedAtMs, if (uk) "📊 За сесію" else "📊 Session total", if (uk) "⏱️ Час сесії" else "⏱️ Session time")
+        values["charge_forecast"] = if (activeSession && commandEta?.result?.roundedUpMinutes != null && commandEta?.result?.finishAtWallMs != null)
+            "${if (uk) "⏳ Заряд до 100%" else "⏳ Time to 100%"}: ${values.getValue("charge_time_to_full")}\n" +
+                "${if (uk) "🏁 Повний заряд об" else "🏁 Full charge at"}: ${values.getValue("charge_full_time")}" else ""
+        return values
+    }
 
     private fun chargingVariables(
         nowMs: Long,
@@ -2054,7 +2080,7 @@ class TelegramEventEngine(
                 nowMs - (state.chargingStepStartedAtMs ?: state.chargingStartedAtMs ?: nowMs),
                 language
             ),
-            "charge_type" to formatChargeType(eta?.chargeType),
+            "charge_type" to formatTelegramChargeType(eta?.chargeType, language),
             "charge_time_to_full" to formatEtaDuration(eta?.result?.roundedUpMinutes, language),
             "charge_full_time" to formatEtaFullTime(eta?.result?.finishAtWallMs)
         )
@@ -2470,25 +2496,6 @@ class TelegramEventEngine(
         append(if (chargeType == ChargingType.DC) DcChargingProfile.FROZEN_VERSION else "none")
     }
 
-    private fun resolveChargingType(chargingType: String?, gunType: String?): ChargingType {
-        val fromChargingType = when (chargingType) {
-            "ac", "gb_non_dc" -> ChargingType.AC
-            "gb_dc" -> ChargingType.DC
-            else -> ChargingType.UNKNOWN
-        }
-        val fromGunType = when (gunType) {
-            "ac" -> ChargingType.AC
-            "dc" -> ChargingType.DC
-            else -> ChargingType.UNKNOWN
-        }
-        return when {
-            fromChargingType != ChargingType.UNKNOWN && fromGunType != ChargingType.UNKNOWN &&
-                fromChargingType != fromGunType -> ChargingType.CONFLICT
-            fromChargingType != ChargingType.UNKNOWN -> fromChargingType
-            else -> fromGunType
-        }
-    }
-
     private fun etaSelection(type: ChargingType, config: TelegramEventConfig): ChargingEtaSelection =
         if (type == ChargingType.DC) config.dcEtaSelection else config.acEtaSelection
 
@@ -2615,12 +2622,6 @@ private fun formatEtaDuration(totalMinutes: Long?, language: TelegramTemplateLan
             minutes.takeIf { it > 0L }?.let { "${it}m" }
         ).joinToString(" ").ifEmpty { "1m" }
     }
-}
-
-private fun formatChargeType(type: ChargingType?): String = when (type) {
-    ChargingType.AC -> "AC"
-    ChargingType.DC -> "DC"
-    else -> "—"
 }
 
 private fun formatEtaFullTime(timeMs: Long?): String = timeMs?.let {

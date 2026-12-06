@@ -195,6 +195,7 @@ internal class BoundedInfluxPendingSummaryReader(
             val cursorId = cursors.getValue(fieldKey)
             var block = current.tail
             while (block != null) {
+                if (block.lastId <= cursorId) break
                 val field = block.fields[fieldKey]
                 if (field != null && cursorId < field.lastId) {
                     val contribution: SummaryPart = when {

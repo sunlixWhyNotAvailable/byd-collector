@@ -3466,15 +3466,19 @@ class CollectorService : Service() {
     }
 
     private fun setMqttRuntime(status: RuntimeActionStatus) {
+        val changed = mqttRuntimeStatus != status
         mqttRuntimeStatus = status
         mqttRuntimeStatusRef.set(status)
         publishDashboardRuntimeFlags()
+        if (changed || status == RuntimeActionStatus.ERROR) scheduleIntegrationDashboardRefresh(refreshCounts = false)
     }
 
     private fun setInfluxRuntime(status: RuntimeActionStatus) {
+        val changed = influxRuntimeStatus != status
         influxRuntimeStatus = status
         influxRuntimeStatusRef.set(status)
         publishDashboardRuntimeFlags()
+        if (changed || status == RuntimeActionStatus.ERROR) scheduleIntegrationDashboardRefresh(refreshCounts = false)
     }
 
     private fun setDebugRuntime(
@@ -4019,10 +4023,14 @@ class CollectorService : Service() {
         }
     }
 
-    private fun scheduleIntegrationDashboardRefresh() {
+    private fun requestIntegrationQueueRefresh() {
+        (applicationContext as BydCollectorApplication).requestDashboardQueueMetricsRefresh()
+    }
+
+    private fun scheduleIntegrationDashboardRefresh(refreshCounts: Boolean = true) {
         if (!startupCollectionGate.open) return
         if (!::dashboardStateProvider.isInitialized) return
-        (applicationContext as BydCollectorApplication).requestDashboardMetricsRefresh()
+        if (refreshCounts) (applicationContext as BydCollectorApplication).requestDashboardMetricsRefresh()
         integrationDashboardReadRevision.incrementAndGet()
         if (!integrationDashboardRefreshQueued.compareAndSet(false, true)) {
             integrationDashboardRefreshPending.set(true)
@@ -4053,7 +4061,7 @@ class CollectorService : Service() {
                 } finally {
                     integrationDashboardRefreshQueued.set(false)
                     if (integrationDashboardRefreshPending.getAndSet(false)) {
-                        scheduleIntegrationDashboardRefresh()
+                        scheduleIntegrationDashboardRefresh(refreshCounts = false)
                     }
                 }
             }
@@ -5377,7 +5385,7 @@ class CollectorService : Service() {
             },
             onException = { terminal.set("exception:${it::class.java.simpleName}") },
             onSettled = { terminal.get()?.let { reason -> mainHandler.post { finishMqttFailure(submitted, reason) } } },
-            onComplete = ::scheduleIntegrationDashboardRefresh,
+            onComplete = ::requestIntegrationQueueRefresh,
             onFailedAction = {
                 if (settings.isMqttEnabled() && !mqttConnection.stopping) {
                     setMqttRuntime(RuntimeActionStatus.ERROR)
@@ -5503,7 +5511,7 @@ class CollectorService : Service() {
                 }
             },
             onComplete = {
-                scheduleIntegrationDashboardRefresh()
+                requestIntegrationQueueRefresh()
                 HaTailscaleRuntime.current()?.releaseIfIdle()
                 afterComplete?.invoke()
             },
@@ -6417,6 +6425,8 @@ class CollectorService : Service() {
             store = store,
             client = HttpInfluxClient(::recordInfluxDiagnostic),
             configProvider = { settings.influxConfig() },
+            liveConfigProvider = { settings.influxConfig(includeCredentials = false) },
+            enabledProvider = settings::isInfluxEnabled,
             diagnostics = ::recordInfluxDiagnostic
         )
     }

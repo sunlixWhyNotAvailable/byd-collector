@@ -25,7 +25,6 @@ object VehicleKpiMapper {
         val deltaMv = cellDeltaMv(highestCell, lowestCell)
 
         val charging = chargePower != null && chargePower > 0.05
-        val power = if (charging) chargePower else dischargePower
         val range = resolveRange(
             ecMeanKwhPer100Km,
             byKey.number("cumulative_energy_kwh"),
@@ -43,7 +42,7 @@ object VehicleKpiMapper {
             perfume3RemainingPercent = byKey.boundedPercent("perfume_3_remaining_percent"),
             sohPercent = byKey.percent("battery_soh_percent"),
             batteryPowerCharging = charging,
-            batteryPowerKw = power?.let { formatKw(if (charging) abs(it) else -abs(it), language) } ?: "-",
+            batteryPowerKw = signedBatteryPower(chargePower, dischargePower)?.let { formatKw(it, language) } ?: "-",
             remainingRangeKm = range.rangeKm.kmValue(language),
             batteryTempC = byKey.temp("battery_average_temp_raw"),
             cellVoltageDeltaMv = deltaMv?.let { formatMv(it, language) } ?: "-",
@@ -70,7 +69,6 @@ object VehicleKpiMapper {
             numbers["battery_lowest_cell_voltage_raw"]
         )
         val charging = chargePower != null && chargePower > 0.05
-        val power = if (charging) chargePower else dischargePower
         val range = resolveRange(
             ecMeanKwhPer100Km,
             numbers["cumulative_energy_kwh"],
@@ -88,7 +86,7 @@ object VehicleKpiMapper {
             perfume3RemainingPercent = numbers.boundedPercentValue("perfume_3_remaining_percent"),
             sohPercent = numbers.percentValue("battery_soh_percent"),
             batteryPowerCharging = charging,
-            batteryPowerKw = power?.let { formatKw(if (charging) abs(it) else -abs(it), language) } ?: "-",
+            batteryPowerKw = signedBatteryPower(chargePower, dischargePower)?.let { formatKw(it, language) } ?: "-",
             remainingRangeKm = range.rangeKm.kmValue(language),
             batteryTempC = numbers.tempValue("battery_average_temp_raw"),
             cellVoltageDeltaMv = deltaMv?.let { formatMv(it, language) } ?: "-",
@@ -197,15 +195,13 @@ object VehicleKpiMapper {
 
     private fun formatBatteryCurrent(value: Double?, language: VehicleKpiLanguage): String {
         // Vehicle telemetry is positive for discharge; only the presentation reverses it.
-        val current = value?.takeIf { it.isFinite() }
-            ?.let { if (abs(it) < 0.05) 0.0 else -it } ?: return "-"
+        val current = signedBatteryCurrent(value) ?: return "-"
         val text = formatElectricalNumber(current, 1, "A", language, allowNegative = true) ?: return "-"
         return if (current > 0.0) "+$text" else text
     }
 
     private fun formatCompressorPower(value: Double?, language: VehicleKpiLanguage): String {
-        val consumption = value?.takeIf { it.isFinite() && it >= 0.0 }
-            ?.let { if (it < 0.005) 0.0 else -it } ?: return "-"
+        val consumption = signedCompressorPower(value) ?: return "-"
         return formatElectricalNumber(consumption, 2, "kW", language, allowNegative = true) ?: "-"
     }
 
@@ -243,7 +239,16 @@ object VehicleKpiMapper {
         return "$value $unit"
     }
 
-    private fun cellDeltaMv(highestCell: Double?, lowestCell: Double?): Int? {
+    internal fun signedBatteryPower(charge: Double?, discharge: Double?): Double? =
+        (if (charge != null && charge > 0.05) abs(charge) else discharge?.let { -abs(it) })?.takeIf { it.isFinite() }
+
+    internal fun signedBatteryCurrent(value: Double?): Double? = value?.takeIf { it.isFinite() }
+        ?.let { if (abs(it) < 0.05) 0.0 else -it }
+
+    internal fun signedCompressorPower(value: Double?): Double? = value?.takeIf { it.isFinite() && it >= 0.0 }
+        ?.let { if (it < 0.005) 0.0 else -it }
+
+    internal fun cellDeltaMv(highestCell: Double?, lowestCell: Double?): Int? {
         if (highestCell == null || lowestCell == null) return null
         val delta = highestCell - lowestCell
         if (delta < 0.0 || delta > 1.0) return null

@@ -23,7 +23,9 @@ class InfluxExportCoordinator(
     private val client: InfluxClient,
     private val configProvider: () -> InfluxConfig,
     private val clock: Clock = SystemClockAdapter(),
-    private val diagnostics: InfluxDiagnosticSink = {}
+    private val diagnostics: InfluxDiagnosticSink = {},
+    private val liveConfigProvider: () -> InfluxConfig = configProvider,
+    private val enabledProvider: () -> Boolean = { liveConfigProvider().enabled }
 ) {
     private var currentBatchSize: Int? = null
     private var currentBatchSizeReason: String? = null
@@ -108,7 +110,7 @@ class InfluxExportCoordinator(
     private fun resumeCycle(isCurrent: () -> Boolean): InfluxActionResult {
         val pass = ExportPass(cancellationGeneration.get(), isCurrent)
         if (!isCurrent()) return InfluxActionResult.ok("influx work superseded")
-        val liveConfig = configProvider()
+        val liveConfig = if (sessionConnection == null) configProvider() else liveConfigProvider()
         if (sessionConnection == null) {
             validate(liveConfig)?.let {
                 diagnosticValidationGate(it)
@@ -154,7 +156,7 @@ class InfluxExportCoordinator(
     fun retryDelayMs(): Long? {
         if (terminalFailure) return null
         credentialRetryAt?.let { return (it - clock.elapsedRealtimeMs()).coerceAtLeast(0L) }
-        val config = runtimeConfig(configProvider())
+        val config = runtimeConfig(liveConfigProvider())
         if (validate(config) != null) return null
         val fieldKeys = influxEffectiveFields(config)
         if (fieldKeys.isEmpty()) {
@@ -176,7 +178,7 @@ class InfluxExportCoordinator(
     fun stopExport(): InfluxActionResult {
         cancelInFlight()
         return try {
-            val config = configProvider()
+            val config = liveConfigProvider()
             val fieldKeys = influxEffectiveFields(config)
             store.ensureInfluxCursors(fieldKeys)
             val pending = pendingSummary(fieldKeys)
@@ -254,7 +256,7 @@ class InfluxExportCoordinator(
         // Capture before config/SQL; old work must not adopt a cancellation generation advanced during preparation.
         val pass = ExportPass(cancellationGeneration.get(), isCurrent)
         if (!isCurrent()) return InfluxActionResult.ok("influx work superseded")
-        val liveConfig = configProvider()
+        val liveConfig = if (sessionConnection == null) configProvider() else liveConfigProvider()
         if (sessionConnection == null) {
             validate(liveConfig)?.let {
                 diagnosticValidationGate(it)
@@ -395,7 +397,7 @@ class InfluxExportCoordinator(
             }
 
             if (batch.deferred || batch.cancelled) {
-                val stopped = batch.cancelled && !configProvider().enabled
+                val stopped = batch.cancelled && !enabledProvider()
                 store.updateInfluxExportState(
                     status = if (stopped) STATUS_STOPPED else STATUS_SCHEDULED,
                     mode = influxModeFor(pendingAfter),
@@ -802,7 +804,7 @@ class InfluxExportCoordinator(
         fun cancelled(): Boolean = Thread.currentThread().isInterrupted ||
             generation != cancellationGeneration.get() ||
             !isCurrent() ||
-            !configProvider().enabled
+            !enabledProvider()
 
         fun reserveWrite(): Boolean {
             if (cancelled() || writes >= MAX_HTTP_WRITES_PER_PASS) return false

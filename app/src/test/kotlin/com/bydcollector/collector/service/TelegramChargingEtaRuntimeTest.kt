@@ -23,6 +23,21 @@ import kotlin.test.assertTrue
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
 class TelegramChargingEtaRuntimeTest {
+    @Test fun commandBlocksUseRealSessionBaselinesKeepZeroAndDisappearWhenInactive() {
+        val engine = TelegramEventEngine()
+        val config = config().copy(commandReportsEnabled = true)
+        for (sequence in 0L..2L) poll(engine, config, sequence, 50.0)
+        val active = engine.commandChargingReport(50.0, 20.0, 20.0, TelegramTemplateLanguage.EN)
+        assertTrue(active.getValue("charge_step_summary").contains("+0%"))
+        assertTrue(active.getValue("charge_session_summary").contains("+0 kWh"))
+        assertEquals("", active.getValue("charge_forecast"))
+        for (sequence in 3L..5L) poll(engine, config, sequence, 50.0, bmsState = 2, currentAmps = 0.0)
+        val inactive = engine.commandChargingReport(50.0, 20.0, 0.0, TelegramTemplateLanguage.EN)
+        assertEquals("", inactive.getValue("charge_step_summary"))
+        assertEquals("", inactive.getValue("charge_session_summary"))
+        assertEquals("", inactive.getValue("charge_forecast"))
+    }
+
     @Test
     fun sparseQualifiedSourcesKeepEtaAndReportedInvalidVoltageRemovesIt() {
         val engine = TelegramEventEngine()
@@ -63,7 +78,7 @@ class TelegramChargingEtaRuntimeTest {
         }
 
         val progress = result.events.single { it.type == TelegramEventType.CHARGING_PROGRESS }
-        assertEquals("AC", progress.variables["charge_type"])
+        assertEquals("AC (slow)", progress.variables["charge_type"])
         assertEquals("50m", progress.variables["charge_time_to_full"])
         val finishAt = Instant.ofEpochMilli(WALL_BASE + 70_000L + 50L * 60_000L)
         assertEquals(
@@ -75,7 +90,7 @@ class TelegramChargingEtaRuntimeTest {
 
         val changedType = poll(engine, config, 15, 60.0, chargeType = 4, gunType = 3)
         val dcProgress = changedType.events.single { it.type == TelegramEventType.CHARGING_PROGRESS }
-        assertEquals("DC", dcProgress.variables["charge_type"])
+        assertEquals("DC (fast)", dcProgress.variables["charge_type"])
         assertEquals("—", dcProgress.variables["charge_time_to_full"])
         assertEquals("—", dcProgress.variables["charge_full_time"])
         assertEquals("$sessionId:progress:60", dcProgress.dedupeKey)

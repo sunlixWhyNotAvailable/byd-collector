@@ -669,6 +669,12 @@ class BydCollectorApplication : Application() {
         }
     }
 
+    internal fun requestDashboardQueueMetricsRefresh() {
+        if (!BuildConfig.RUNTIME_CLIENT && dashboardMetricsWorkerDelegate.isInitialized()) {
+            dashboardMetricsWorkerDelegate.value.requestDashboardMetricsRefresh(includeRowCounts = false)
+        }
+    }
+
     internal fun stopDashboardMetrics() {
         if (!BuildConfig.RUNTIME_CLIENT && dashboardMetricsWorkerDelegate.isInitialized()) {
             dashboardMetricsWorkerDelegate.value.stop()
