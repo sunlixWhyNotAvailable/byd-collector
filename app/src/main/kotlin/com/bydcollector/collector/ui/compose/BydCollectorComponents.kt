@@ -702,11 +702,13 @@ fun TextInput(
     clearContentDescription: String? = null,
     onClear: (() -> Unit)? = null,
     showClearWhenEmpty: Boolean = false,
-    trailing: (@Composable () -> Unit)? = null
+    trailing: (@Composable () -> Unit)? = null,
+    onEditingFinished: (() -> Unit)? = null
 ) {
     val p = LocalBydPalette.current
     var passwordVisible by remember { mutableStateOf(false) }
     val keyboardCommit = rememberKeyboardCommit()
+    var inputFocused by remember { mutableStateOf(false) }
     val hasVisibilityToggle = password &&
         showPasswordContentDescription != null &&
         hidePasswordContentDescription != null
@@ -749,7 +751,11 @@ fun TextInput(
                 },
                 keyboardOptions = KeyboardOptions(keyboardType = keyboardType, imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { keyboardCommit.onDone() }),
-                modifier = keyboardCommit.modifier.weight(1f),
+                modifier = keyboardCommit.modifier.then(if (onEditingFinished == null) Modifier else Modifier.onFocusChanged {
+                    val finished = inputFocused && !it.isFocused
+                    inputFocused = it.isFocused
+                    if (finished) onEditingFinished?.invoke()
+                }).weight(1f),
                 decorationBox = { innerTextField ->
                     Box {
                         if (value.isEmpty() && placeholder.isNotEmpty()) {

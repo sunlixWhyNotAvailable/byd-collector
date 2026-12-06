@@ -3,7 +3,31 @@ package com.bydcollector.collector.ui.compose
 import org.json.JSONObject
 import com.bydcollector.collector.update.UpdateFailureStage
 
-private fun UiStrings.feedback(uk: String, en: String) = if (step == "Крок") uk else en
+private fun feedback(ukrainian: Boolean, uk: String, en: String) = if (ukrainian) uk else en
+private fun UiStrings.feedback(uk: String, en: String) = feedback(step == "Крок", uk, en)
+
+internal fun telegramReceiveMessage(strings: UiStrings, status: String?): String? =
+    telegramReceiveMessage(strings.step == "Крок", status)
+
+internal fun telegramReceiveMessage(ukrainian: Boolean, status: String?): String? = when (status) {
+    null, "receiving" -> null
+    "invalid_token" -> feedback(ukrainian, "Неправильний формат Bot token.", "Invalid Bot token format.")
+    "invalid_chat" -> feedback(ukrainian, "Неправильний формат Chat ID.", "Invalid Chat ID format.")
+    "private_chat_required" -> feedback(ukrainian, "Команди бота потребують Chat ID приватного чату.",
+        "Bot commands require a private Chat ID.")
+    "network_error" -> feedback(ukrainian, "Не вдалося з’єднатися з Telegram. Повторимо автоматично.",
+        "Could not connect to Telegram. Retrying automatically.")
+    "storage_error" -> feedback(ukrainian, "Не вдалося прочитати збережені реквізити Telegram. Подробиці — у логах.",
+        "Could not read the saved Telegram credentials. See the logs for details.")
+    "webhook_active", "http:409" -> feedback(ukrainian, "Прийом команд заблокований іншим отримувачем або webhook бота.",
+        "Bot command reception is blocked by another receiver or the bot webhook.")
+    "http:401", "http:403" -> feedback(ukrainian, "Telegram відхилив доступ. Перевірте токен і права бота.",
+        "Telegram denied access. Check the token and bot permissions.")
+    "http:429" -> feedback(ukrainian, "Telegram обмежив частоту запитів. Очікуємо дозволеного повтору.",
+        "Telegram rate-limited requests. Waiting before retrying.")
+    else -> feedback(ukrainian, "Не вдалося прийняти команди бота. ", "Could not receive bot commands. ") +
+        operationFailureDetail(ukrainian, status)
+}
 
 internal fun runtimeJobMessage(
     strings: UiStrings,
@@ -61,6 +85,7 @@ internal fun operationFailureMessage(strings: UiStrings, kind: String, detail: S
         "influxStart" -> strings.feedback("Не вдалося запустити InfluxDB", "Could not start InfluxDB")
         "influxStop" -> strings.feedback("Не вдалося зупинити InfluxDB", "Could not stop InfluxDB")
         "mqttSave" -> strings.feedback("Не вдалося зберегти налаштування MQTT", "Could not save MQTT settings")
+        "tailscaleBrowser" -> strings.feedback("Не вдалося відкрити сторінку входу Tailscale", "Could not open the Tailscale sign-in page")
         "access" -> strings.feedback("Не вдалося перевірити дозволи", "Could not check permissions")
         else -> strings.feedback("Не вдалося виконати операцію", "Could not complete the operation")
     }
@@ -95,36 +120,39 @@ internal fun connectionTestMessage(strings: UiStrings, channel: String, ok: Bool
 private val httpStatusCode = Regex("\\bhttp[ :]+([1-5][0-9]{2})\\b", RegexOption.IGNORE_CASE)
 
 // Raw errors remain in the job/operation journal; UI copy never echoes backend payloads.
-internal fun operationFailureDetail(strings: UiStrings, detail: String): String {
+internal fun operationFailureDetail(strings: UiStrings, detail: String): String =
+    operationFailureDetail(strings.step == "Крок", detail)
+
+internal fun operationFailureDetail(ukrainian: Boolean, detail: String): String {
     val text = detail.lowercase()
     val httpCode = httpStatusCode.find(detail)?.groupValues?.get(1)
     return when {
         "mqtt_cleanup_pending" in text || "retained discovery cleanup is pending" in text ->
-            strings.feedback("Для цього Device ID залишилось незавершене очищення. Виберіть попередній або інший ID без такого очищення, завершіть очищення, потім поверніться до потрібного ID.",
+            feedback(ukrainian, "Для цього Device ID залишилось незавершене очищення. Виберіть попередній або інший ID без такого очищення, завершіть очищення, потім поверніться до потрібного ID.",
                 "Cleanup is pending for this Device ID. Select the previous or another ID without pending cleanup, finish cleanup, then return to the desired ID.")
         "insufficient free space" in text || "no space left" in text || "free-space reserve" in text ->
-            strings.feedback("Недостатньо вільного місця. Звільніть місце та повторіть.",
+            feedback(ukrainian, "Недостатньо вільного місця. Звільніть місце та повторіть.",
                 "Not enough free space. Free up space and retry.")
         "unauthorized" in text && "adb" in text || "adb_not_authorized" in text ->
-            strings.feedback("Надайте доступ ADB та повторіть.", "Grant ADB access and retry.")
+            feedback(ukrainian, "Надайте доступ ADB та повторіть.", "Grant ADB access and retry.")
         httpCode == "401" || httpCode == "403" || "not authorized" in text || "bad user name or password" in text ->
-            strings.feedback("Перевірте облікові дані та права доступу.", "Check credentials and access permissions.")
+            feedback(ukrainian, "Перевірте облікові дані та права доступу.", "Check credentials and access permissions.")
         "permission denied" in text || "securityexception" in text ->
-            strings.feedback("Недостатньо прав доступу. Перевірте дозволи застосунку.",
+            feedback(ukrainian, "Недостатньо прав доступу. Перевірте дозволи застосунку.",
                 "Access denied. Check the app permissions.")
         "invalid or stale archive selection" in text ->
-            strings.feedback("Оновіть список архівів і виберіть файли знову.", "Refresh the archive list and select the files again.")
+            feedback(ukrainian, "Оновіть список архівів і виберіть файли знову.", "Refresh the archive list and select the files again.")
         "already running" in text || "already active" in text || "maintenance is active" in text ->
-            strings.feedback("Інша операція ще виконується. Дочекайтеся її завершення.",
+            feedback(ukrainian, "Інша операція ще виконується. Дочекайтеся її завершення.",
                 "Another operation is still running. Wait for it to finish.")
         "timeout" in text || "timed out" in text || "failed to connect" in text || "connection refused" in text ||
             "unknownhost" in text || "unable to resolve host" in text || "no address associated" in text ||
             "network is unreachable" in text || "connection lost" in text ->
-            strings.feedback("Перевірте з’єднання, адресу сервера та VPN, якщо він потрібний, і повторіть.",
+            feedback(ukrainian, "Перевірте з’єднання, адресу сервера та VPN, якщо він потрібний, і повторіть.",
                 "Check the connection, server address and VPN if required, then retry.")
         "not configured" in text || "host is blank" in text || "invalid port" in text ->
-            strings.feedback("Перевірте налаштування з’єднання.", "Check connection settings.")
-        else -> strings.feedback("Подробиці — у логах. Повторіть після усунення помилки.",
+            feedback(ukrainian, "Перевірте налаштування з’єднання.", "Check connection settings.")
+        else -> feedback(ukrainian, "Подробиці — у логах. Повторіть після усунення помилки.",
             "See the logs for details. Retry after resolving the error.")
     }
 }

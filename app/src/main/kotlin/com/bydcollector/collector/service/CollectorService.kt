@@ -3331,7 +3331,12 @@ class CollectorService : Service() {
             )
             return
         }
-        val delayMs = try { influxCoordinator.retryDelayMs() } catch (error: RuntimeException) {
+        val delayMs = try {
+            influxCoordinator.retryDelayMs(newDataPending = synchronized(influxQueueLock) { influxCycleDemand.pending })
+        } catch (error: RuntimeException) {
+            try { recordInfluxDiagnostic(com.bydcollector.collector.influx.InfluxDiagnosticEvent(
+                "influx_retry_preparation_failed", mapOf("error" to error.diagnosticDetail("stage=influx_retry_preparation")))) }
+            catch (logging: RuntimeException) { error.addSuppressed(logging); Log.e(TAG, error.diagnosticDetail()) }
             mainHandler.post { finishInfluxFailure(submittedGeneration, "retry_preparation:${error::class.java.simpleName}") }
             return
         }

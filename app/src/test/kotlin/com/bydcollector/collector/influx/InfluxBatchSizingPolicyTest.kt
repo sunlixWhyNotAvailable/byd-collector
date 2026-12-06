@@ -6,6 +6,19 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class InfluxBatchSizingPolicyTest {
+    @Test fun successfulBatchSpacingSurvivesAnEmptyQueueWithoutCreatingAnIdleTimer() {
+        val acknowledgedAt = "2026-12-06T17:00:00Z"
+        assertEquals(1_000L, influxSuccessDelayMs(acknowledgedAt, acknowledgedAt))
+        assertEquals(1L, influxSuccessDelayMs(acknowledgedAt, "2026-12-06T17:00:00.999Z"))
+        assertEquals(0L, influxSuccessDelayMs(acknowledgedAt, "2026-12-06T17:00:01Z"))
+        assertEquals(0L, influxSuccessDelayMs(null, acknowledgedAt))
+        assertNull(influxPacedRetryDelay(900L, null, hasDemand = false))
+        assertEquals(900L, influxPacedRetryDelay(900L, null, hasDemand = true))
+        assertEquals(30_000L, influxPacedRetryDelay(900L, 30_000L, hasDemand = true))
+        assertEquals(900L, influxPacedRetryDelay(900L, 0L, hasDemand = true))
+        assertNull(influxPacedRetryDelay(0L, null, hasDemand = true))
+    }
+
     private val unknownPending = InfluxPendingSummary(rows = -1L, oldestObservedAt = null, complete = false)
 
     @Test fun knownCountsAndUnknownStartChooseExpectedLimits() {

@@ -27,6 +27,8 @@ internal class TelegramCommandRuntime(private val context: Context) {
     private var owner: Any? = null
     private var fingerprint: String? = null
     private var generation = 0L
+    private var credentialRevision = -1L
+    private var pausedForConfiguration = false
     private var task: Future<*>? = null
     private var retryWait: TelegramReceiveRetryWait? = null
     private var connection: ReceiveConnection? = null
@@ -38,7 +40,7 @@ internal class TelegramCommandRuntime(private val context: Context) {
     fun reconcile(token: Any, processPending: () -> CompletableFuture<Unit>) = synchronized(lock) {
         val enabled = settings.isTelegramEnabled() && settings.isTelegramCommandsEnabled() && !settings.isUserShutdownRequested()
         val next = "$enabled:${settings.telegramChatId()}:${settings.telegramCommandCredentialRevision()}"
-        if (owner === token && fingerprint == next && task?.isDone == false) return@synchronized
+        if (owner === token && fingerprint == next && (task?.isDone == false || pausedForConfiguration)) return@synchronized
         generation++
         retryWait?.stop()
         retryWait = null
@@ -46,10 +48,35 @@ internal class TelegramCommandRuntime(private val context: Context) {
         task?.cancel(true)
         owner = token
         fingerprint = next
-        if (!enabled) { settings.setTelegramCommandStatus(null); return@synchronized }
+        pausedForConfiguration = false
+        credentialRevision = settings.telegramCommandCredentialRevision()
+        if (!enabled || settings.telegramChatId().isBlank() || !settings.isTelegramBotTokenSet()) {
+            pausedForConfiguration = true
+            settings.setTelegramCommandStatus(null)
+            return@synchronized
+        }
+        if (settings.telegramChatId().toLongOrNull()?.let { it > 0 } != true) {
+            pausedForConfiguration = true
+            settings.setTelegramCommandStatus("private_chat_required")
+            return@synchronized
+        }
         val current = generation
+        val revision = credentialRevision
         val wait = TelegramReceiveRetryWait().also { retryWait = it }
-        task = executor.submit { receive(current, wait, processPending) }
+        task = executor.submit { receive(current, revision, wait, processPending) }
+    }
+
+    /** Called under the APP credential lock before any part of the active pair changes. */
+    fun credentialsChanging() = synchronized(lock) {
+        generation++
+        fingerprint = null
+        pausedForConfiguration = false
+        retryWait?.stop()
+        retryWait = null
+        cancelConnection()
+        task?.cancel(true)
+        task = null
+        settings.setTelegramCommandStatus(null)
     }
 
     /** The existing service network observer supplies coalesced edges for this owner only. */
@@ -109,18 +136,28 @@ internal class TelegramCommandRuntime(private val context: Context) {
 
     private fun current(expected: Long): Boolean = synchronized(lock) {
         generation == expected && owner != null && !Thread.currentThread().isInterrupted &&
+            credentialRevision == settings.telegramCommandCredentialRevision() &&
             settings.isTelegramEnabled() && settings.isTelegramCommandsEnabled() && !settings.isUserShutdownRequested()
     }
 
-    private fun receive(expected: Long, wait: TelegramReceiveRetryWait, processPending: () -> CompletableFuture<Unit>) {
+    private fun receive(expected: Long, revision: Long, wait: TelegramReceiveRetryWait, processPending: () -> CompletableFuture<Unit>) {
         var failures = 0
         var username: String? = null
         while (current(expected)) {
             try {
-                val token = settings.telegramBotToken()
-                require(Regex("[0-9]+:[A-Za-z0-9_-]+").matches(token)) { "Telegram bot token is missing or invalid" }
-                val chat = settings.telegramChatId()
-                require(chat.toLongOrNull()?.let { it > 0 } == true) { "Bot commands require a numeric private Chat ID" }
+                val credentials = TelegramCredentials.snapshot(settings)
+                if (!current(expected) || credentials.revision != revision) return
+                val token = credentials.token
+                val chat = credentials.chatId
+                if (!TelegramCredentials.tokenValid(token)) {
+                    synchronized(lock) {
+                        if (current(expected)) {
+                            pausedForConfiguration = true
+                            settings.setTelegramCommandStatus(if (token.isBlank()) null else "invalid_token")
+                        }
+                    }
+                    return
+                }
                 val store = checkNotNull((context.applicationContext as BydCollectorApplication).telegramStoreOrNull()) {
                     "Telegram command storage is unavailable"
                 }
@@ -138,7 +175,7 @@ internal class TelegramCommandRuntime(private val context: Context) {
                     // The single owner job retains its own completion; never submit a second copy.
                 }
                 if (!current(expected)) return
-                settings.setTelegramCommandStatus("receiving")
+                synchronized(lock) { if (!current(expected)) return else settings.setTelegramCommandStatus("receiving") }
                 val offset = store.commands.offset(bot)
                 val response = request(expected, wait, token, "getUpdates",
                     "offset=$offset&limit=50&timeout=25&allowed_updates=%5B%22message%22%5D")
@@ -160,12 +197,14 @@ internal class TelegramCommandRuntime(private val context: Context) {
                         add(TelegramCommandRequest(scope, id, command, at, commands.getValue(command).template, null))
                     }
                 }
-                store.commands.accept(bot, next, accepted) { commit ->
-                    synchronized(lock) {
-                        if (!current(expected)) throw InterruptedException("Telegram command owner changed before commit")
-                        commit()
+                if (!TelegramCredentials.commitIfCurrent(settings, revision) {
+                    store.commands.accept(bot, next, accepted) { commit ->
+                        synchronized(lock) {
+                            if (!current(expected)) throw InterruptedException("Telegram command owner changed before commit")
+                            commit()
+                        }
                     }
-                }
+                }) return
                 failures = 0
             } catch (error: Exception) {
                 if (error is InterruptedException || !current(expected)) return
@@ -182,7 +221,13 @@ internal class TelegramCommandRuntime(private val context: Context) {
                     ?: TelegramRetryPolicy().delayForFailure(failures)
                 synchronized(lock) {
                     if (!current(expected)) return
-                    settings.setTelegramCommandStatus(if (safe.length <= 2048) safe else safe.take(2000) + " [TRUNCATED; limit=2048 chars]")
+                    settings.setTelegramCommandStatus(when {
+                        failure is TelegramReceiveFailure -> "http:${failure.httpCode}"
+                        failure is com.bydcollector.collector.security.SecretAccessException -> "storage_error"
+                        transport != null -> "network_error"
+                        failure.message == "Telegram commands cannot receive while this bot has a webhook" -> "webhook_active"
+                        else -> "receive_error"
+                    })
                 }
                 try {
                     (context.applicationContext as BydCollectorApplication).operationalEventJournal.append(
@@ -231,7 +276,7 @@ internal class TelegramCommandRuntime(private val context: Context) {
             val json = JSONObject(text.text)
             if (code !in 200..299 || !json.optBoolean("ok")) throw TelegramReceiveFailure(
                 "Telegram $method HTTP=$code API=${json.optInt("error_code")} ${json.optString("description")}",
-                json.optJSONObject("parameters")?.optLong("retry_after")?.times(1000))
+                json.optJSONObject("parameters")?.optLong("retry_after")?.times(1000), code)
             return json
         } catch (error: Throwable) {
             originalFailure = error
@@ -248,7 +293,7 @@ internal class TelegramCommandRuntime(private val context: Context) {
     }
 }
 
-private class TelegramReceiveFailure(message: String, val retryAfterMs: Long?) : IOException(message)
+private class TelegramReceiveFailure(message: String, val retryAfterMs: Long?, val httpCode: Int) : IOException(message)
 
 private class TelegramReceiveTransportFailure(
     val original: IOException,

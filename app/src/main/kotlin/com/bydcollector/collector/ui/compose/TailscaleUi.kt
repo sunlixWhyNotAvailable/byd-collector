@@ -17,6 +17,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.LocalContext
+import com.bydcollector.collector.BydCollectorApplication
+import com.bydcollector.collector.util.diagnosticDetail
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
@@ -52,6 +55,7 @@ internal fun TailscaleAuthorization(state: TailscaleUiState, strings: UiStrings,
     val p = LocalBydPalette.current
     val s = strings.tailscale
     val uriHandler = LocalUriHandler.current
+    val context = LocalContext.current
     var browserError by remember(state.operation) { mutableStateOf<String?>(null) }
     val dismiss = {
         if (state.pending) actions.onCancelHaTailscale(state.operation) else dismissed = state.operation
@@ -79,7 +83,18 @@ internal fun TailscaleAuthorization(state: TailscaleUiState, strings: UiStrings,
                     Text(url, color = p.accent, fontSize = 14.sp, textDecoration = TextDecoration.Underline,
                         modifier = Modifier.clickable {
                             try { uriHandler.openUri(url); browserError = null }
-                            catch (error: Exception) { browserError = "${error::class.java.simpleName}: ${error.message}" }
+                            catch (error: Exception) {
+                                val detail = error.diagnosticDetail("stage=tailscale_open_browser")
+                                    .replace(url, "[Tailscale authorization URL redacted]")
+                                browserError = detail
+                                try { (context.applicationContext as BydCollectorApplication)
+                                    .recordUpdateEvent("tailscale_open_browser_failed", detail) }
+                                catch (logging: Exception) {
+                                    error.addSuppressed(logging)
+                                    android.util.Log.e("CollectorTailscale", error.diagnosticDetail()
+                                        .replace(url, "[Tailscale authorization URL redacted]"))
+                                }
+                            }
                         })
                 } else if (!failed) {
                     Text(when (state.phase) {
@@ -88,7 +103,9 @@ internal fun TailscaleAuthorization(state: TailscaleUiState, strings: UiStrings,
                         else -> s.preparing
                     }, color = p.text, fontSize = 14.sp)
                 }
-                (state.error ?: browserError)?.let { Text(it, color = p.red, fontSize = 13.sp) }
+                (state.error ?: browserError)?.let { Text(
+                    if (state.error != null) operationFailureDetail(strings, it)
+                    else operationFailureMessage(strings, "tailscaleBrowser", it), color = p.red, fontSize = 13.sp) }
                 ActionButton(if (state.pending) strings.cancel else strings.close, dismiss,
                     modifier = Modifier.align(Alignment.End).height(42.dp).widthIn(min = 140.dp))
             }

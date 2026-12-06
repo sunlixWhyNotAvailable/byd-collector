@@ -3241,10 +3241,11 @@ class MainActivity : ComponentActivity() {
         if (previous.enabled != config.enabled) settings.setTelegramEnabled(config.enabled)
         if (previous.commandsEnabled != config.commandsEnabled) settings.setTelegramCommandsEnabled(config.commandsEnabled)
         if (previous.commands != config.commands) settings.setTelegramCommandConfig(config.commands)
-        if (previous.chatId != config.chatId) settings.setTelegramChatId(config.chatId)
-        if (config.botToken.isNotBlank() && config.botToken != previous.botToken) {
-            tokenSet = settings.setTelegramBotToken(config.botToken)
-            secretWriteFailed = !tokenSet
+        if (previous.chatId != config.chatId || config.botToken.isNotBlank() && config.botToken != previous.botToken) {
+            secretWriteFailed = !settings.applyTelegramCredentials(
+                token = config.botToken.takeIf { it.isNotBlank() && it != previous.botToken },
+                chatId = config.chatId.takeIf { it != previous.chatId })
+            tokenSet = settings.isTelegramBotTokenSet()
         }
         if (previous.chargeStepPercent != config.chargeStepPercent) {
             settings.setTelegramChargeStepPercent(config.chargeStepPercent)
@@ -3300,8 +3301,9 @@ class MainActivity : ComponentActivity() {
             settings.setTelegramConnectionStatus("not_tested", null)
         }
         val effectiveConfig = config.copy(
-            enabled = config.enabled,
+            enabled = if (secretWriteFailed) settings.isTelegramEnabled() else config.enabled,
             botToken = if (secretWriteFailed) previous.botToken else config.botToken,
+            chatId = if (secretWriteFailed) settings.telegramChatId() else config.chatId,
             botTokenSet = if (secretWriteFailed) settings.isTelegramBotTokenSet() else tokenSet
         )
         val saved = previousState.copy(
@@ -3354,8 +3356,11 @@ class MainActivity : ComponentActivity() {
         telegramUiState = telegramUiState.copy(testStatus = TelegramTestStatus.TESTING)
         val source = settings
         submitUiOwnerAction("telegramTest", work = {
-            if (!source.isTelegramBotTokenSet()) {
-                source.setTelegramConnectionStatus("storage_error", "missing_persisted_token")
+            // This work follows the finished credential save on the same owner-action lane.
+            if (source.telegramConnectionStatus() == "storage_error") {
+                Unit
+            } else if (!source.isTelegramBotTokenSet() || source.telegramChatId().isBlank()) {
+                source.setTelegramConnectionStatus("not_tested", null)
             } else {
                 source.setTelegramConnectionStatus("testing", null)
                 try { CollectorServiceController.testTelegram(applicationContext) }

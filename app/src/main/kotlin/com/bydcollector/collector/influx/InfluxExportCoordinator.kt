@@ -37,6 +37,8 @@ class InfluxExportCoordinator(
     @Volatile private var terminalFailure = false
     private var credentialRetryAt: Long? = null
     private var credentialFailureDetail: String? = null
+    private var successNotBeforeElapsedMs: Long? = null
+    private var successDemandPending = false
     private var sqliteLockRetries = 0
     @Volatile private var sqliteRetryAt: String? = null
 
@@ -81,6 +83,8 @@ class InfluxExportCoordinator(
     }
 
     fun endSession() {
+        successNotBeforeElapsedMs = null
+        successDemandPending = false
         sqliteRetryAt = null
         sqliteLockRetries = 0
         sessionConnection = null
@@ -153,7 +157,7 @@ class InfluxExportCoordinator(
         return InfluxActionResult.ok("resumed")
     }
 
-    fun retryDelayMs(): Long? {
+    fun retryDelayMs(newDataPending: Boolean = false): Long? {
         if (terminalFailure) return null
         credentialRetryAt?.let { return (it - clock.elapsedRealtimeMs()).coerceAtLeast(0L) }
         val config = runtimeConfig(liveConfigProvider())
@@ -167,13 +171,20 @@ class InfluxExportCoordinator(
         // A locked database may not have accepted the retry status; keep the live run's deadline.
         val sqliteDeadline = sqliteRetryAt
         val state = if (sqliteDeadline == null) store.influxExportState() else null
-        if (state != null && transportRetryReady(state)) return 0L
-        val nextRetryAt = sqliteDeadline ?: state?.nextRetryAt ?: return null
-        return runCatching {
+        val hasDemand = newDataPending || successDemandPending || state?.pendingRows?.let { it != 0L } == true
+        val successDelay = successDelayMs(state?.lastSuccessAt)
+        if (state != null && transportRetryReady(state)) return influxPacedRetryDelay(successDelay, 0L, hasDemand)
+        val nextRetryAt = sqliteDeadline ?: state?.nextRetryAt
+        val retryDelay = nextRetryAt?.let { runCatching {
             val now = OffsetDateTime.parse(clock.nowIso()).toInstant().toEpochMilli()
-            (OffsetDateTime.parse(nextRetryAt).toInstant().toEpochMilli() - now).coerceAtLeast(0L)
-        }.getOrDefault(0L)
+            (OffsetDateTime.parse(it).toInstant().toEpochMilli() - now).coerceAtLeast(0L)
+        }.getOrDefault(0L) }
+        return influxPacedRetryDelay(successDelay, retryDelay, hasDemand)
     }
+
+    private fun successDelayMs(lastSuccessAt: String?): Long = successNotBeforeElapsedMs
+        ?.let { (it - clock.elapsedRealtimeMs()).coerceAtLeast(0L) }
+        ?: influxSuccessDelayMs(lastSuccessAt, clock.nowIso())
 
     fun stopExport(): InfluxActionResult {
         cancelInFlight()
@@ -286,6 +297,13 @@ class InfluxExportCoordinator(
             )
             return InfluxActionResult.ok("no fields enabled")
         }
+        val successDelay = successDelayMs(state.lastSuccessAt)
+        if (successDelay > 0L) {
+            successDemandPending = true
+            diagnosticGate("success_interval", mapOf("remaining_ms" to successDelay.toString()))
+            return InfluxActionResult.ok("influx success interval pending")
+        }
+        successDemandPending = false
         //honors the short success pacing and the longer persisted failure backoff
         if (!force && !transportRetryReady(state) && !state.nextRetryAt.isNullOrBlank() && !retryDue(state.nextRetryAt, clock.nowIso())) {
             diagnosticGate("backoff", mapOf("retry_deadline" to state.nextRetryAt))
@@ -340,7 +358,7 @@ class InfluxExportCoordinator(
                 pendingRows = 0,
                 oldestPendingAt = null,
                 nextRetryAt = null,
-                lastSuccessAt = clock.nowIso(),
+                lastSuccessAt = state.lastSuccessAt,
                 lastErrorAt = null,
                 lastError = null,
                 exportedRowsDelta = 0
@@ -378,6 +396,8 @@ class InfluxExportCoordinator(
                     }
                 }
             }
+            val acknowledgedAt = if (batch.exportedRows > 0) clock.nowIso() else state.lastSuccessAt
+            if (batch.exportedRows > 0) successNotBeforeElapsedMs = clock.elapsedRealtimeMs() + 1_000L
             val pendingAfter = pendingAfterBatch(fieldKeys)
             batch.failure?.let { failure ->
                 val pendingAfterFailure = pendingAfter
@@ -404,11 +424,11 @@ class InfluxExportCoordinator(
                     pendingRows = pendingAfter.rows,
                     oldestPendingAt = pendingAfter.oldestObservedAt,
                     nextRetryAt = if (!stopped && pendingMayRemain(pendingAfter)) {
-                        plusSeconds(exportedAt, SUCCESS_BATCH_INTERVAL_SECONDS)
+                        plusSeconds(acknowledgedAt ?: clock.nowIso(), SUCCESS_BATCH_INTERVAL_SECONDS)
                     } else {
                         null
                     },
-                    lastSuccessAt = exportedAt.takeIf { batch.exportedRows > 0 } ?: state.lastSuccessAt,
+                    lastSuccessAt = acknowledgedAt,
                     lastErrorAt = null,
                     lastError = null,
                     exportedRowsDelta = batch.exportedRows.toLong()
@@ -440,11 +460,11 @@ class InfluxExportCoordinator(
                 pendingRows = pendingAfter.rows,
                 oldestPendingAt = pendingAfter.oldestObservedAt,
                 nextRetryAt = if (pendingMayRemain(pendingAfter)) {
-                    plusSeconds(exportedAt, SUCCESS_BATCH_INTERVAL_SECONDS)
+                    plusSeconds(acknowledgedAt ?: clock.nowIso(), SUCCESS_BATCH_INTERVAL_SECONDS)
                 } else {
                     null
                 },
-                lastSuccessAt = exportedAt,
+                lastSuccessAt = acknowledgedAt,
                 lastErrorAt = null,
                 lastError = null,
                 exportedRowsDelta = batch.exportedRows.toLong()
@@ -1082,3 +1102,17 @@ private data class BatchExportResult(
     val deferred: Boolean = false,
     val cancelled: Boolean = false
 )
+
+/** Rehydrate only the remaining one-second success floor; live runs use elapsed time. */
+internal fun influxSuccessDelayMs(lastAcknowledgedAt: String?, now: String): Long {
+    if (lastAcknowledgedAt == null) return 0L
+    val acknowledgedMs = OffsetDateTime.parse(lastAcknowledgedAt).toInstant().toEpochMilli()
+    val nowMs = OffsetDateTime.parse(now).toInstant().toEpochMilli()
+    return (acknowledgedMs + 1_000L - nowMs).coerceIn(0L, 1_000L)
+}
+
+internal fun influxPacedRetryDelay(successDelayMs: Long, retryDelayMs: Long?, hasDemand: Boolean): Long? {
+    if (!hasDemand) return retryDelayMs
+    val delay = maxOf(successDelayMs, retryDelayMs ?: 0L)
+    return if (delay > 0L) delay else retryDelayMs
+}

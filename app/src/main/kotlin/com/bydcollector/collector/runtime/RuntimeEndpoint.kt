@@ -153,6 +153,17 @@ class RuntimeEndpointProvider : ContentProvider() {
                 }
                 "preferences" -> RuntimePreferences.snapshot(RuntimePreferences.get(ctx))
                 "preferences.edit" -> RuntimePreferences.editOwner(ctx, RuntimePreferences.get(ctx), requireNotNull(extras))
+                "telegram.credentials" -> Bundle().apply {
+                    val token = extras.getString("token")
+                    val chat = extras.getString("chat")
+                    require((token?.length ?: 0) <= 16_384 && (chat?.length ?: 0) <= 16_384) { "Credential too large" }
+                    try {
+                        putBoolean("ok", CollectorSettings(ctx).applyTelegramCredentials(token, chat, extras.getBoolean("clear")))
+                    } catch (error: com.bydcollector.collector.security.SecretAccessException) {
+                        putString("secretErrorType", error.originalType)
+                        putString("secretErrorDetail", error.diagnostic)
+                    }
+                }
                 "secret.read", "secret.write", "secret.clear", "secret.contains" -> {
                     val name = extras.getString("name")
                     require(name in setOf(CollectorSettings.SECRET_MQTT_USERNAME, CollectorSettings.SECRET_MQTT_PASSWORD,

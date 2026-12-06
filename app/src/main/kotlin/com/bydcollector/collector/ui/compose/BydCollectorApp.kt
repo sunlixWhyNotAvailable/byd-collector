@@ -49,6 +49,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.key
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.graphics.graphicsLayer
@@ -1003,7 +1004,9 @@ private fun DebugDatabaseCard(state: DashboardState?, strings: UiStrings, action
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             InfoRow(strings.success, state?.debugLastReadingAt ?: "-", modifier = Modifier.weight(1f), divider = false)
-            InfoRow(strings.error, state?.debugRuntimeError ?: state?.debugLastErrorAt ?: state?.debugLastError ?: "-", modifier = Modifier.weight(1f), divider = false)
+            InfoRow(strings.error, state?.debugRuntimeError?.let { operationFailureDetail(strings, it) }
+                ?: state?.debugLastErrorAt ?: state?.debugLastError?.let { operationFailureDetail(strings, it) } ?: "-",
+                modifier = Modifier.weight(1f), divider = false)
         }
         Row(Modifier.fillMaxWidth()) {
             Spacer(Modifier.weight(1.15f))
@@ -2419,6 +2422,18 @@ private fun TelegramConnectionCard(
     onClearBotToken: () -> Unit,
     onTestConnection: () -> Unit
 ) {
+    var draft by remember { mutableStateOf(com.bydcollector.collector.telegram.TelegramCredentialDraft(config.botToken, config.chatId)) }
+    LaunchedEffect(config.botToken, config.chatId) { draft = draft.refresh(config.botToken, config.chatId) }
+    fun finishEdit(): Boolean {
+        val completed = draft.finish()
+        draft = completed.draft
+        if (completed.draft.issue != null) return false
+        if (completed.changed) onConfigChanged(config.copy(
+            botToken = completed.token ?: config.botToken, chatId = completed.chat ?: config.chatId))
+        return true
+    }
+    val latestFinish by rememberUpdatedState({ finishEdit() })
+    DisposableEffect(Unit) { onDispose { latestFinish() } }
     SectionCard(title = strings.telegram.connection, modifier = Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
         SwitchControlRow(
@@ -2443,8 +2458,11 @@ private fun TelegramConnectionCard(
         }
         Box(Modifier.width(1.dp).height(32.dp).background(LocalBydPalette.current.border))
         Row(Modifier.weight(1f).height(42.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            ActionButton(text = if (language == UiLanguage.UK) "Тест" else "Test", onClick = onTestConnection, primary = true,
-                enabled = config.botTokenSet && config.chatId.isNotBlank() && testStatus != TelegramTestStatus.TESTING && !testPending,
+            ActionButton(text = if (language == UiLanguage.UK) "Тест" else "Test", onClick = {
+                if (finishEdit()) onTestConnection()
+            }, primary = true,
+                enabled = (config.botTokenSet || draft.token.isNotBlank()) && draft.chat.isNotBlank() &&
+                    testStatus != TelegramTestStatus.TESTING && !testPending && !clearPending,
                 modifier = Modifier.weight(1f))
             StatusPill(text = telegramTestStatusText(testStatus, strings.telegram), kind = telegramTestStatusKind(testStatus), compact = true)
         }
@@ -2456,27 +2474,36 @@ private fun TelegramConnectionCard(
         ) {
             TextInput(
                 label = strings.telegram.botToken,
-                value = config.botToken,
-                onValueChange = { onConfigChanged(config.copy(botToken = it)) },
+                value = draft.token,
+                onValueChange = { draft = draft.editToken(it) },
                 modifier = Modifier.weight(1f),
                 password = true,
                 placeholder = if (config.botTokenSet) "********" else "123456789:AA...",
                 showPasswordContentDescription = strings.showSecret,
                 hidePasswordContentDescription = strings.hideSecret,
                 clearContentDescription = strings.telegram.clearBotToken,
-                onClear = onClearBotToken.takeUnless { clearPending },
-                showClearWhenEmpty = config.botTokenSet
+                onClear = ({
+                    draft = draft.copy(token = "", tokenEdited = false, issue = null)
+                    onConfigChanged(config.copy(botToken = ""))
+                    onClearBotToken()
+                }).takeUnless { clearPending },
+                showClearWhenEmpty = config.botTokenSet,
+                onEditingFinished = { finishEdit() }
             )
             TextInput(
                 label = strings.telegram.chatId,
-                value = config.chatId,
-                onValueChange = { onConfigChanged(config.copy(chatId = it)) },
+                value = draft.chat,
+                onValueChange = { draft = draft.editChat(it) },
                 modifier = Modifier.weight(1f),
-                placeholder = "-1001234567890"
+                placeholder = "-1001234567890",
+                onEditingFinished = { finishEdit() }
             )
         }
-        if (config.enabled && config.commandsEnabled && commandStatus != null && commandStatus != "receiving") {
-            Text(commandStatus, color = LocalBydPalette.current.red, fontSize = 12.sp)
+        val message = draft.issue ?: commandStatus.takeIf {
+            config.enabled && config.commandsEnabled && !draft.tokenEdited && !draft.chatEdited
+        }
+        telegramReceiveMessage(strings, message)?.let {
+            Text(it, color = LocalBydPalette.current.red, fontSize = 12.sp)
         }
     }
 }
@@ -3882,13 +3909,13 @@ private fun StorageTab(
                 }
                 state?.archiveStorageScanError?.let { error ->
                     Text(
-                        (if (strings.step == "Крок") "Не вдалося прочитати архіви: " else "Could not read archives: ") + error,
+                        (if (strings.step == "Крок") "Не вдалося прочитати архіви: " else "Could not read archives: ") + operationFailureDetail(strings, error),
                         color = LocalBydPalette.current.red, fontSize = 14.sp, lineHeight = 19.sp
                     )
                 }
                 state?.archiveStorageItemStateError?.let { error ->
                     Text(
-                        (if (strings.step == "Крок") "Не вдалося прочитати стан архівів: " else "Could not read archive state: ") + error,
+                        (if (strings.step == "Крок") "Не вдалося прочитати стан архівів: " else "Could not read archive state: ") + operationFailureDetail(strings, error),
                         color = LocalBydPalette.current.red, fontSize = 14.sp, lineHeight = 19.sp
                     )
                 }
@@ -3947,7 +3974,7 @@ private fun ArchiveStorageInlineStatus(strings: UiStrings, status: ArchiveStorag
             StatusPill(strings.error, StatusKind.ERROR, compact = true)
         }
         Text(
-            text = progress + (status.error?.let { "${localizedArchiveStorageMessage(strings, status)}: $it" }
+            text = progress + (status.error?.let { "${localizedArchiveStorageMessage(strings, status)}: ${operationFailureDetail(strings, it)}" }
                 ?: localizedArchiveStorageMessage(strings, status)),
             color = if (status.error != null) p.red else p.muted,
             fontSize = 14.sp,
@@ -3996,7 +4023,7 @@ private fun ArchiveEntryRow(
                         CircularProgressIndicator(modifier = Modifier.size(12.dp), color = p.accent, strokeWidth = 2.dp)
                     }
                     Text(
-                        archiveItemProgressLabel(item, strings.step == "Крок"),
+                        archiveItemProgressLabel(item, strings),
                         color = when (item.phase) {
                             ArchiveStorageItemPhase.QUEUED -> p.yellow
                             ArchiveStorageItemPhase.READY -> p.green
@@ -4118,7 +4145,8 @@ private fun AvailableUpdateNotes(strings: UiStrings, info: UpdateInfo, language:
     }
 }
 
-private fun archiveItemProgressLabel(item: ArchiveStorageItemState, ukrainian: Boolean): String {
+private fun archiveItemProgressLabel(item: ArchiveStorageItemState, strings: UiStrings): String {
+    val ukrainian = strings.step == "Крок"
     val phase = when (item.phase) {
         ArchiveStorageItemPhase.QUEUED -> if (ukrainian) "У черзі" else "Queued"
         ArchiveStorageItemPhase.VERIFYING_DATABASE -> if (ukrainian) "Перевіряємо базу..." else "Verifying database..."
@@ -4132,7 +4160,7 @@ private fun archiveItemProgressLabel(item: ArchiveStorageItemState, ukrainian: B
         ArchiveStorageItemPhase.RETENTION -> if (ukrainian) "Очищення за лімітом..." else "Applying retention..."
     }
     val step = if (item.stepCount > 0) "${item.stepIndex} / ${item.stepCount} · " else ""
-    return step + phase + item.error?.let { ": $it" }.orEmpty()
+    return step + phase + item.error?.let { ": ${operationFailureDetail(strings, it)}" }.orEmpty()
 }
 
 @Composable

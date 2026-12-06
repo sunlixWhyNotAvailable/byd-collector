@@ -57,6 +57,7 @@ class DashboardStateProvider(
     private var archiveStorageJobActive = false
     private val archiveItemErrorLock = Any()
     private var archiveItemErrorFingerprint: String? = null
+    private var recordedArchiveScanError: Throwable? = null
 
     fun loadInitial(): DashboardState = load(DashboardLoadProfile.INITIAL)
 
@@ -174,6 +175,19 @@ class DashboardStateProvider(
         if (archiveDetailsLoaded) {
             archiveStorageResult.error?.let { error ->
                 Log.w(TAG, "Archive storage scan failed; retaining the last good snapshot", error)
+                synchronized(archiveItemErrorLock) {
+                    if (recordedArchiveScanError !== error) {
+                        try {
+                            (context.applicationContext as BydCollectorApplication).operationalEventJournal.append(
+                                Instant.now().toString(), SystemClock.elapsedRealtime(), "archive_storage_scan_error",
+                                "Archive storage scan failed", error.diagnosticDetail("stage=archive_storage_scan"))
+                            recordedArchiveScanError = error
+                        } catch (logging: Exception) {
+                            error.addSuppressed(logging)
+                            Log.e(TAG, error.diagnosticDetail("stage=archive_storage_scan_journal"))
+                        }
+                    }
+                }
             }
         }
         val influxStateLoaded = integrationSettingsLoaded && store != null

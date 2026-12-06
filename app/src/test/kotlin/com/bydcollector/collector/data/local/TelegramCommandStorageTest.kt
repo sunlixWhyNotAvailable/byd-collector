@@ -47,6 +47,25 @@ class TelegramCommandStorageTest {
         assertEquals("456", reopened.telegramChatId())
     }
 
+    @Test fun unfinishedAndRejectedCredentialDraftsDoNotChangeThePersistedDestination() {
+        val context = RuntimeEnvironment.getApplication()
+        val settings = com.bydcollector.collector.service.CollectorSettings(context)
+        settings.setTelegramChatId("123")
+        val revision = settings.telegramCommandCredentialRevision()
+        val draft = com.bydcollector.collector.telegram.TelegramCredentialDraft("", "123")
+            .editChat("not a chat")
+        assertEquals("123", com.bydcollector.collector.service.CollectorSettings(context).telegramChatId())
+        assertFalse(draft.finish().changed)
+        assertEquals(revision, settings.telegramCommandCredentialRevision())
+        val finished = draft.editChat("-100456").finish()
+        assertTrue(settings.applyTelegramCredentials(chatId = finished.chat))
+        val reopened = com.bydcollector.collector.service.CollectorSettings(context)
+        assertEquals("-100456", reopened.telegramChatId())
+        assertEquals(revision + 1, reopened.telegramCommandCredentialRevision())
+        assertTrue(reopened.applyTelegramCredentials(chatId = "-100456"))
+        assertEquals(revision + 1, reopened.telegramCommandCredentialRevision(), "An unchanged value is not a new owner")
+    }
+
     @Test fun aPreparedCommandCannotEvictAutomaticMessagesWhileItsHttpSlotIsProtected() {
         val context = RuntimeEnvironment.getApplication()
         val name = "command_prepared_${System.nanoTime()}.db"
@@ -66,6 +85,31 @@ class TelegramCommandStorageTest {
                 assertNotNull(store.telegramMessageByDedupeKey("auto:1"))
                 assertNotNull(store.telegramMessageByDedupeKey("auto:1000"))
                 assertNotNull(store.activeTelegramDeliveryAttempt())
+            }
+        } finally { context.deleteDatabase(name) }
+    }
+
+    @Test fun changedCredentialsCannotCommitAnOldReceiversCursorOrDiscardAcceptedWork() {
+        val context = RuntimeEnvironment.getApplication()
+        val settings = com.bydcollector.collector.service.CollectorSettings(context)
+        settings.setTelegramChatId("123")
+        val revision = settings.telegramCommandCredentialRevision()
+        val name = "credential_cursor_${System.nanoTime()}.db"
+        val request = TelegramCommandRequest("scope", 10, TelegramCommand.STATUS, 100, null, null)
+        try {
+            TelegramStore(context, TelegramDatabaseHelper(context, name)).use { store ->
+                assertTrue(com.bydcollector.collector.telegram.TelegramCredentials.commitIfCurrent(settings, revision) {
+                    store.commands.accept("bot", 11, listOf(request))
+                })
+                settings.setTelegramChatId("456")
+                assertFalse(com.bydcollector.collector.telegram.TelegramCredentials.commitIfCurrent(settings, revision) {
+                    store.commands.accept("bot", 12, emptyList())
+                })
+            }
+            TelegramStore(context, TelegramDatabaseHelper(context, name)).use { reopened ->
+                assertEquals(11L, reopened.commands.offset("bot"))
+                assertEquals(request, reopened.commands.pending("scope"))
+                assertEquals("456", com.bydcollector.collector.service.CollectorSettings(context).telegramChatId())
             }
         } finally { context.deleteDatabase(name) }
     }

@@ -61,7 +61,8 @@ class TelegramCoordinator internal constructor(
     /** Runs on the existing ordered owner, without invoking a detector or making a vehicle GET. */
     internal fun processCommands(runtime: Map<String, String>, location: () -> TelegramLocationSnapshot?, latestTrip: () -> org.json.JSONObject?) {
         if (!settings.isTelegramEnabled() || !settings.isTelegramCommandsEnabled()) return
-        val scope = TelegramCommands.scope(settings.telegramBotToken(), settings.telegramChatId())
+        val credentials = TelegramCredentials.snapshot(settings)
+        val scope = TelegramCommands.scope(credentials.token, credentials.chatId)
         val language = telegramLanguage()
         repeat(20) {
             val request = telegramStore.commands.pending(scope) ?: return
@@ -203,7 +204,10 @@ class TelegramCoordinator internal constructor(
     private val sourceOrigins = linkedSetOf<String>()
     private val delivery = TelegramDeliveryQueue(
         store = telegramStore,
-        credentials = { TelegramDeliveryCredentials(settings.isTelegramEnabled(), settings.telegramBotToken(), settings.telegramChatId(), settings.isTelegramCommandsEnabled()) },
+        credentials = { synchronized(TelegramCredentials.lock) {
+            val current = TelegramCredentials.snapshot(settings)
+            TelegramDeliveryCredentials(settings.isTelegramEnabled(), current.token, current.chatId, settings.isTelegramCommandsEnabled())
+        } },
         commitDelivery = ::commitDelivery,
         record = ::recordDelivery,
         nowMs = nowMs,
@@ -422,14 +426,14 @@ class TelegramCoordinator internal constructor(
 
     fun testConnection() {
         settings.setTelegramConnectionStatus("testing", null)
-        val token = try { settings.telegramBotToken() }
+        val credentials = try { TelegramCredentials.snapshot(settings) }
         catch (error: com.bydcollector.collector.security.SecretAccessException) {
             settings.setTelegramConnectionStatus("storage_error", error.originalType)
             return
         }
         val request = TelegramSendMessage(
-            botToken = token,
-            chatId = settings.telegramChatId(),
+            botToken = credentials.token,
+            chatId = credentials.chatId,
             text = "BYD Collector: Telegram connection test"
         )
         val selection = delivery.beginConnectionTest(
@@ -492,9 +496,10 @@ class TelegramCoordinator internal constructor(
         request: TelegramSendMessage,
         attempt: TelegramDeliveryAttempt?,
         confirmedAtMs: Long? = null
-    ) {
+    ) = synchronized(TelegramCredentials.lock) {
         val credentialsStillMatch = try {
-            settings.telegramBotToken() == request.botToken && settings.telegramChatId() == request.chatId
+            val credentials = TelegramCredentials.snapshot(settings)
+            credentials.token == request.botToken && credentials.chatId == request.chatId
         } catch (error: com.bydcollector.collector.security.SecretAccessException) {
             settings.setTelegramConnectionStatus("storage_error", error.originalType)
             false // The HTTP result is already settled; do not lose it to a later key failure.
@@ -532,6 +537,7 @@ class TelegramCoordinator internal constructor(
             }
         }
         runCatching { onConnectionTestSettled(result) }
+        Unit
     }
 
     fun credentialsChanged() {

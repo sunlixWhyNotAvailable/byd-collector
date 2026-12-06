@@ -692,23 +692,75 @@ class CollectorSettings(
     fun telegramChatId(): String = prefs.getString(KEY_TELEGRAM_CHAT_ID, "") ?: ""
 
     fun setTelegramChatId(chatId: String) {
-        prefs.edit().putString(KEY_TELEGRAM_CHAT_ID, chatId.trim())
-            .putLong("telegramCommandCredentialsAt", System.currentTimeMillis() / 1000 * 1000)
-            .putLong("telegramCommandCredentialRevision", telegramCommandCredentialRevision() + 1).apply()
+        check(applyTelegramCredentials(chatId = chatId)) { "Telegram credentials were not persisted" }
     }
 
     fun telegramBotToken(): String = secretStore.read(SECRET_TELEGRAM_BOT_TOKEN).orEmpty()
 
     fun isTelegramBotTokenSet(): Boolean = secretStore.contains(SECRET_TELEGRAM_BOT_TOKEN)
 
-    fun setTelegramBotToken(token: String): Boolean = writeSecret(SECRET_TELEGRAM_BOT_TOKEN, token.trim()).also {
-        if (it) prefs.edit().putLong("telegramCommandCredentialsAt", System.currentTimeMillis() / 1000 * 1000)
-            .putLong("telegramCommandCredentialRevision", telegramCommandCredentialRevision() + 1).apply()
-    }
+    fun setTelegramBotToken(token: String): Boolean = applyTelegramCredentials(token = token)
 
-    fun clearTelegramBotToken(): Boolean = secretStore.clear(SECRET_TELEGRAM_BOT_TOKEN).also {
-        if (it) prefs.edit().putLong("telegramCommandCredentialsAt", System.currentTimeMillis() / 1000 * 1000)
-            .putLong("telegramCommandCredentialRevision", telegramCommandCredentialRevision() + 1).apply()
+    fun clearTelegramBotToken(): Boolean = applyTelegramCredentials(clearToken = true)
+
+    fun applyTelegramCredentials(token: String? = null, chatId: String? = null, clearToken: Boolean = false): Boolean {
+        if (com.bydcollector.collector.BuildConfig.RUNTIME_CLIENT) {
+            val result = com.bydcollector.collector.runtime.RuntimeEndpoint.call(appContext, "telegram.credentials", Bundle().apply {
+                token?.let { putString("token", it) }
+                chatId?.let { putString("chat", it) }
+                putBoolean("clear", clearToken)
+            })
+            result.getString("secretErrorType")?.let { type ->
+                throw com.bydcollector.collector.security.SecretAccessException(SECRET_TELEGRAM_BOT_TOKEN,
+                    "replace", type, result.getString("secretErrorDetail").orEmpty())
+            }
+            com.bydcollector.collector.runtime.RuntimePreferences.refresh(appContext)
+            return result.getBoolean("ok")
+        }
+        return synchronized(com.bydcollector.collector.telegram.TelegramCredentials.lock) {
+            val nextToken = token?.trim()?.takeIf(String::isNotEmpty)
+            val nextChat = chatId?.trim()
+            require(nextToken == null || com.bydcollector.collector.telegram.TelegramCredentials.tokenValid(nextToken)) {
+                "Telegram bot token format is invalid"
+            }
+            require(nextChat.isNullOrEmpty() || com.bydcollector.collector.telegram.TelegramCredentials.chatValid(nextChat)) {
+                "Telegram chat id format is invalid"
+            }
+            val tokenChanged = clearToken || nextToken != null && nextToken != telegramBotToken()
+            val chatChanged = nextChat != null && nextChat != telegramChatId()
+            if (!tokenChanged && !chatChanged) return@synchronized true
+            (appContext as? com.bydcollector.collector.BydCollectorApplication)?.telegramCommandRuntime?.credentialsChanging()
+            val written = try {
+                when {
+                    clearToken -> secretStore.clear(SECRET_TELEGRAM_BOT_TOKEN)
+                    tokenChanged -> writeSecret(SECRET_TELEGRAM_BOT_TOKEN, checkNotNull(nextToken))
+                    else -> true
+                }
+            } catch (error: com.bydcollector.collector.security.SecretAccessException) {
+                try {
+                    setTelegramEnabled(false)
+                    setTelegramConnectionStatus("storage_error", error.originalType)
+                    CollectorServiceController.reconcileTelegram(appContext)
+                } catch (cleanup: Exception) { error.addSuppressed(cleanup) }
+                throw error
+            }
+            if (!written) {
+                recordEvent("telegram_credential_persist_failed", "Telegram credential persistence returned false",
+                    "stage=${if (clearToken) "clear" else "replace"} original_cause=unavailable")
+                setTelegramEnabled(false)
+                setTelegramConnectionStatus("storage_error", "keystore")
+                return@synchronized false
+            }
+            check(prefs.edit().apply {
+                if (chatChanged) putString(KEY_TELEGRAM_CHAT_ID, nextChat)
+                putLong("telegramCommandCredentialsAt", System.currentTimeMillis() / 1000 * 1000)
+                putLong("telegramCommandCredentialRevision", telegramCommandCredentialRevision() + 1)
+                putString("telegramConnectionStatus", "not_tested")
+                remove(KEY_TELEGRAM_CONNECTION_MESSAGE)
+                remove("telegramCommandStatus")
+            }.commit()) { "Telegram credential revision was not persisted" }
+            true
+        }
     }
 
     fun isTelegramSendLocationEnabled(): Boolean = prefs.getBoolean(KEY_TELEGRAM_SEND_LOCATION, false)
