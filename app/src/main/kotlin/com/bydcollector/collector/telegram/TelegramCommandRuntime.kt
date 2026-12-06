@@ -28,25 +28,46 @@ internal class TelegramCommandRuntime(private val context: Context) {
     private var fingerprint: String? = null
     private var generation = 0L
     private var task: Future<*>? = null
-    @Volatile private var connection: HttpURLConnection? = null
+    private var retryWait: TelegramReceiveRetryWait? = null
+    private var connection: ReceiveConnection? = null
+
+    private class ReceiveConnection(val http: HttpURLConnection, val networkRevision: Long) {
+        @Volatile var cancelledForNetworkRecovery = false
+    }
 
     fun reconcile(token: Any, processPending: () -> CompletableFuture<Unit>) = synchronized(lock) {
         val enabled = settings.isTelegramEnabled() && settings.isTelegramCommandsEnabled() && !settings.isUserShutdownRequested()
         val next = "$enabled:${settings.telegramChatId()}:${settings.telegramCommandCredentialRevision()}"
         if (owner === token && fingerprint == next && task?.isDone == false) return@synchronized
         generation++
+        retryWait?.stop()
+        retryWait = null
         cancelConnection()
         task?.cancel(true)
         owner = token
         fingerprint = next
         if (!enabled) { settings.setTelegramCommandStatus(null); return@synchronized }
         val current = generation
-        task = executor.submit { receive(current, processPending) }
+        val wait = TelegramReceiveRetryWait().also { retryWait = it }
+        task = executor.submit { receive(current, wait, processPending) }
+    }
+
+    /** The existing service network observer supplies coalesced edges for this owner only. */
+    fun networkRecovered(token: Any, revision: Long) = synchronized(lock) {
+        if (owner !== token || task?.isDone != false || !current(generation)) return@synchronized
+        val wait = retryWait ?: return@synchronized
+        if (!wait.networkRecovered(revision)) return@synchronized
+        connection?.takeIf { it.networkRevision < revision }?.let {
+            it.cancelledForNetworkRecovery = true
+            cancelConnection()
+        }
     }
 
     fun detach(token: Any) = synchronized(lock) {
         if (owner !== token) return@synchronized
         generation++
+        retryWait?.stop()
+        retryWait = null
         owner = null
         fingerprint = null
         cancelConnection()
@@ -56,6 +77,8 @@ internal class TelegramCommandRuntime(private val context: Context) {
 
     fun close() = synchronized(lock) {
         generation++
+        retryWait?.stop()
+        retryWait = null
         owner = null
         cancelConnection()
         task?.cancel(true)
@@ -66,7 +89,22 @@ internal class TelegramCommandRuntime(private val context: Context) {
     private fun cancelConnection() {
         val previous = connection ?: return
         connection = null
-        cancellation.execute { previous.disconnect() }
+        cancellation.execute {
+            try { previous.http.disconnect() }
+            catch (error: RuntimeException) {
+                val safe = DiagnosticShareSanitizer().sanitizeText(error.diagnosticDetail(
+                    "stage=telegram_receive_disconnect request_revision=${previous.networkRevision}" +
+                        " recovery_cancelled=${previous.cancelledForNetworkRecovery}"))
+                try {
+                    (context.applicationContext as BydCollectorApplication).operationalEventJournal.append(
+                        java.time.Instant.now().toString(), android.os.SystemClock.elapsedRealtime(),
+                        "telegram_commands", "receive_disconnect_error", safe)
+                } catch (logging: Exception) {
+                    error.addSuppressed(logging)
+                    android.util.Log.e("TelegramCommands", safe, logging)
+                }
+            }
+        }
     }
 
     private fun current(expected: Long): Boolean = synchronized(lock) {
@@ -74,7 +112,7 @@ internal class TelegramCommandRuntime(private val context: Context) {
             settings.isTelegramEnabled() && settings.isTelegramCommandsEnabled() && !settings.isUserShutdownRequested()
     }
 
-    private fun receive(expected: Long, processPending: () -> CompletableFuture<Unit>) {
+    private fun receive(expected: Long, wait: TelegramReceiveRetryWait, processPending: () -> CompletableFuture<Unit>) {
         var failures = 0
         var username: String? = null
         while (current(expected)) {
@@ -92,9 +130,9 @@ internal class TelegramCommandRuntime(private val context: Context) {
                     TelegramCommandActivation.firstStart(settings.telegramCommandPeriods())))
                 if (username == null) {
                     store.commands.unblockLocalGates(scope)
-                    val webhook = request(expected, token, "getWebhookInfo", "").getJSONObject("result")
+                    val webhook = request(expected, wait, token, "getWebhookInfo", "").getJSONObject("result")
                     check(webhook.optString("url").isBlank()) { "Telegram commands cannot receive while this bot has a webhook" }
-                    username = request(expected, token, "getMe", "").getJSONObject("result").getString("username")
+                    username = request(expected, wait, token, "getMe", "").getJSONObject("result").getString("username")
                 }
                 try { if (store.commands.pending(scope) != null) processPending().get(5, TimeUnit.SECONDS) } catch (_: TimeoutException) {
                     // The single owner job retains its own completion; never submit a second copy.
@@ -102,7 +140,7 @@ internal class TelegramCommandRuntime(private val context: Context) {
                 if (!current(expected)) return
                 settings.setTelegramCommandStatus("receiving")
                 val offset = store.commands.offset(bot)
-                val response = request(expected, token, "getUpdates",
+                val response = request(expected, wait, token, "getUpdates",
                     "offset=$offset&limit=50&timeout=25&allowed_updates=%5B%22message%22%5D")
                 if (!current(expected)) return
                 val updates = response.getJSONArray("result")
@@ -132,11 +170,14 @@ internal class TelegramCommandRuntime(private val context: Context) {
             } catch (error: Exception) {
                 if (error is InterruptedException || !current(expected)) return
                 failures++
-                val original = error.diagnosticDetail("stage=telegram_command_receive")
+                val transport = error as? TelegramReceiveTransportFailure
+                val failure = transport?.original ?: error
+                val original = failure.diagnosticDetail("stage=telegram_command_receive" +
+                    (transport?.let { " request_revision=${it.networkRevision} recovery_cancelled=${it.cancelledForNetworkRecovery}" } ?: ""))
                 val privateInputRedacted = Regex("(org\\.json\\.JSONException:)[\\s\\S]*?(?=\\n\\s+at |\\n(?:Caused by:|\\s*Suppressed:)|$)")
                     .replace(original) { it.groupValues[1] + " [JSON response input redacted]" }
                 val safe = DiagnosticShareSanitizer().sanitizeText(privateInputRedacted)
-                val delay = (error as? TelegramReceiveFailure)?.retryAfterMs
+                val delay = (failure as? TelegramReceiveFailure)?.retryAfterMs
                     ?.coerceAtLeast(TelegramRetryPolicy().delayForFailure(failures))
                     ?: TelegramRetryPolicy().delayForFailure(failures)
                 synchronized(lock) {
@@ -148,20 +189,32 @@ internal class TelegramCommandRuntime(private val context: Context) {
                         java.time.Instant.now().toString(), android.os.SystemClock.elapsedRealtime(),
                         "telegram_commands", "receive_error", safe)
                 } catch (logging: Exception) {
-                    error.addSuppressed(logging)
+                    failure.addSuppressed(logging)
                     android.util.Log.e("TelegramCommands", safe, logging)
                 }
-                try { Thread.sleep(delay) } catch (_: InterruptedException) { return }
+                try {
+                    if (wait.await(transport?.networkRevision ?: wait.revision(), delay, transport != null) && current(expected)) {
+                        try {
+                            (context.applicationContext as BydCollectorApplication).operationalEventJournal.append(
+                                java.time.Instant.now().toString(), android.os.SystemClock.elapsedRealtime(),
+                                "telegram_commands", "receive_network_wake",
+                                "request_revision=${transport?.networkRevision} network_revision=${wait.revision()} action=retry")
+                        } catch (logging: Exception) {
+                            android.util.Log.e("TelegramCommands", "Receiver network-wake diagnostic failed", logging)
+                        }
+                    }
+                } catch (_: InterruptedException) { return }
             }
         }
     }
 
-    private fun request(expected: Long, token: String, method: String, body: String): JSONObject {
+    private fun request(expected: Long, wait: TelegramReceiveRetryWait, token: String, method: String, body: String): JSONObject {
         val http = URL("https://api.telegram.org/bot$token/$method").openConnection() as HttpURLConnection
-        synchronized(lock) {
+        val active = synchronized(lock) {
             check(current(expected)) { "Telegram command receiver was cancelled" }
-            connection = http
+            ReceiveConnection(http, wait.revision()).also { connection = it }
         }
+        var originalFailure: Throwable? = null
         try {
             http.connectTimeout = 10_000
             http.readTimeout = 40_000
@@ -180,11 +233,25 @@ internal class TelegramCommandRuntime(private val context: Context) {
                 "Telegram $method HTTP=$code API=${json.optInt("error_code")} ${json.optString("description")}",
                 json.optJSONObject("parameters")?.optLong("retry_after")?.times(1000))
             return json
+        } catch (error: Throwable) {
+            originalFailure = error
+            if (error is IOException && error !is TelegramReceiveFailure) throw TelegramReceiveTransportFailure(
+                error, active.networkRevision, active.cancelledForNetworkRecovery)
+            throw error
         } finally {
-            synchronized(lock) { if (connection === http) connection = null }
-            http.disconnect()
+            synchronized(lock) { if (connection === active) connection = null }
+            try { http.disconnect() }
+            catch (cleanup: RuntimeException) {
+                if (originalFailure != null) originalFailure.addSuppressed(cleanup) else throw cleanup
+            }
         }
     }
 }
 
 private class TelegramReceiveFailure(message: String, val retryAfterMs: Long?) : IOException(message)
+
+private class TelegramReceiveTransportFailure(
+    val original: IOException,
+    val networkRevision: Long,
+    val cancelledForNetworkRecovery: Boolean
+) : IOException(original.message, original)

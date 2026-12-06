@@ -5050,6 +5050,10 @@ class CollectorService : Service() {
         if (!running.get() || generation != telegramWorkGeneration.get()) return
         mainHandler.post {
             if (!running.get() || generation != telegramWorkGeneration.get()) return@post
+            if (!maintenanceBlocksRuntimeStart() && settings.isTelegramEnabled() &&
+                settings.isTelegramCommandsEnabled() && !settings.isUserShutdownRequested()) {
+                (applicationContext as BydCollectorApplication).telegramCommandRuntime.networkRecovered(this, revision)
+            }
             enqueueTelegramRecovery(
                 trigger = RECOVERY_NETWORK,
                 generation = generation,

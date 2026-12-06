@@ -2,9 +2,78 @@ package com.bydcollector.collector.telegram
 
 import org.json.JSONObject
 import org.junit.Test
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.test.*
 
 class TelegramCommandsTest {
+    @Test(timeout = 10_000) fun receiveWaitRetainsEarlyEdgesAndWakesAnActualWaitingThread() {
+        val wait = TelegramReceiveRetryWait()
+        val before = wait.revision()
+        assertTrue(wait.networkRecovered(1))
+        assertTrue(wait.await(before, 30 * 60_000L, true))
+        assertFalse(wait.networkRecovered(1))
+        assertFalse(wait.networkRecovered(0))
+        val result = java.util.concurrent.FutureTask<Unit> {
+            assertTrue(wait.await(1, 30 * 60_000L, true))
+        }
+        val thread = Thread(result)
+        try {
+            thread.start()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (thread.state != Thread.State.TIMED_WAITING && !result.isDone && System.nanoTime() < deadline) Thread.yield()
+            assertEquals(Thread.State.TIMED_WAITING, thread.state)
+            assertTrue(wait.networkRecovered(2))
+            result.get(5, TimeUnit.SECONDS)
+            assertEquals(2L, wait.revision())
+        } finally {
+            wait.stop()
+            thread.interrupt()
+            thread.join(5_000)
+        }
+    }
+
+    @Test(timeout = 10_000) fun receiveNetworkEdgesCannotShortenAProtectedDeadline() {
+        val wait = TelegramReceiveRetryWait()
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            assertTrue(wait.networkRecovered(1))
+            val started = System.nanoTime()
+            val result = executor.submit<Boolean> { wait.await(0, 250, false) }
+            assertTrue(wait.networkRecovered(2))
+            assertFalse(result.get(5, TimeUnit.SECONDS))
+            assertTrue(System.nanoTime() - started >= TimeUnit.MILLISECONDS.toNanos(250))
+        } finally {
+            wait.stop()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test(timeout = 10_000) fun stoppedReceiveOwnerCannotBeRevivedByANetworkEdge() {
+        val wait = TelegramReceiveRetryWait()
+        val result = java.util.concurrent.FutureTask<Boolean> {
+            try { wait.await(0, 30 * 60_000L, true); false }
+            catch (_: InterruptedException) { true }
+        }
+        val thread = Thread(result)
+        try {
+            thread.start()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (thread.state != Thread.State.TIMED_WAITING && !result.isDone && System.nanoTime() < deadline) Thread.yield()
+            assertEquals(Thread.State.TIMED_WAITING, thread.state)
+            wait.stop()
+            assertFalse(wait.networkRecovered(1))
+            assertTrue(result.get(5, TimeUnit.SECONDS))
+            val replacement = TelegramReceiveRetryWait()
+            assertEquals(0L, replacement.revision())
+            assertFalse(replacement.await(0, 0, true))
+        } finally {
+            wait.stop()
+            thread.interrupt()
+            thread.join(5_000)
+        }
+    }
+
     @Test fun activationIntervalsExcludeEarlierMessagesAndDisabledGaps() {
         val periods = "[{\"start\":1000,\"end\":2000},{\"start\":3000}]"
         assertFalse(TelegramCommandActivation.allowed(periods, 999))
