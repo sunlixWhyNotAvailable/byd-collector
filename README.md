@@ -24,6 +24,8 @@ BYD Collector shows vehicle status, records telemetry and trips, and can send da
 - [Optional integrations](#optional-integrations)
   - [MQTT, Home Assistant, and InfluxDB](#mqtt-home-assistant-and-influxdb)
   - [Telegram notifications](#telegram-notifications)
+    - [Bot commands](#bot-commands)
+    - [Automatic notifications](#automatic-notifications)
     - [Example: trip summary template](#example-trip-summary-template)
 - [Storage and archives](#storage-and-archives)
   - [Archive confirmation and progress](#archive-confirmation-and-progress)
@@ -31,6 +33,7 @@ BYD Collector shows vehicle status, records telemetry and trips, and can send da
   - [Update hint widget](#update-hint-widget)
 - [Troubleshooting](#troubleshooting)
   - [Report a problem](#report-a-problem)
+- [ADB diagnostics API](#adb-diagnostics-api)
 - [Support the project](#support-the-project)
 - [License](#license)
 
@@ -54,13 +57,12 @@ After the interface is installed, stored data and settings remain accessible wit
 
 The interface supports English and Ukrainian, with dark and light themes.
 
-Screenshots show the Preview interface with demonstration data; values and statuses are illustrative.
+Screenshots show the Preview interface in the dark theme with demonstration data; values and statuses are illustrative. Long pages and dialogs are stitched from scrolling captures, without repeating fixed controls.
 
 <!--
-Approved modal/overlay screenshots captured on 2026-10-02: 12 views per locale,
-dark theme, com.bydcollector.uipreview, demonstration data only. Long dialogs are
-scroll-stitched without repeating fixed controls. Existing tab screenshots are unchanged.
-Installed Preview APK SHA-256: 19CF07802C2122D0BFFBD855D1D6C3FC498E463177172383D2FE109429771A01.
+Screenshots refreshed on 2026-12-06: 22 views per locale, dark theme,
+com.bydcollector.uipreview, demonstration data only. Includes all seven tabs,
+bot commands and the previously documented dialogs/widget. System bars are cropped.
 Update dialogs, background-work prompts, log clearing, donation and HA menus are excluded.
 -->
 
@@ -68,7 +70,7 @@ Update dialogs, background-work prompts, log clearing, donation and HA menus are
 
 Use `Main` for regular collection. Its Start/Stop controls and automatic-start setting are independent of the secondary collector.
 
-- Status cards show battery charge and health, remaining energy, range, odometer, temperatures, charging, and other available readings.
+- Vehicle-state cards on `All data` show battery charge and health, remaining energy, range, average consumption, temperatures, battery power/current/voltage, cell voltages, 12 V voltage, compressor power, and fragrance levels.
 - These cards can update while the vehicle is on even when both collectors are stopped.
 - Collection status shows recent success and errors. Missing or unknown values are not treated as valid zeroes.
 - Telemetry is saved locally. Monitor storage: active history is not automatically deleted.
@@ -169,6 +171,8 @@ Telegram is optional and off by default. It sends text notifications and can ans
 3. Enable the events you want: charging start/progress/full/stop, cable connection changes, low 12 V battery voltage, missing telemetry, or trip summaries.
 4. Adjust delays, thresholds, and message templates if needed. Custom templates are preserved.
 
+#### Bot commands
+
 To request reports, enable Telegram and then `Bot commands`. On the `Bot commands` tab, enable the commands you need. Each command name and message template can be edited; command replies and automatic notifications have separate settings. Commands are off by default.
 
 | Default command | Reply |
@@ -187,6 +191,12 @@ Commands work only in the configured private chat, using the same token and Chat
 Status and battery reports include charging state and power. Charging types are shown as `AC (slow)` or `DC (fast)`; the charging report omits unavailable step, session and forecast sections. Updates preserve edited command names and custom templates; only exact built-in templates follow the updated defaults and app language.
 
 Commands sent while reception is enabled can be processed after connectivity or Collector recovers. Telegram retains unreceived updates for at most 24 hours. Explicitly disabled intervals are excluded; already accepted work is retained. A fully sleeping/offline tablet cannot be awakened by a Telegram command. Use one update receiver per bot; an existing webhook must be handled by its owner, and Collector will not remove it.
+
+When Android reports that the network has returned or changed, Collector resumes command reception without waiting for the remaining network-error retry pause. Telegram-imposed retry delays still apply. If connectivity returns without an Android network notification, reception resumes on the next scheduled retry.
+
+<p align="center"><a href="docs/screenshots/en/telegram-commands.png"><img src="docs/screenshots/en/telegram-commands.png" alt="Telegram bot commands, editable command names and report templates" width="100%"></a></p>
+
+#### Automatic notifications
 
 Trip summaries can be sent after the configured parking delay in `P`. When the vehicle switches off, the app attempts delivery immediately; network availability still determines whether it arrives then. A charging report covers only the part observed while collection was running.
 
@@ -336,6 +346,8 @@ An authorized ADB connection can collect a diagnostic ZIP and separately clear l
 
 The ZIP includes the last 10 closed trips, newest first, with start and end times, discharged, regenerated and net battery energy, covered and uncovered time, and quality flags. Missing readings appear as `null`. These rows contain no coordinates.
 
+It also includes available diagnostic summaries for trip-report boundaries and energy readings, reasons for unavailable energy, pending Telegram work, recovery, and bot-command reception. These summaries are bounded and omit message contents and raw coordinates; telemetry databases are not included. Review the full archive before sharing, as described above.
+
 ```powershell
 adb shell content call --uri content://com.bydcollector.collector.diagnostics --method collect
 ```
@@ -391,7 +403,9 @@ Copy this number and use your bank's card-to-card transfer feature. You do not n
 
 </details>
 
-The same details are available under `Support` beside the app title. Donations are optional; the app never makes a payment automatically.
+**Alternative: PayPal.** In PayPal, choose Send and use `opriva1@gmail.com` as the recipient.
+
+Both methods and the source repository are available under `Project and support` beside the app title. Donations are optional; the app never makes a payment automatically.
 
 ## License
 
