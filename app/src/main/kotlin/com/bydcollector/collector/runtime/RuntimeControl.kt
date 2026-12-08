@@ -31,7 +31,7 @@ internal object RuntimeControl {
         when (op) {
             "accessFlow" -> {
                 val request = requireNotNull(args.getString("request"))
-                require(request in setOf("adb", "overlay", "background"))
+                require(request in setOf("adb", "overlay", "background", "update"))
                 app.startActivity(android.content.Intent(app, RuntimeLauncherActivity::class.java)
                     .putExtra("accessRequest", request)
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))

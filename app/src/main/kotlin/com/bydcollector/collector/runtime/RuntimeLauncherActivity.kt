@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -57,6 +58,10 @@ class RuntimeLauncherActivity : ComponentActivity() {
         event("overlay_returned", "granted=${Settings.canDrawOverlays(this)}")
         (application as BydCollectorApplication).updateRuntime.onPresentationAccessChanged()
         model.complete(Step.OVERLAY)
+    }
+    private val installSourceSettings = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        event("install_source_returned", "granted=${packageManager.canRequestPackageInstalls()}")
+        model.complete(Step.INSTALL_SOURCE)
     }
     private val locationPermission = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
         event("location_result", "granted=${grants.values.any { it }}")
@@ -124,7 +129,7 @@ class RuntimeLauncherActivity : ComponentActivity() {
 
     private fun request(intent: Intent): String =
         if (intent.component?.className == RuntimeLauncherActivity::class.java.name)
-            intent.getStringExtra("accessRequest")?.takeIf { it in setOf("adb", "overlay", "background") } ?: "startup"
+            intent.getStringExtra("accessRequest")?.takeIf { it in setOf("adb", "overlay", "background", "update") } ?: "startup"
         else "startup" // Exported launcher alias cannot inject a manual access request.
 
     private fun launcherLanguage(): UiLanguage =
@@ -156,12 +161,30 @@ class RuntimeLauncherActivity : ComponentActivity() {
                 adbPosted = true
                 handler.postDelayed(adbStart, 600L)
             }
+            Step.INSTALL_SOURCE -> {
+                // APP opens update installers itself; startup asks once, Update asks again while missing.
+                if (packageManager.canRequestPackageInstalls() ||
+                    (flow.request == "startup" && prefs.getBoolean("install_source_setup_consumed", false))) {
+                    model.complete(Step.INSTALL_SOURCE)
+                } else if (flow.begin(resumed, focused)) {
+                    prefs.edit().putBoolean("install_source_setup_consumed", true).apply()
+                    event("install_source_requested", "request=${flow.request}")
+                    try { installSourceSettings.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))) }
+                    catch (error: RuntimeException) { event("install_source_failed", error.toString()); model.complete(Step.INSTALL_SOURCE) }
+                }
+            }
             Step.OVERLAY -> {
-                if (!CollectorSettings(this).isUpdateHintEnabled() || Settings.canDrawOverlays(this) ||
-                    (flow.request == "startup" && prefs.getBoolean("overlay_permission_setup_consumed", false))) {
+                // Android 10+ blocks the background installer without overlay; hints need it everywhere.
+                val overlayNeeded = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
+                    (flow.request != "update" && CollectorSettings(this).isUpdateHintEnabled())
+                // Installer access is a new purpose on Android 10+: ask once even if the hint prompt was consumed.
+                val overlayKey = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) "overlay_installer_setup_consumed"
+                    else "overlay_permission_setup_consumed"
+                if (!overlayNeeded || Settings.canDrawOverlays(this) ||
+                    (flow.request == "startup" && prefs.getBoolean(overlayKey, false))) {
                     model.complete(Step.OVERLAY)
                 } else if (flow.begin(resumed, focused)) {
-                    prefs.edit().putBoolean("overlay_permission_setup_consumed", true).apply()
+                    prefs.edit().putBoolean(overlayKey, true).apply()
                     event("overlay_requested", "request=${flow.request}")
                     try { overlaySettings.launch(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))) }
                     catch (error: RuntimeException) { event("overlay_failed", error.toString()); model.complete(Step.OVERLAY) }

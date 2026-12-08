@@ -114,6 +114,7 @@ internal object RuntimeClient {
         putBoolean("accessPermissions", com.bydcollector.collector.adb.AdbAuthorizationManager.currentSnapshot().permissionsGranted)
         putBoolean("accessAdb", com.bydcollector.collector.adb.AdbAuthorizationManager.currentSnapshot().adbAuthorized)
         putBoolean("overlay", android.provider.Settings.canDrawOverlays(app))
+        putBoolean("installPackages", app.packageManager.canRequestPackageInstalls())
         putBoolean("debugReady", app.isDebugStorageReady())
         putString("telegramStorageError", app.telegramStorageError())
         putString("tripPath", app.getDatabasePath(com.bydcollector.collector.data.trips.TripDatabaseHelper.DATABASE_NAME).absolutePath)

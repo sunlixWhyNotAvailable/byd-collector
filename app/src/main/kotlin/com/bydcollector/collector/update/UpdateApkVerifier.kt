@@ -26,9 +26,7 @@ class UpdateApkVerifier(private val context: Context) {
         val installed = installedInfo() ?: return UpdateApkValidation.fail("installed package info unavailable")
         val archiveDigests = certificateDigests(archive)
         val installedDigests = certificateDigests(installed)
-        if (archiveDigests.isEmpty() || archiveDigests != installedDigests) {
-            return UpdateApkValidation.fail("APK signing certificate mismatch")
-        }
+        signerFailure(Build.VERSION.SDK_INT, archiveDigests, installedDigests)?.let { return UpdateApkValidation.fail(it) }
         return UpdateApkValidation.ok(sha256, identity(archive, archiveDigests))
     }
 
@@ -52,19 +50,30 @@ class UpdateApkVerifier(private val context: Context) {
         return digest.digest().joinToString("") { byte -> String.format(Locale.US, "%02x", byte.toInt() and 0xff) }
     }
 
-    private companion object {
+    internal companion object {
         private const val TAG = "UpdateApkVerifier"
-    }
 
-    @Suppress("DEPRECATION")
-    private fun archiveInfo(file: File): PackageInfo? {
-        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            PackageManager.GET_SIGNING_CERTIFICATES
+        /**
+         * Android 9-10 getPackageArchiveInfo() collects archive certificates only for
+         * GET_SIGNATURES; GET_SIGNING_CERTIFICATES alone leaves signingInfo null there.
+         */
+        @Suppress("DEPRECATION")
+        fun archiveSignatureFlags(sdk: Int): Int = if (sdk >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
         } else {
             PackageManager.GET_SIGNATURES
         }
-        return context.packageManager.getPackageArchiveInfo(file.absolutePath, flags)
+
+        /** Null when signers match; an unreadable archive signer is not reported as a mismatch. */
+        fun signerFailure(sdk: Int, archive: Set<String>, installed: Set<String>): String? = when {
+            archive.isEmpty() -> "APK signer unavailable: sdk=$sdk archive_signers=0 installed=${installed.sorted()}"
+            archive != installed -> "APK signing certificate mismatch: archive=${archive.sorted()} installed=${installed.sorted()}"
+            else -> null
+        }
     }
+
+    private fun archiveInfo(file: File): PackageInfo? =
+        context.packageManager.getPackageArchiveInfo(file.absolutePath, archiveSignatureFlags(Build.VERSION.SDK_INT))
 
     @Suppress("DEPRECATION")
     private fun installedInfo(): PackageInfo? {

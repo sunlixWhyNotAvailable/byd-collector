@@ -118,6 +118,7 @@ class MainActivity : ComponentActivity() {
     private val preparingRuntimeJobs = processPreparingRuntimeJobs
     private val dismissedUpdateJobs = processDismissedUpdateJobs
     private var updateDownloadJobId: String? = null
+    private var lastActiveUpdateJobId: String? = null
     private var lastRuntimeMetadataAt = 0L
     private val runtimeObserver = object : android.database.ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) {
@@ -248,9 +249,19 @@ class MainActivity : ComponentActivity() {
             archiveShare = actionUiState.isPending("jobSubmit:archiveShare") ||
                 active.any { it.getString("kind") == "archiveShare" } || "archiveShare" in pendingKinds
         )
+        val handedOffUpdateId = lastActiveUpdateJobId
+        if (activeUpdateId == null && handedOffUpdateId != null && jobs.none { it.optString("id") == handedOffUpdateId }) {
+            // The owner already opened the installer and acknowledged the job; drop stale progress.
+            lastActiveUpdateJobId = null
+            if (updateDownloadJobId == handedOffUpdateId && updateUiState is UpdateUiState.Downloading) {
+                updateUiState = UpdateUiState.Hidden
+                syncReleaseNotesUi()
+            }
+        }
         active.firstOrNull { it.getString("kind") == "updateDownload" }?.let { job ->
             val id = job.getString("id")
             updateDownloadJobId = id
+            lastActiveUpdateJobId = id
             if (job.optBoolean("dialogDismissed") || id in dismissedUpdateJobs) return@let
             updateUiState = if (job.optBoolean("cancelRequested") || job.optString("status") == "cancelling") {
                 UpdateUiState.Cancelling(RuntimeJobsService.updateInfo(job))
@@ -276,9 +287,7 @@ class MainActivity : ComponentActivity() {
                 }
                 return@forEach
             }
-            if (kind == "updateDownload" && status == "complete" &&
-                (job.optBoolean("dialogDismissed") || id in dismissedUpdateJobs)) return@forEach
-
+            // Close only hides download progress; a verified APK still opens the installer.
             val immutableJobJson = job.toString()
             val success = status == "complete"
             val result = job.optJSONObject("result") ?: JSONObject()
@@ -306,7 +315,7 @@ class MainActivity : ComponentActivity() {
                         if (kind == "updateDownload" && installerClaimAcquired.get()) releaseInstallerClaim(id)
                         return@submitUiOwnerAction
                     }
-                    if (kind == "updateDownload" &&
+                    if (kind == "updateDownload" && (!success || shutdownUiRequested) &&
                         (current.optBoolean("dialogDismissed") || id in dismissedUpdateJobs ||
                             updateUiGeneration != capturedUpdateGeneration)) {
                         if (installerClaimAcquired.get()) releaseInstallerClaim(id)
@@ -2976,6 +2985,17 @@ class MainActivity : ComponentActivity() {
         (applicationContext as BydCollectorApplication).recordUpdateEvent(message, detail)
     }
 
+    /** APP opens the verified installer itself; the user confirms its missing access in system settings. */
+    private fun requestUpdateInstallAccess() {
+        if (!BuildConfig.RUNTIME_CLIENT) return
+        val state = RuntimeClient.state
+        val installAllowed = state.getBoolean("installPackages")
+        val overlayMissing = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q && !state.getBoolean("overlay")
+        if (installAllowed && !overlayMissing) return
+        recordUpdateEvent("update_access_requested", "install_allowed=$installAllowed overlay_missing=$overlayMissing")
+        RuntimeClient.controlAsync("accessFlow", Bundle().apply { putString("request", "update") })
+    }
+
     private fun startUpdateDownload(info: UpdateInfo) {
         if (!BuildConfig.RUNTIME_CLIENT) {
             updateRuntime.onInstallStarted()
@@ -3006,6 +3026,7 @@ class MainActivity : ComponentActivity() {
             }
         }, onSuccess = { id ->
             updateDownloadJobId = id
+            requestUpdateInstallAccess()
             if (updateUiGeneration != requestGeneration) {
                 persistDismissedUpdateJob(id)
                 return@submitUiOwnerAction

@@ -113,6 +113,7 @@ class RuntimeJobsService : Service() {
                             return@execute
                         }
                         cleanupTerminalUpdateArtifacts(this, job.getString("id"))
+                        deliverInstallerFromOwner(this, "download_complete")
                     }
                     val warnings = result.optJSONArray("warnings")
                     if (warnings != null && warnings.length() > 0) {
@@ -650,6 +651,7 @@ class RuntimeJobsService : Service() {
                 })
                 return
             }
+            var released = false
             change(context, id) {
                 if (it.getString("kind") == "updateDownload" && it.getString("status") == "complete" &&
                     it.optBoolean("installerClaimed") && it.optInt("installerClaimedPid", -1) == callerPid) {
@@ -658,9 +660,66 @@ class RuntimeJobsService : Service() {
                     } else if (!it.optBoolean("installerHandoffAcknowledged")) {
                         it.remove("installerClaimed")
                         it.remove("installerClaimedPid")
+                        released = true
                     }
                 }
             }
+            // A UI claim released without a launch (UI hidden/failed) falls back to the owner handoff.
+            if (released && callerPid != android.os.Process.myPid()) deliverInstallerFromOwner(context, "ui_claim_released")
+        }
+
+        /** Android 10+ blocks background activity starts unless the user granted display-over-other-apps. */
+        internal fun ownerInstallerStartAllowed(sdk: Int, overlayGranted: Boolean): Boolean =
+            sdk < android.os.Build.VERSION_CODES.Q || overlayGranted
+
+        internal fun ownerInstallerCandidate(job: JSONObject): Boolean =
+            job.optString("kind") == "updateDownload" && job.optString("status") == "complete" &&
+                !job.optBoolean("cancelRequested") && !job.optBoolean("targetInstalled") &&
+                !job.optBoolean("installerClaimed") && !job.optBoolean("presented")
+
+        /**
+         * HUD-like handoff: APP opens the verified installer itself, independent of UI visibility
+         * and of the dismissed progress dialog. The existing claim fence prevents a second launch.
+         */
+        fun deliverInstallerFromOwner(context: Context, reason: String) {
+            check(!com.bydcollector.collector.BuildConfig.RUNTIME_CLIENT)
+            val app = context.applicationContext as BydCollectorApplication
+            val overlay = android.provider.Settings.canDrawOverlays(app)
+            val sdk = android.os.Build.VERSION.SDK_INT
+            if (CollectorSettings(app).isUserShutdownRequested()) return
+            val id = synchronized(LOCK) { load(app).lastOrNull(::ownerInstallerCandidate)?.getString("id") } ?: return
+            if (!ownerInstallerStartAllowed(sdk, overlay)) {
+                app.recordUpdateEvent("installer_owner_waiting_ui", "reason=$reason job=$id sdk=$sdk overlay=false")
+                return
+            }
+            val claimed = try {
+                prepareResult(app, id)
+            } catch (error: Exception) {
+                app.recordUpdateEvent("installer_owner_prepare_failed",
+                    error.diagnosticDetail("stage=owner_installer_prepare reason=$reason job=$id"))
+                return
+            }
+            if (!claimed) return
+            try {
+                val uri = android.net.Uri.parse(synchronized(LOCK) {
+                    load(app).first { it.getString("id") == id }.getJSONObject("result").getString("uri")
+                })
+                app.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION))
+            } catch (error: Exception) {
+                runCatching { releaseInstallerClaim(app, id) }.exceptionOrNull()?.let(error::addSuppressed)
+                app.recordUpdateEvent("installer_owner_open_failed",
+                    error.diagnosticDetail("stage=owner_installer_open reason=$reason job=$id sdk=$sdk overlay=$overlay"))
+                return
+            }
+            app.recordUpdateEvent("installer_owner_opened", "reason=$reason job=$id sdk=$sdk overlay=$overlay")
+            runCatching { presented(app, id) }.onFailure {
+                app.recordUpdateEvent("installer_owner_ack_failed", it.diagnosticDetail("stage=owner_installer_ack job=$id"))
+            }
+            runCatching { RuntimeControl.call(app, "installLaunched", android.os.Bundle()) }.onFailure {
+                app.recordUpdateEvent("installer_owner_session_failed", it.diagnosticDetail("stage=owner_installer_session job=$id"))
+            }
+            RuntimeEndpoint.changed(app)
         }
 
         fun cancelUpdateDownload(context: Context, id: String, callerPid: Int = android.os.Process.myPid()): String {

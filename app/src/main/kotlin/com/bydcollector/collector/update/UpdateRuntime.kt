@@ -219,6 +219,12 @@ internal class UpdateRuntime(private val app: BydCollectorApplication) {
     }
 
     private fun restartAfterWake(source: String) {
+        if (awaitingInstallerReturn) {
+            // An APP-opened installer may return to another app; a new wake cycle ends that handoff.
+            installing = false
+            awaitingInstallerReturn = false
+            app.recordUpdateEvent("install_session_finished", "source=wake_$source")
+        }
         handler.removeCallbacks(timer)
         app.updateChecks.invalidateAutomatic()
         cancelHintPresentation("wake")
