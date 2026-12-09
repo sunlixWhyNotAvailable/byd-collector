@@ -19,6 +19,7 @@ import java.time.Instant
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class AccessCheckMode {
     NORMAL,
@@ -36,7 +37,7 @@ data class AccessRuntimeSnapshot(
 object AdbAuthorizationManager {
     private val coordinator = AdbPipelineCoordinator()
     private val repairThrottle = AccessRepairThrottle(REPAIR_COOLDOWN_MS)
-    private val automaticPromptAttemptedInProcess = AtomicBoolean(false)
+    private val automaticPrompt = AutomaticRsaPromptOnce()
 
     @Volatile
     private var runtimeSnapshot = AccessRuntimeSnapshot()
@@ -54,13 +55,9 @@ object AdbAuthorizationManager {
         val submitted = coordinator.submit(AccessCheckMode.FORCE, onTerminal = terminal) { lease ->
             try {
                 val client = AdbLocalClient(File(app.filesDir, "adb_keys"), cancellation = lease.cancellation,
-                    eventSink = { category, message, detail -> recordObservation(app, category, "$message ${detail.orEmpty()}") })
-                var result = client.checkAuthorizationReadOnly()
-                if (result.category == "adb_authorization_required" &&
-                    (manual || automaticPromptAttemptedInProcess.compareAndSet(false, true))) {
-                    automaticPromptAttemptedInProcess.set(true)
-                    result = client.requestAuthorization()
-                }
+                    eventSink = { category, message, detail -> recordObservation(app, category, "$message ${detail.orEmpty()}") },
+                    manualPriority = manual)
+                val result = automaticPrompt.startup(client, manual)
                 lease.cancellation.throwIfCancelled()
                 val authorized = result.category == "adb_authorization_connected"
                 recordObservation(app, "startup_authorization", "manual=$manual category=${result.category} ${result.detail.orEmpty()}")
@@ -159,7 +156,7 @@ object AdbAuthorizationManager {
                 )
             }
             if (needsAuthorization) {
-                val client = adbClient(appContext, store, cancellation)
+                val client = adbClient(appContext, store, cancellation, manualPriority = mode == AccessCheckMode.FORCE)
                 adbAuthorized = false
                 val authorization = authorize(store, client, source, mode)
                 cancellation.throwIfCancelled()
@@ -319,22 +316,19 @@ object AdbAuthorizationManager {
             return check
         }
 
-        if (!automaticPromptAttemptedInProcess.compareAndSet(false, true)) {
+        return automaticPrompt.automatic(client) {
+            store.recordEvent(
+                "adb_auto_prompt_once_started",
+                "Sending one automatic RSA public key prompt",
+                "source=$source key=${client.keyFingerprint().take(16)}"
+            )
+        } ?: check.also {
             store.recordEvent(
                 "adb_auto_prompt_skipped",
-                "ADB automatic RSA prompt already attempted in this app process",
+                "ADB automatic RSA prompt already sent or in progress in this app process",
                 "source=$source"
             )
-            return check
         }
-
-        val fingerprint = client.keyFingerprint()
-        store.recordEvent(
-            "adb_auto_prompt_once_started",
-            "Sending one automatic RSA public key prompt",
-            "source=$source key=${fingerprint.take(16)}"
-        )
-        return client.requestAuthorization()
     }
 
     private fun runRepair(
@@ -397,17 +391,54 @@ object AdbAuthorizationManager {
     private fun adbClient(
         appContext: Context,
         store: TelemetryStore?,
-        cancellation: AdbCancellation
+        cancellation: AdbCancellation,
+        manualPriority: Boolean
     ): AdbLocalClient {
         return AdbLocalClient(
             keyDir = File(appContext.filesDir, "adb_keys"),
             eventSink = store?.let { sink -> { category, message, detail -> sink.recordEvent(category, message, detail) } },
-            cancellation = cancellation
+            cancellation = cancellation,
+            manualPriority = manualPriority
         )
     }
 
     private const val HELPER_REBIND_WAIT_MS = 1_000L
     private const val REPAIR_COOLDOWN_MS = 60_000L
+}
+
+/** AUTO_ONCE is spent only when the public-key write begins; failures before it keep the prompt available. */
+internal class AutomaticRsaPromptOnce {
+    private val state = AtomicInteger(AVAILABLE)
+
+    fun startup(client: AdbLocalClient, manual: Boolean): AdbAuthorizationResult {
+        val check = client.checkAuthorizationReadOnly()
+        if (check.category != "adb_authorization_required") return check
+        return if (manual) manualPrompt(client) else automatic(client) ?: check
+    }
+
+    /** Null when this process already sent its automatic prompt or another attempt holds it. */
+    fun automatic(client: AdbLocalClient, onClaimed: () -> Unit = {}): AdbAuthorizationResult? {
+        if (!state.compareAndSet(AVAILABLE, CLAIMED)) return null
+        return try {
+            onClaimed()
+            client.requestAuthorization()
+        } finally {
+            if (client.publicKeySendStarted) state.set(SPENT) else state.compareAndSet(CLAIMED, AVAILABLE)
+        }
+    }
+
+    /** Manual Grant is never gated; a prompt it sends also covers the automatic one. */
+    fun manualPrompt(client: AdbLocalClient): AdbAuthorizationResult = try {
+        client.requestAuthorization()
+    } finally {
+        if (client.publicKeySendStarted) state.set(SPENT)
+    }
+
+    private companion object {
+        const val AVAILABLE = 0
+        const val CLAIMED = 1
+        const val SPENT = 2
+    }
 }
 
 internal class AccessRepairThrottle(private val intervalMs: Long) {

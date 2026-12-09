@@ -29,15 +29,22 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 //implements the small local adb client needed on dilink without depending on an external adb server
 class AdbLocalClient(
     private val keyDir: File,
     private val eventSink: ((category: String, message: String, detail: String?) -> Unit)? = null,
     private val endpoints: List<AdbEndpoint> = LOCAL_ADB_ENDPOINTS,
-    private val cancellation: AdbCancellation = AdbCancellation()
+    private val cancellation: AdbCancellation = AdbCancellation(),
+    /** Manual Grant: admitted before background ADB work that has not started yet. */
+    private val manualPriority: Boolean = false
 ) {
     @Volatile private var lastSessionUse: AdbSessionUse? = null
+
+    /** Set before the public-key write begins: even a failed write may already have shown the RSA prompt. */
+    @Volatile var publicKeySendStarted = false
+        private set
 
     init {
         require(endpoints.all { it.isLoopbackHost() }) {
@@ -75,7 +82,7 @@ class AdbLocalClient(
                 elapsedMs = 0
             )
         } finally {
-            AUTH_LOCK.unlock()
+            AUTH_LOCK.release()
         }
     }
 
@@ -171,7 +178,7 @@ class AdbLocalClient(
                 detail = "no endpoint attempted"
             )
         } finally {
-            AUTH_LOCK.unlock()
+            AUTH_LOCK.release()
         }
     }
 
@@ -283,7 +290,7 @@ class AdbLocalClient(
                 discardSession(use.session)?.let { throw it }
             }
         } finally {
-            AUTH_LOCK.unlock()
+            AUTH_LOCK.release()
         }
     }
 
@@ -416,13 +423,13 @@ class AdbLocalClient(
             }
             throw lastError ?: IllegalStateException("adb_authorization_unavailable: Local ADB daemon is not reachable")
         } finally {
-            AUTH_LOCK.unlock()
+            AUTH_LOCK.release()
         }
     }
 
     private fun tryAcquireAuthLock(timeoutMs: Long = AUTH_LOCK_TIMEOUT_MS): Boolean {
         return try {
-            AUTH_LOCK.tryLock(timeoutMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+            AUTH_LOCK.tryAcquire(timeoutMs, manualPriority)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             throw AdbOperationCancelledException()
@@ -522,6 +529,7 @@ class AdbLocalClient(
                     )
                 }
                 val publicKeyPayload = androidAdbPublicKey(keyPair.public as RSAPublicKey)
+                publicKeySendStarted = true
                 writePacket(output, COMMAND_AUTH, AUTH_RSAPUBLICKEY, 0, publicKeyPayload)
                 publicKeySent = true
                 eventSink?.invoke(
@@ -899,7 +907,7 @@ class AdbLocalClient(
         private const val AUTH_LOCK_TIMEOUT_MS = 70_000L
         private const val SHELL_TIMEOUT_MS = 15_000
         private const val STREAM_CLOSE_JOIN_MS = 1_000L
-        private val AUTH_LOCK = ReentrantLock()
+        private val AUTH_LOCK = AdbAuthGate()
         // Owned by this process, guarded by AUTH_LOCK; no Activity, sink or operation token is retained.
         private var retainedSession: AdbSession? = null
         private var nextUseId = 0L
@@ -911,6 +919,57 @@ class AdbLocalClient(
             0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02,
             0x1a, 0x05, 0x00, 0x04, 0x14
         )
+    }
+}
+
+/**
+ * Process-wide ADB owner. Running work is never interrupted; when it releases, a waiting manual Grant
+ * is admitted before background work, which keeps waiting only within its own unchanged lock budget.
+ */
+internal class AdbAuthGate {
+    // ponytail: priority is per acquisition; one background op may run between two manual-flow ops.
+    private val state = ReentrantLock()
+    private val changed = state.newCondition()
+    private var owner: Thread? = null
+    private var holds = 0
+    private var manualWaiting = 0
+
+    val isHeldByCurrentThread: Boolean
+        get() = state.withLock { owner === Thread.currentThread() }
+
+    fun tryAcquire(timeoutMs: Long, manual: Boolean): Boolean = state.withLock {
+        val current = Thread.currentThread()
+        if (owner === current) {
+            holds++
+            return true
+        }
+        if (Thread.interrupted()) throw InterruptedException()
+        var remaining = TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0L))
+        if (manual) manualWaiting++
+        try {
+            while (owner != null || (!manual && manualWaiting > 0)) {
+                if (remaining <= 0L) return false
+                remaining = changed.awaitNanos(remaining)
+            }
+            owner = current
+            holds = 1
+            true
+        } finally {
+            if (manual) {
+                manualWaiting--
+                changed.signalAll()
+            }
+        }
+    }
+
+    fun release() {
+        state.withLock {
+            check(owner === Thread.currentThread()) { "ADB auth lock is not held by this thread" }
+            if (--holds == 0) {
+                owner = null
+                changed.signalAll()
+            }
+        }
     }
 }
 
