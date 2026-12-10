@@ -282,10 +282,14 @@ class CollectorSettings(
             .commit()
     }
 
-    fun helperReplacementAllowed(): Boolean = !isUserShutdownRequested() && (
-        isPollingEnabled() && !isMainManuallyStopped() ||
+    fun helperReplacementAllowed(): Boolean {
+        if (isUserShutdownRequested()) return false
+        val demand = runtimeDemand()
+        // Independent consumers need the current helper even when neither database records.
+        return demand.business || demand.kpi ||
+            isPollingEnabled() && !isMainManuallyStopped() ||
             isDebugPollingEnabled() && !isDebugManuallyStopped()
-        )
+    }
 
     fun isDebugPollingEnabled(): Boolean = prefs.getBoolean(KEY_DEBUG_POLLING_ENABLED, false)
 

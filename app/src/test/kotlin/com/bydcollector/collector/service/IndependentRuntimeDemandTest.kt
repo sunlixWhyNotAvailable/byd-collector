@@ -3,6 +3,7 @@ package com.bydcollector.collector.service
 import android.app.Application
 import android.content.Context
 import com.bydcollector.collector.data.direct.DirectHelperOwnerMode
+import com.bydcollector.collector.data.remote.DirectTelemetryClient
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -29,21 +30,30 @@ class IndependentRuntimeDemandTest {
             val trips = settings.runtimeDemand()
             assertFalse(trips.main); assertFalse(trips.debug)
             assertTrue(trips.business); assertTrue(trips.kpi)
+            assertTrue(settings.helperReplacementAllowed())
             assertTrue(trips.requiresPersistentOwner)
             assertTrue(RuntimeRecoveryAction.BUSINESS in trips.recoveryActions())
             assertEquals(DirectHelperOwnerMode.APP_GAP_SPOOL, settings.mainHelperOwnerMode())
             settings.setTripHistoryEnabled(false)
             settings.setTelegramEnabled(true)
             assertTrue(CollectorSettings(context).runtimeDemand().business)
+            assertTrue(CollectorSettings(context).helperReplacementAllowed())
             settings.setTelegramEnabled(false)
             assertFalse(CollectorSettings(context).runtimeDemand().business)
             assertTrue(CollectorSettings(context).runtimeDemand().kpi)
+            assertTrue(CollectorSettings(context).helperReplacementAllowed())
             assertTrue(settings.setUserShutdownRequested(true))
             val stopped = CollectorSettings(context).runtimeDemand()
             assertFalse(stopped.any)
             assertFalse(stopped.business)
             assertFalse(stopped.kpi)
+            assertFalse(CollectorSettings(context).helperReplacementAllowed())
             assertTrue(stopped.recoveryActions().isEmpty())
+            // Actual Shutdown rejection occurs before any shell/vehicle call; no helper response is substituted.
+            assertTrue(settings.markHelperReplacementPending())
+            val launcher = DirectTelemetryClient(context)
+            assertEquals("helper_launch_failed", assertNotNull(launcher.ensureHelperReady()).category)
+            assertEquals("helper_launch_backoff", assertNotNull(launcher.ensureHelperReady()).category)
         } finally { preferences.edit().clear().commit() }
     }
 }

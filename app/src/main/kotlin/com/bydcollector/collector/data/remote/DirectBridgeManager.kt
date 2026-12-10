@@ -70,7 +70,7 @@ object DirectBridgeManager {
 
             if (replacementPending || !helperAlive) {
                 if (settings.isUserShutdownRequested() || replacementPending && !settings.helperReplacementAllowed()) {
-                    return DirectBridgeResult(false, "Helper replacement is pending until collection is eligible")
+                    return DirectBridgeResult(false, "Helper replacement is pending until a vehicle-data runtime is eligible")
                 }
                 if (replacementPending && updateTime == null) {
                     return DirectBridgeResult(false, "Installed package update time is unavailable")
@@ -102,7 +102,7 @@ object DirectBridgeManager {
                 }
                 cancellation.throwIfCancelled()
                 if (settings.isUserShutdownRequested() || replacementPending && !settings.helperReplacementAllowed()) {
-                    return DirectBridgeResult(false, "Helper replacement deferred by Shutdown or stopped collection")
+                    return DirectBridgeResult(false, "Helper replacement deferred by Shutdown or inactive vehicle-data runtime")
                 }
             }
 
@@ -153,7 +153,7 @@ object DirectBridgeManager {
                 if (ready) {
                     if (replacementPending) {
                         if (!settings.helperReplacementAllowed()) {
-                            return DirectBridgeResult(false, "Helper replacement interrupted by Shutdown or stopped collection")
+                            return DirectBridgeResult(false, "Helper replacement interrupted by Shutdown or inactive vehicle-data runtime")
                         }
                         val identity = execShell(HelperReplacementShell.snapshotCommand(appContext.applicationInfo.sourceDir), 5_000)
                         if (!identity.ok) return DirectBridgeResult(false, shellDiagnostic("helper_new_owner", identity))
@@ -164,7 +164,7 @@ object DirectBridgeManager {
                         }
                         cancellation.throwIfCancelled()
                         if (!settings.helperReplacementAllowed()) {
-                            return DirectBridgeResult(false, "Helper replacement confirmation cancelled by Shutdown or stopped collection")
+                            return DirectBridgeResult(false, "Helper replacement confirmation cancelled by Shutdown or inactive vehicle-data runtime")
                         }
                         recordLifecycle(appContext, "helper_replacement_ready", "new_owner=$newOwner installed_update_ms=$updateTime")
                         if (!settings.confirmHelperReplacement(updateTime!!)) {

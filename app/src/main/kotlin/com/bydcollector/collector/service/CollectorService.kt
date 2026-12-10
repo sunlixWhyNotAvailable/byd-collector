@@ -1104,16 +1104,18 @@ class CollectorService : Service() {
         val queueStatus = CallbackQueueStatusTracker()
         val helper = DirectVehicleHelperClient()
         val drain = callbackDrain(helper, stream, queueStatus)
+        // Keep the launch cooldown across retries and worker restarts for this intake.
+        val businessLauncher = if (stream == CollectorHelperProtocol.STREAM_BUSINESS)
+            DirectTelemetryClient(applicationContext, helper = helper,
+                expectedOwnerMode = DirectHelperOwnerMode.APP_GAP_SPOOL,
+                ensureStreamReady = { DirectStreamController.ensureReady(stream) }) else null
         var retainedOwnerChecked = false
         return CallbackIntakeWorker(
             threadName = "byd-callback-intake-$stream",
             ready = {
                 try {
-                    if (stream == CollectorHelperProtocol.STREAM_BUSINESS && DirectStreamController.credentials(stream) == null) {
-                        val launcher = DirectTelemetryClient(applicationContext, helper = helper,
-                            expectedOwnerMode = DirectHelperOwnerMode.APP_GAP_SPOOL,
-                            ensureStreamReady = { DirectStreamController.ensureReady(stream) })
-                        launcher.ensureHelperReady()?.let { error("${it.category}: ${it.message}") }
+                    if (businessLauncher != null && DirectStreamController.credentials(stream) == null) {
+                        businessLauncher.ensureHelperReady()?.let { error("${it.category}: ${it.message}") }
                         transferLegacyBusinessTail()
                         DirectStreamController.ensureConsumerReady(stream, businessConsumerOwner) {
                             running.get() && settings.runtimeDemand().business
@@ -2349,8 +2351,9 @@ class CollectorService : Service() {
             ensureForegroundForChannel("Vehicle information active")
             tripRuntime.resume()
             if (!businessNormalizer.isRunning()) check(businessNormalizer.start()) { "Business normalizer is stopping" }
-            if (businessLegacyReady && DirectStreamController.credentials(CollectorHelperProtocol.STREAM_BUSINESS) != null &&
-                !businessWorker.isRunning()) check(businessWorker.start()) { "Business consumer is stopping" }
+            // Saved inputs can drain offline; only the retired producer's ordering barrier gates them.
+            if (businessLegacyReady && !businessWorker.isRunning())
+                check(businessWorker.start()) { "Business consumer is stopping" }
             if (!businessIntake.isRunning()) check(businessIntake.start()) { "Business intake is stopping" }
         } else {
             businessIntake.stopAndJoin(0L)
