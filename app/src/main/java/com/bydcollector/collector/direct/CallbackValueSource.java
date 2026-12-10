@@ -49,7 +49,7 @@ public final class CallbackValueSource {
         boolean hasSourceEpoch, long eventSequence, int device, int fid, int nativeType, int rawBits,
         long receivedWallMs, long receivedElapsedMs, Long sourceWallMs, String quality) {
         if (!validText(bootId, 256) || !validText(helperGeneration, 256) || !validText(quality, 128) ||
-            (stream != 1 && stream != 2) || epoch < 0 || sourceEpoch < 0 || eventSequence < 0 ||
+            !CollectorHelperProtocol.isCallbackStream(stream) || epoch < 0 || sourceEpoch < 0 || eventSequence < 0 ||
             (nativeType != TelemetryCallbackBatch.TYPE_INT && nativeType != TelemetryCallbackBatch.TYPE_FLOAT) ||
             receivedWallMs < 0 || receivedElapsedMs < 0 || (sourceWallMs != null && sourceWallMs < 0)) {
             throw new IllegalArgumentException("invalid callback value source");

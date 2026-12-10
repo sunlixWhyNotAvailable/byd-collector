@@ -43,6 +43,14 @@ public final class CallbackSpool implements AutoCloseable {
         return open(new File(TelemetryWorkerSpool.SPOOL_DIRECTORY_PATH), TelemetryWorkerSpool.MAX_SPOOL_BYTES, LOSS_RESERVE_BYTES);
     }
 
+    public static CallbackSpool openBusiness() {
+        return open(new File("/data/local/tmp/bydcollector_business_spool"), TelemetryWorkerSpool.MAX_SPOOL_BYTES, LOSS_RESERVE_BYTES);
+    }
+
+    CallbackSpool openSibling(String name) {
+        return open(new File(directory.getParentFile(), name), maxBytes, LOSS_RESERVE_BYTES);
+    }
+
     public static CallbackSpool openSecondary() {
         return open(new File(SecondaryTelemetrySpool.SPOOL_DIRECTORY_PATH), SecondaryTelemetrySpool.MAX_SPOOL_BYTES, 2L * LOSS_RESERVE_BYTES);
     }

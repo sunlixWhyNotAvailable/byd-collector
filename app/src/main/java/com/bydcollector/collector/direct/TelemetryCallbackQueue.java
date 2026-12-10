@@ -27,7 +27,7 @@ public final class TelemetryCallbackQueue {
     }
 
     public TelemetryCallbackQueue(int stream, String bootId, String helperGeneration, long sourceEpoch) {
-        if (stream != CollectorHelperProtocol.STREAM_MAIN && stream != CollectorHelperProtocol.STREAM_SECONDARY) {
+        if (!CollectorHelperProtocol.isCallbackStream(stream)) {
             throw new IllegalArgumentException("invalid callback stream");
         }
         if (bootId == null || bootId.isEmpty() || helperGeneration == null || helperGeneration.isEmpty() || sourceEpoch < 0L) {

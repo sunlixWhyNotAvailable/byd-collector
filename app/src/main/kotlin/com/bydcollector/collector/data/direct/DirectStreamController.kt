@@ -14,6 +14,7 @@ data class DirectStreamControlResult(
     val controllerToken: Long = 0,
     val mainEpoch: Long = 0,
     val secondaryEpoch: Long = 0,
+    val businessEpoch: Long = 0,
     val leaseExpiresElapsedMs: Long = 0,
     val error: String? = null,
     val cause: Throwable? = null
@@ -42,24 +43,24 @@ internal class AppStreamController(
     private val nonce = UUID.randomUUID().toString()
     private val stateLock = Any()
     private val claimLock = ReentrantLock()
-    private val streamLocks = arrayOf(ReentrantLock(), ReentrantLock())
+    private val streamLocks = arrayOf(ReentrantLock(), ReentrantLock(), ReentrantLock())
     private var wantedMask = 0
     private var consumerMask = 0
     private var autonomyMask = 0
     private var appliedMask = -1
     private var appliedAutonomyMask = -1
     private var token = 0L
-    private val epochs = longArrayOf(0, 0)
-    private val readinessGeneration = longArrayOf(0L, 0L)
-    private val consumerOwners = arrayOfNulls<Any>(2)
-    private val defaultOwners = arrayOf(Any(), Any())
-    private val leaseExpiry = longArrayOf(0L, 0L)
+    private val epochs = longArrayOf(0, 0, 0)
+    private val readinessGeneration = longArrayOf(0L, 0L, 0L)
+    private val consumerOwners = arrayOfNulls<Any>(3)
+    private val defaultOwners = arrayOf(Any(), Any(), Any())
+    private val leaseExpiry = longArrayOf(0L, 0L, 0L)
     private var validLeaseMask = 0
     private var claimRequired = true
     private var controlGeneration = 0L
     private var scheduler: ScheduledExecutorService? = null
     private var appReleased = false
-    private val renewalFailed = booleanArrayOf(false, false)
+    private val renewalFailed = booleanArrayOf(false, false, false)
     @Volatile private var diagnostic: ((String, String) -> Unit)? = null
 
     fun setDiagnostic(callback: ((String, String) -> Unit)?) { diagnostic = callback }
@@ -79,18 +80,19 @@ internal class AppStreamController(
         main: Boolean,
         secondary: Boolean,
         mainAutonomous: Boolean = false,
-        secondaryAutonomous: Boolean = false
+        secondaryAutonomous: Boolean = false,
+        business: Boolean = false
     ) {
         synchronized(stateLock) {
-            val nextMask = (if (main) P.STREAM_MAIN else 0) or (if (secondary) P.STREAM_SECONDARY else 0)
+            val nextMask = (if (main) P.STREAM_MAIN else 0) or (if (secondary) P.STREAM_SECONDARY else 0) or (if (business) P.STREAM_BUSINESS else 0)
             val nextAutonomyMask =
                 (if (main && mainAutonomous) P.STREAM_MAIN else 0) or
-                (if (secondary && secondaryAutonomous) P.STREAM_SECONDARY else 0)
+                (if (secondary && secondaryAutonomous) P.STREAM_SECONDARY else 0) or (if (business) P.STREAM_BUSINESS else 0)
             wantedMask = nextMask
             autonomyMask = nextAutonomyMask
             consumerMask = consumerMask and nextMask
             validLeaseMask = validLeaseMask and nextMask
-            for (stream in listOf(P.STREAM_MAIN, P.STREAM_SECONDARY)) {
+            for (stream in P.CALLBACK_STREAMS.toList()) {
                 if (nextMask and stream == 0) {
                     consumerOwners[index(stream)] = null
                     readinessGeneration[index(stream)]++
@@ -122,6 +124,7 @@ internal class AppStreamController(
                 // A recovered helper may restart epochs, even if its numeric token repeats.
                 epochs[0] = result.mainEpoch
                 epochs[1] = result.secondaryEpoch
+                epochs[2] = result.businessEpoch
                 claimRequired = false
                 // An idempotent CLAIM need not apply new intent; explicitly reconcile both policies.
                 appliedMask = wantedMask.inv()
@@ -132,7 +135,8 @@ internal class AppStreamController(
         return when (stream) {
             P.STREAM_MAIN -> reconcilePolicy(P.STREAM_MAIN)
             P.STREAM_SECONDARY -> reconcilePolicy(P.STREAM_SECONDARY)
-            else -> reconcilePolicy(P.STREAM_MAIN) && reconcilePolicy(P.STREAM_SECONDARY)
+            P.STREAM_BUSINESS -> reconcilePolicy(P.STREAM_BUSINESS)
+            else -> P.CALLBACK_STREAMS.all { reconcilePolicy(it) }
         }
     }
 
@@ -236,6 +240,11 @@ internal class AppStreamController(
 
     fun credentials(stream: Int): DirectStreamCredentials? = synchronized(stateLock) {
         credentialsLocked(stream)
+    }
+
+    fun retiredCredentials(stream: Int): DirectStreamCredentials? = synchronized(stateLock) {
+        if (appReleased || claimRequired || token <= 0 || wantedMask and stream != 0) null
+        else DirectStreamCredentials(token, epochs[index(stream)], controlGeneration)
     }
 
     /** Ordinary service death relinquishes the APP lease, not the user's desired collection. */
@@ -348,6 +357,7 @@ internal class AppStreamController(
     private fun acceptEpochs(result: DirectStreamControlResult) {
         epochs[0] = maxOf(epochs[0], result.mainEpoch)
         epochs[1] = maxOf(epochs[1], result.secondaryEpoch)
+        epochs[2] = maxOf(epochs[2], result.businessEpoch)
     }
 
     private fun acceptControlReply(request: DirectStreamCredentials, result: DirectStreamControlResult): Boolean {
@@ -409,10 +419,10 @@ internal class AppStreamController(
 
     private fun startHeartbeatLocked() {
         if (appReleased || consumerMask == 0 || scheduler != null) return
-        scheduler = Executors.newScheduledThreadPool(2) { task ->
+        scheduler = Executors.newScheduledThreadPool(3) { task ->
             Thread(task, "byd-stream-lease").apply { isDaemon = true }
         }.also { executor ->
-            listOf(P.STREAM_MAIN, P.STREAM_SECONDARY).forEach { stream ->
+            P.CALLBACK_STREAMS.toList().forEach { stream ->
                 // A blocked secondary Binder operation must not starve Main's heartbeat.
                 executor.scheduleWithFixedDelay({ renewOnce(stream) }, 500, 500, TimeUnit.MILLISECONDS)
             }
@@ -454,6 +464,7 @@ internal class AppStreamController(
     private fun index(stream: Int): Int = when (stream) {
         P.STREAM_MAIN -> 0
         P.STREAM_SECONDARY -> 1
+        P.STREAM_BUSINESS -> 2
         else -> throw IllegalArgumentException("invalid collection stream: $stream")
     }
 }
@@ -465,14 +476,16 @@ object DirectStreamController {
         main: Boolean,
         secondary: Boolean,
         mainAutonomous: Boolean = false,
-        secondaryAutonomous: Boolean = false
-    ) = controller.configureDesired(main, secondary, mainAutonomous, secondaryAutonomous)
+        secondaryAutonomous: Boolean = false,
+        business: Boolean = false
+    ) = controller.configureDesired(main, secondary, mainAutonomous, secondaryAutonomous, business)
     fun ensureReady(stream: Int = 0): Boolean = controller.observeReadiness { controller.ensureReady(stream) }
     fun setDesired(stream: Int, enabled: Boolean): Boolean = controller.setDesired(stream, enabled)
     fun setDesiredLocally(stream: Int, enabled: Boolean) = controller.setDesiredLocally(stream, enabled)
     fun pauseAndFence(stream: Int): Boolean = controller.observeControl { controller.pauseAndFence(stream) }
     fun resume(stream: Int): Boolean = controller.observeControl { controller.resume(stream) }
     fun credentials(stream: Int): DirectStreamCredentials? = controller.credentials(stream)
+    fun retiredCredentials(stream: Int): DirectStreamCredentials? = controller.retiredCredentials(stream)
     fun setConsumerReady(stream: Int, ready: Boolean, isCurrent: () -> Boolean = { true }): Boolean =
         controller.observeControl { controller.setConsumerReady(stream, ready, isCurrent) }
     fun releaseApp() = controller.releaseApp()

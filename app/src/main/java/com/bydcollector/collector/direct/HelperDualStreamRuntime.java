@@ -50,6 +50,8 @@ final class HelperDualStreamRuntime implements AutoCloseable {
     private volatile boolean callbackWorkersStopped;
     private boolean wakeAutonomous;
     private boolean mainInFlight;
+    private boolean businessSeedInFlight;
+    private volatile long businessNextAt;
     private boolean secondaryInFlight;
     private boolean mainPersisting;
     private boolean secondaryPersisting;
@@ -343,14 +345,15 @@ final class HelperDualStreamRuntime implements AutoCloseable {
 
     boolean replayAllowed(int stream) {
         long now = SystemClock.elapsedRealtime();
-        return ownerStopDrainAllowed
+        return ownerStopDrainAllowed || !state.streamView(stream, SystemClock.elapsedRealtime()).desired
             ? state.replayAllowedDuringShutdown(stream)
             : state.replayAllowed(stream, now);
     }
 
     int authorizeCallbackTransport(long token, int stream, long epoch) {
+        if (!CollectorHelperProtocol.isCallbackStream(stream)) return CollectorHelperProtocol.STATUS_INVALID_REQUEST;
         long now = SystemClock.elapsedRealtime();
-        return ownerStopDrainAllowed
+        return ownerStopDrainAllowed || !state.streamView(stream, now).desired
             ? state.authorizeReplayDuringShutdown(token, stream, epoch, now)
             : state.authorizeReplay(token, stream, epoch, now);
     }
@@ -384,7 +387,7 @@ final class HelperDualStreamRuntime implements AutoCloseable {
 
     boolean barrierPending(int stream) {
         synchronized (monitor) {
-            return stream == CollectorHelperProtocol.STREAM_MAIN
+            return stream == CollectorHelperProtocol.STREAM_BUSINESS ? businessSeedInFlight : stream == CollectorHelperProtocol.STREAM_MAIN
                 ? mainInFlight || mainPersisting
                 : secondaryInFlight || secondaryPersisting;
         }
@@ -401,11 +404,37 @@ final class HelperDualStreamRuntime implements AutoCloseable {
         boolean mainFallback = mainSpool != null && state.fallbackAllowed(CollectorHelperProtocol.STREAM_MAIN, now);
         boolean secondaryFallback = secondarySpool != null &&
             state.fallbackAllowed(CollectorHelperProtocol.STREAM_SECONDARY, now);
-        maintainWakeLock(mainFallback || secondaryFallback);
+        maintainWakeLock(mainFallback || secondaryFallback || state.fallbackAllowed(CollectorHelperProtocol.STREAM_BUSINESS, now));
         if (mainFallback && now >= mainNextAt) submitFallback(CollectorHelperProtocol.STREAM_MAIN, now);
         if (secondaryFallback && now >= secondaryNextAt) submitFallback(CollectorHelperProtocol.STREAM_SECONDARY, now);
         submitKpiSeeds();
+        submitBusinessSeeds(now);
         ownerHandler.postDelayed(tick, TICK_MS);
+    }
+
+    private void submitBusinessSeeds(long now) {
+        if (!state.callbackCaptureAllowed(CollectorHelperProtocol.STREAM_BUSINESS, now) || now < businessNextAt) return;
+        synchronized (monitor) {
+            if (closed || businessSeedInFlight) return;
+            businessSeedInFlight = true;
+        }
+        try {
+            orchestration.execute(() -> {
+                try {
+                    vendor.call(true, () -> callbacks.readBusinessSeeds(rows ->
+                        runMeasuredRead(CollectorHelperProtocol.STREAM_BUSINESS, rows)));
+                    businessNextAt = saturatedAdd(SystemClock.elapsedRealtime(), callbacks.businessSeedDelay());
+                } catch (Throwable error) {
+                    businessNextAt = saturatedAdd(SystemClock.elapsedRealtime(), 1_000L);
+                    noteError(com.bydcollector.collector.util.OperationalEventDispatcherKt.diagnosticDetail(error, "Business initial/recovery GET"));
+                } finally {
+                    synchronized (monitor) { businessSeedInFlight = false; monitor.notifyAll(); }
+                }
+            });
+        } catch (RejectedExecutionException error) {
+            synchronized (monitor) { businessSeedInFlight = false; }
+            noteError(com.bydcollector.collector.util.OperationalEventDispatcherKt.diagnosticDetail(error, "Business seed scheduling"));
+        }
     }
 
     private void submitKpiSeeds() {
@@ -599,7 +628,7 @@ final class HelperDualStreamRuntime implements AutoCloseable {
                 int access = state.authorizeLive(token, stream, epoch, now);
                 if (access == CollectorHelperProtocol.STATUS_LEASE_EXPIRED ||
                     access == CollectorHelperProtocol.STATUS_STALE_TOKEN) return false;
-                boolean busy = stream == CollectorHelperProtocol.STREAM_MAIN
+                boolean busy = stream == CollectorHelperProtocol.STREAM_BUSINESS ? businessSeedInFlight : stream == CollectorHelperProtocol.STREAM_MAIN
                     ? mainInFlight || mainPersisting : secondaryInFlight || secondaryPersisting;
                 busy = busy || callbacks.busy(stream);
                 if (!busy && !vendor.hasQueued(stream == CollectorHelperProtocol.STREAM_MAIN)) return true;
@@ -622,7 +651,7 @@ final class HelperDualStreamRuntime implements AutoCloseable {
     private void refreshCallbackPlan() {
         synchronized (callbackPlanLock) {
             HelperStreamRuntimeState.StreamView[] views = state.streamViews(SystemClock.elapsedRealtime());
-            callbacks.updatePlan(views[0], views[1]);
+            callbacks.updatePlan(views[0], views[1], views[2]);
         }
     }
 

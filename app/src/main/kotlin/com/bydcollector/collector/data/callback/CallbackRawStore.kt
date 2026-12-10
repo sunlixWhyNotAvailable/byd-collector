@@ -77,6 +77,7 @@ data class StoredSourceBoundary(
 class CallbackRawStore(
     private val database: () -> SQLiteDatabase,
     private val nowMs: () -> Long = System::currentTimeMillis,
+    private val primaryStream: Int = MAIN_STREAM,
     private val onMainBatchInserted: (
         SQLiteDatabase, Long, TelemetryCallbackBatch, List<Long>, List<Long>, CallbackDelivery
     ) -> Unit = { _, _, _, _, _, _ -> }
@@ -109,7 +110,7 @@ class CallbackRawStore(
                 val batchId = insertBatch(db, batch, digest, delivery)
                 val eventIds = batch.events.map { event -> insertEvent(db, batchId, batch, event) }
                 val boundaryIds = batch.boundaries.map { boundary -> insertBoundary(db, batchId, batch, boundary) }
-                if (batch.stream == MAIN_STREAM) onMainBatchInserted(db, batchId, batch, eventIds, boundaryIds, delivery)
+                if (batch.stream == primaryStream || (primaryStream == 4 && batch.stream == 1)) onMainBatchInserted(db, batchId, batch, eventIds, boundaryIds, delivery)
                 result = CallbackImportResult.Committed(batchId, batch.events.size, duplicate = false,
                     boundaryCount = batch.boundaries.size)
             }
@@ -140,12 +141,12 @@ class CallbackRawStore(
             FROM raw_callback_events e
             JOIN raw_callback_batches b ON b.id = e.batch_id
             LEFT JOIN raw_callback_normalization_receipts r ON r.event_id = e.id
-            WHERE r.event_id IS NULL AND e.stream = ? AND e.id > ? AND e.id <= ?
+            WHERE r.event_id IS NULL AND e.stream IN (1, ?) AND e.id > ? AND e.id <= ?
             ORDER BY e.id
             LIMIT ?
             """.trimIndent(),
             arrayOf(
-                MAIN_STREAM.toString(), normalizationScanFloor.toString(),
+                primaryStream.toString(), normalizationScanFloor.toString(),
                 capturedMainFence.toString(), limit.toString()
             )
         ).use { cursor ->
@@ -182,8 +183,8 @@ class CallbackRawStore(
     }
 
     private fun maxMainEventId(db: SQLiteDatabase): Long = db.rawQuery(
-        "SELECT COALESCE(MAX(id), 0) FROM raw_callback_events WHERE stream = ?",
-        arrayOf(MAIN_STREAM.toString())
+        "SELECT COALESCE(MAX(id), 0) FROM raw_callback_events WHERE stream IN (1, ?)",
+        arrayOf(primaryStream.toString())
     ).use { cursor -> if (cursor.moveToFirst()) cursor.getLong(0) else 0L }
 
     fun isNormalizedInTransaction(db: SQLiteDatabase, eventId: Long): Boolean {
@@ -200,7 +201,7 @@ class CallbackRawStore(
             "SELECT stream FROM raw_callback_events WHERE id = ? LIMIT 1",
             arrayOf(eventId.toString())
         ).use { cursor -> if (cursor.moveToFirst()) cursor.getInt(0) else null }
-        require(stream == MAIN_STREAM) { "callback normalization requires an existing Main event" }
+        require(stream == primaryStream || (primaryStream == 4 && stream == 1)) { "callback normalization requires an existing Main event" }
     }
 
     fun markNormalizedInTransaction(db: SQLiteDatabase, eventId: Long) {
@@ -337,7 +338,7 @@ class CallbackRawStore(
         batch: TelemetryCallbackBatch,
         boundary: TelemetryCallbackBatch.SourceBoundary
     ): SeedValidation = when (boundary.seedKind) {
-        "callback" -> {
+        "callback", "get_event" -> {
             val sequence = checkNotNull(boundary.seedRecordSequence)
             val event = batch.events.firstOrNull { it.sequence == sequence }
                 ?: findCallbackSeed(db, batch, sequence)

@@ -32,7 +32,10 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
 //wraps the helper binder so autoservice calls stay behind one read-only app-facing interface
-class DirectVehicleHelperClient : DirectVehicleHelper {
+class DirectVehicleHelperClient(private val retiredCallbackReplay: Boolean = false) : DirectVehicleHelper {
+    private fun callbackCredentials(stream: Int): DirectStreamCredentials? =
+        if (retiredCallbackReplay) DirectStreamController.retiredCredentials(stream)
+        else DirectStreamController.credentials(stream)
     private val lock = Any()
     private val kpiLock = Any()
 
@@ -636,8 +639,8 @@ class DirectVehicleHelperClient : DirectVehicleHelper {
                 return@synchronized DirectStreamControlResult(STATUS_TRANSACT_FALSE, error = "stream control transact returned false")
             }
             require(reply.dataSize() <= CollectorHelperProtocol.STREAM_CONTROL_MAX_REPLY_BYTES) { "oversize stream control reply" }
-            val result = DirectStreamControlResult(reply.readInt(), reply.readLong(), reply.readLong(), reply.readLong(), reply.readLong(), reply.readString())
-            require(reply.dataAvail() == 0 && result.controllerToken >= 0 && result.mainEpoch >= 0 && result.secondaryEpoch >= 0 &&
+            val result = DirectStreamControlResult(reply.readInt(), reply.readLong(), reply.readLong(), reply.readLong(), reply.readLong(), reply.readLong(), reply.readString())
+            require(reply.dataAvail() == 0 && result.controllerToken >= 0 && result.mainEpoch >= 0 && result.secondaryEpoch >= 0 && result.businessEpoch >= 0 &&
                 result.leaseExpiresElapsedMs >= 0 && (result.error?.length ?: 0) <= CollectorHelperProtocol.STREAM_CONTROL_MAX_ERROR_CHARS
             ) { "invalid stream control reply" }
             result
@@ -713,7 +716,7 @@ class DirectVehicleHelperClient : DirectVehicleHelper {
         onConfirmedDeath: (DirectCallbackSourceLoss) -> Unit = {}
     ): AutoCloseable = synchronized(lock) {
         callbackLossObserver = onConfirmedDeath
-        val owner = checkNotNull(DirectStreamController.credentials(stream)) { "Callback stream is not claimed" }
+        val owner = checkNotNull(callbackCredentials(stream)) { "Callback stream is not claimed" }
         val binder = checkNotNull(ensureBinder()) { "helper binder unavailable" }
         val pending = java.util.concurrent.atomic.AtomicBoolean(true)
         fun wake() { pending.set(false); onReady() }
@@ -787,7 +790,7 @@ class DirectVehicleHelperClient : DirectVehicleHelper {
     }
 
     fun callbackSpoolStatus(stream: Int): CallbackSpoolStatus {
-        val owner = DirectStreamController.credentials(stream)
+        val owner = callbackCredentials(stream)
             ?: return CallbackSpoolStatus(CollectorHelperProtocol.STATUS_STALE_TOKEN, error = "Callback stream is not claimed")
         val request = synchronized(callbackStatusRequests) {
             callbackStatusRequests[stream]?.takeUnless { it.task.isDone } ?: run {
@@ -815,7 +818,7 @@ class DirectVehicleHelperClient : DirectVehicleHelper {
                 throw TimeoutException("Callback status reply arrived after its deadline")
             if (request.timeout != null) return CallbackSpoolStatus(STATUS_CALLBACK_STATUS_TIMEOUT,
                 error = request.timeout!!.diagnosticDetail("callback status stream=$stream; expired reply discarded"))
-            if (DirectStreamController.credentials(stream) != owner)
+            if (callbackCredentials(stream) != owner)
                 return CallbackSpoolStatus(CollectorHelperProtocol.STATUS_STALE_TOKEN,
                     error = "Callback stream owner changed while reading status; reply discarded")
             return result
@@ -872,11 +875,11 @@ class DirectVehicleHelperClient : DirectVehicleHelper {
         limit: Int = CallbackSpool.MAX_SLICE_BYTES
     ): CallbackSpoolPage {
         fun failure(status: Int, error: String) = CallbackSpoolPage(status, error = error)
-        if (stream !in CollectorHelperProtocol.STREAM_MAIN..CollectorHelperProtocol.STREAM_SECONDARY ||
+        if (!CollectorHelperProtocol.isCallbackStream(stream) ||
             offset < 0 || limit !in 1..CallbackSpool.MAX_SLICE_BYTES || (descriptor == null && offset != 0L) ||
             (descriptor != null && descriptor.stream != stream)) return failure(STATUS_CLIENT_ERROR, "invalid callback page request")
         return synchronized(lock) {
-            val owner = DirectStreamController.credentials(stream)
+            val owner = callbackCredentials(stream)
                 ?: return@synchronized failure(CollectorHelperProtocol.STATUS_STALE_TOKEN, "Callback stream is not claimed")
             val binder = ensureBinder() ?: return@synchronized failure(STATUS_NO_BINDER, "helper binder unavailable")
             val data = Parcel.obtain(); val reply = Parcel.obtain()
@@ -964,7 +967,7 @@ class DirectVehicleHelperClient : DirectVehicleHelper {
         transaction: Int, stream: Int, descriptor: CallbackSpool.Descriptor, reason: String?
     ): CallbackSpoolActionResult = synchronized(lock) {
         if (descriptor.stream != stream) return@synchronized CallbackSpoolActionResult(STATUS_CLIENT_ERROR, error = "callback stream mismatch")
-        val owner = DirectStreamController.credentials(stream)
+        val owner = callbackCredentials(stream)
             ?: return@synchronized CallbackSpoolActionResult(CollectorHelperProtocol.STATUS_STALE_TOKEN, error = "Callback stream is not claimed")
         val binder = ensureBinder()
             ?: return@synchronized CallbackSpoolActionResult(STATUS_NO_BINDER, error = "helper binder unavailable")

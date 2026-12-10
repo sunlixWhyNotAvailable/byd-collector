@@ -285,6 +285,7 @@ object DiagnosticLogRecorder {
                 val wakeDiscoveryStatus = writeWakeDiscoverySnapshot(appContext, snapshotDir)
                 val telemetryHelperStatus = writeTelemetryHelperSnapshot(appContext, snapshotDir)
                 val tripsTelegramStatus = writeTripsTelegramEvidence(appContext, snapshotDir)
+                val businessStatus = writeBusinessRuntimeEvidence(appContext, snapshotDir)
                 val influxStatus = writeInfluxEvidence(appContext, snapshotDir)
                 File(snapshotDir, "diagnostic_info.txt").writeText(
                     buildString {
@@ -301,6 +302,7 @@ object DiagnosticLogRecorder {
                         appendLine("wake_discovery=$wakeDiscoveryStatus")
                         appendLine("telemetry_helper=$telemetryHelperStatus")
                         appendLine("trips_telegram_evidence=$tripsTelegramStatus")
+                        appendLine("business_runtime=$businessStatus")
                         appendLine("influx_evidence=$influxStatus")
                     },
                     Charsets.UTF_8
@@ -668,6 +670,55 @@ object DiagnosticLogRecorder {
             }
         }.getOrElse { "error=${it.javaClass.simpleName}: ${diagnosticSafeText(it.message)}" }
         statusFile.writeText("captured_at=${timestampIso()}\nsource=${KeepAliveProtocol.USB_STATE_PATH}\nstatus=$status\n", Charsets.UTF_8)
+        return status
+    }
+
+    private fun writeBusinessRuntimeEvidence(context: Context, runDir: File): String {
+        val output = File(runDir, "business_runtime.txt")
+        val lines = mutableListOf("captured_at=${timestampIso()}")
+        val status = try {
+            val settings = com.bydcollector.collector.service.CollectorSettings(context)
+            lines += "trips_enabled=${settings.isTripHistoryEnabled()} telegram_enabled=${settings.isTelegramEnabled()} shutdown=${settings.isUserShutdownRequested()}"
+            lines += "main_recording=${settings.isPollingEnabled()} secondary_recording=${settings.isDebugPollingEnabled()}"
+            lines += "source_keys=${com.bydcollector.collector.data.input.BusinessSourceCatalog.keys.sorted().joinToString(",")}"
+            val queue = com.bydcollector.collector.data.direct.DirectVehicleHelperClient().callbackSpoolStatus(
+                com.bydcollector.collector.direct.CollectorHelperProtocol.STREAM_BUSINESS)
+            lines += "helper_status=${queue.status} ready_batches=${queue.readyBatches} disk_bytes=${queue.footprintBytes} ram_bytes=${queue.liveRetainedBytes} capture_pending=${queue.capturePending} source_epoch=${queue.sourceEpoch} frontier_elapsed_ms=${queue.frontierElapsedMs}"
+            queue.error?.let { lines += "helper_error=$it" }
+            val file = context.getDatabasePath(com.bydcollector.collector.data.local.BusinessRuntimeStorage.DATABASE_NAME)
+            if (!file.isFile) {
+                lines += "database_status=missing"
+                "missing"
+            } else SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                val tables = listOf(
+                    "business_runtime_cutover", "business_legacy_replay", "business_input_meta",
+                    "business_input_source_checkpoints", "business_input_source_continuity"
+                )
+                for (table in tables) db.rawQuery("SELECT * FROM $table LIMIT 128", null).use { cursor ->
+                    while (cursor.moveToNext()) lines += "$table=" + JSONObject().apply {
+                        cursor.columnNames.forEachIndexed { index, column ->
+                            put(column, if (cursor.isNull(index)) JSONObject.NULL else cursor.getString(index))
+                        }
+                    }.toString()
+                }
+                val projectionsExist = db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='business_main_projections'", null).use { it.moveToFirst() }
+                if (projectionsExist) db.rawQuery("SELECT page_key,destination_generation FROM business_main_projections ORDER BY rowid LIMIT 64", null).use { cursor ->
+                    while (cursor.moveToNext()) lines += "pending_main_projection=${cursor.getString(0)} destination=${cursor.getString(1)}"
+                }
+                db.rawQuery("SELECT id,input_kind,source_identity,acquired_wall_ms,acquired_elapsed_ms,quality,error_category,error_message FROM business_input_journal WHERE id>(SELECT completed_input_id FROM business_input_meta WHERE singleton=1) ORDER BY id LIMIT 64", null).use { cursor ->
+                    while (cursor.moveToNext()) lines += "pending_input=" + JSONObject().apply {
+                        cursor.columnNames.forEachIndexed { index, column ->
+                            put(column, if (cursor.isNull(index)) JSONObject.NULL else cursor.getString(index))
+                        }
+                    }.toString()
+                }
+                "ok"
+            }
+        } catch (error: Exception) {
+            lines += error.diagnosticDetail("business runtime evidence")
+            "unavailable"
+        }
+        output.writeText(lines.joinToString("\n"), Charsets.UTF_8)
         return status
     }
 

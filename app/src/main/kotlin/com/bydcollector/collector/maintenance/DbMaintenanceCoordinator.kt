@@ -178,25 +178,9 @@ class DbMaintenanceCoordinator(
         operation: DbMaintenanceOperation,
         diagnostics: MaintenanceDiagnostics
     ) {
-        if (operation == DbMaintenanceOperation.ARCHIVE) {
-            // Main replay can write Trips; hold the file barrier through its final drain.
-            diagnostics.beginPhase("trips_file_barrier_wait")
-            var tripsBarrierEntered = false
-            try {
-                application.tripsFileOperationLock.withLock {
-                    tripsBarrierEntered = true
-                    diagnostics.endPhase()
-                    diagnostics.runPhase("runtime_stop_callback") { stopRuntime(operation) }
-                    drainRuntimeWithProgress(operation, diagnostics)
-                }
-            } catch (error: Throwable) {
-                if (!tripsBarrierEntered) diagnostics.failPhase(error)
-                throw error
-            }
-        } else {
-            diagnostics.runPhase("runtime_stop_callback") { stopRuntime(operation) }
-            drainRuntimeWithProgress(operation, diagnostics)
-        }
+        // Trips now owns an independent input store and never participates in Main file maintenance.
+        diagnostics.runPhase("runtime_stop_callback") { stopRuntime(operation) }
+        drainRuntimeWithProgress(operation, diagnostics)
     }
 
     private fun drainRuntimeWithProgress(

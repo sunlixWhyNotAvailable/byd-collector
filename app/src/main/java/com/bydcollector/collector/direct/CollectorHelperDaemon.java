@@ -272,7 +272,7 @@ public final class CollectorHelperDaemon {
                             -1, null, 0L, 0, 0L, 0);
                         result = new HelperStreamRuntimeState.ControlResult(
                             CollectorHelperProtocol.STATUS_INVALID_REQUEST,
-                            snapshot.controllerToken, snapshot.mainEpoch, snapshot.secondaryEpoch,
+                            snapshot.controllerToken, snapshot.mainEpoch, snapshot.secondaryEpoch, snapshot.businessEpoch,
                             0L, com.bydcollector.collector.util.OperationalEventDispatcherKt.diagnosticDetail(error, "stream_control"));
                     }
                     if (reply != null) writeControlReply(reply, result);
@@ -820,6 +820,7 @@ public final class CollectorHelperDaemon {
         reply.writeLong(result.controllerToken);
         reply.writeLong(result.mainEpoch);
         reply.writeLong(result.secondaryEpoch);
+        reply.writeLong(result.businessEpoch);
         reply.writeLong(result.leaseExpiresElapsedMs);
         String error = result.error;
         int limit = CollectorHelperProtocol.STREAM_CONTROL_MAX_ERROR_CHARS;

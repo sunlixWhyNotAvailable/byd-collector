@@ -25,7 +25,7 @@ public final class HelperGetLineage {
             long completedWallMs, long completedElapsedMs, long callbackWatermarkStart,
             long callbackWatermarkEnd, boolean supersededByCallback) {
         if (helperBootId == null || helperBootId.isEmpty() || helperGeneration == null || helperGeneration.isEmpty() ||
-            readIdentity == null || readIdentity.isEmpty() || (stream != 1 && stream != 2) || sourceEpoch < 0 ||
+            readIdentity == null || readIdentity.isEmpty() || !CollectorHelperProtocol.isCallbackStream(stream) || sourceEpoch < 0 ||
             recordSequence < 0 || startedWallMs < 0 || completedWallMs < 0 || startedElapsedMs < 0 ||
             completedElapsedMs < startedElapsedMs || callbackWatermarkStart < -1 || callbackWatermarkEnd < -1) {
             throw new IllegalArgumentException("invalid helper GET lineage");

@@ -9,6 +9,14 @@ internal object PollValueColumns {
 
     fun descId(parameterKey: String): String = "${safeParameterKey(parameterKey)}_desc_id"
 
+    /** Mixed historical rows can retain TEXT while newer rows use the dictionary. */
+    fun decodedExpression(parameterKey: String, columns: Set<String>): String {
+        val text = if (desc(parameterKey) in columns) "v.\"${desc(parameterKey)}\"" else "NULL"
+        if (descId(parameterKey) !in columns) return text
+        val dictionary = "(SELECT d.value FROM decoded_value_dictionary d WHERE d.id = v.\"${descId(parameterKey)}\")"
+        return if (text == "NULL") dictionary else "COALESCE($dictionary, $text)"
+    }
+
     fun forParameter(parameter: CatalogParameter): List<String> {
         val columns = mutableListOf(raw(parameter.key))
         if (parameter.includeDesc) columns += desc(parameter.key)

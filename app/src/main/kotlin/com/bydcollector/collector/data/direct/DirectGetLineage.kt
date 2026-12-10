@@ -23,7 +23,7 @@ data class DirectGetLineage(
 ) {
     init {
         require(helperBootId.isNotBlank() && helperGeneration.isNotBlank() && readIdentity.isNotBlank())
-        require(stream in 1..2 && sourceEpoch >= 0L && recordSequence >= 0L)
+        require(com.bydcollector.collector.direct.CollectorHelperProtocol.isCallbackStream(stream) && sourceEpoch >= 0L && recordSequence >= 0L)
         require(startedWallMs >= 0L && completedWallMs >= 0L)
         require(startedElapsedMs >= 0L && completedElapsedMs >= startedElapsedMs)
         require(callbackWatermarkStart >= -1L && callbackWatermarkEnd >= -1L)

@@ -14,12 +14,12 @@ public final class BoundedProcessWindow {
 
     private final LongSupplier elapsedRealtimeMs;
     private final LongSupplier processCpuMs;
-    private final long[][] samples = new long[2][SAMPLE_CAPACITY];
-    private final int[] retained = new int[2];
-    private final int[] nextIndex = new int[2];
-    private final long[] totals = new long[2];
-    private final long[] maxima = new long[2];
-    private final boolean[] hasMaximum = new boolean[2];
+    private final long[][] samples = new long[3][SAMPLE_CAPACITY];
+    private final int[] retained = new int[3];
+    private final int[] nextIndex = new int[3];
+    private final long[] totals = new long[3];
+    private final long[] maxima = new long[3];
+    private final boolean[] hasMaximum = new boolean[3];
 
     private long windowStartedElapsedMs;
     private long windowStartedCpuMs;
@@ -113,7 +113,8 @@ public final class BoundedProcessWindow {
             terminal,
             elapsedMs < WINDOW_MS,
             streamSnapshot(0),
-            streamSnapshot(1)
+            streamSnapshot(1),
+            streamSnapshot(2)
         );
     }
 
@@ -166,6 +167,7 @@ public final class BoundedProcessWindow {
     private static int streamIndex(int stream) {
         if (stream == STREAM_MAIN) return 0;
         if (stream == STREAM_SECONDARY) return 1;
+        if (stream == 4) return 2;
         throw new IllegalArgumentException("unknown stream: " + stream);
     }
 
@@ -176,6 +178,7 @@ public final class BoundedProcessWindow {
         private final boolean shortWindow;
         private final StreamSnapshot main;
         private final StreamSnapshot secondary;
+        private final StreamSnapshot business;
 
         private Snapshot(
             long windowElapsedMs,
@@ -183,7 +186,8 @@ public final class BoundedProcessWindow {
             boolean terminal,
             boolean shortWindow,
             StreamSnapshot main,
-            StreamSnapshot secondary
+            StreamSnapshot secondary,
+            StreamSnapshot business
         ) {
             this.windowElapsedMs = windowElapsedMs;
             this.processCpuDeltaMs = processCpuDeltaMs;
@@ -191,6 +195,7 @@ public final class BoundedProcessWindow {
             this.shortWindow = shortWindow;
             this.main = main;
             this.secondary = secondary;
+            this.business = business;
         }
 
         public long windowElapsedMs() { return windowElapsedMs; }
@@ -199,11 +204,13 @@ public final class BoundedProcessWindow {
         public boolean shortWindow() { return shortWindow; }
         public StreamSnapshot main() { return main; }
         public StreamSnapshot secondary() { return secondary; }
+        public StreamSnapshot business() { return business; }
 
         public JSONObject toJson() throws Exception {
             JSONObject streams = new JSONObject();
             streams.put("main", main.toJson());
             streams.put("secondary", secondary.toJson());
+            streams.put("business", business.toJson());
             JSONObject json = new JSONObject();
             json.put("window_elapsed_ms", windowElapsedMs);
             json.put("window_terminal", terminal);

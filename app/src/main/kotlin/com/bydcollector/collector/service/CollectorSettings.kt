@@ -87,7 +87,9 @@ class CollectorSettings(
             influx = haAllowed(HaExportChannel.INFLUX, isInfluxAutoStartEnabled()) &&
                 !isInfluxManuallyStopped(),
             telegram = isTelegramEnabled(),
-            keepAlive = keepAliveConfig().anyEnabled
+            keepAlive = keepAliveConfig().anyEnabled,
+            business = isTripHistoryEnabled() || isTelegramEnabled(),
+            kpi = true
         )
     }
 
@@ -124,6 +126,7 @@ class CollectorSettings(
         if (isUserShutdownRequested()) return false
         return (isPollingEnabled() && !isMainManuallyStopped()) ||
             (isDebugPollingEnabled() && !isDebugManuallyStopped()) ||
+            isTripHistoryEnabled() || isTelegramEnabled() || runtimeDemand().kpi ||
             (isMqttEnabled() && !isMqttManuallyStopped()) ||
             (isInfluxEnabled() && !isInfluxManuallyStopped())
     }
@@ -241,7 +244,7 @@ class CollectorSettings(
     fun mainHelperOwnerMode(): DirectHelperOwnerMode {
         return if (
             isPollingEnabled() &&
-            !isMainManuallyStopped()
+            !isMainManuallyStopped() || runtimeDemand().business || runtimeDemand().kpi
         ) {
             DirectHelperOwnerMode.APP_GAP_SPOOL
         } else {

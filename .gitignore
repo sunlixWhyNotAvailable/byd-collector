@@ -13,3 +13,6 @@ local.properties
 *.iml
 .codex/
 AGENTS.md
+
+# Internal planning belongs to the parent workspace.
+.planning/

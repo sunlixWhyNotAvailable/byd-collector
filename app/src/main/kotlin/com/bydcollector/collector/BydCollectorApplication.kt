@@ -58,6 +58,21 @@ import com.bydcollector.collector.data.local.HistoricalPollEndpoint
 //starts process-scoped app bookkeeping before either CollectorService or MainActivity is created
 class BydCollectorApplication : Application() {
     @Volatile private var telemetryStore: TelemetryStore? = null
+    @Volatile private var independentBusinessStore: TelemetryStore? = null
+    private val businessStoreLock = Any()
+    internal val businessDatabaseGate = DatabaseMaintenanceGate()
+
+    internal fun businessStore(): TelemetryStore {
+        independentBusinessStore?.let { telemetryStore?.useExternalBusinessOwner(); return it }
+        val source = store()
+        return synchronized(businessStoreLock) {
+            independentBusinessStore ?: withDatabaseRead {
+                com.bydcollector.collector.data.local.BusinessRuntimeStorage.open(this, source, operationalEventJournal)
+            }.also { independentBusinessStore = it; source.useExternalBusinessOwner() }
+        }
+    }
+    internal fun <T> withBusinessDatabaseRead(action: () -> T): T = businessDatabaseGate.withRead(action)
+
     private var telegramStore: TelegramStore? = null
     val mqttPublicationJournal by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { MqttPublicationJournal(applicationContext) }
     private var telegramStorageError: String? = null
@@ -291,7 +306,7 @@ class BydCollectorApplication : Application() {
         if (!historicalEnergyCanContinue(generation)) return false
         val trips = tripsStoreOrNull() ?: return false
         val businessSource = tryDatabaseRead {
-            StoreReadResult(telemetryStore?.historicalBusinessInputSource())
+            StoreReadResult(independentBusinessStore?.historicalBusinessInputSource())
         }?.value
         if (businessSource != null) {
             when (val search = findHistoricalBusinessEnergyCandidate(trips, generation, businessSource)) {
@@ -434,7 +449,7 @@ class BydCollectorApplication : Application() {
                 val startElapsed = candidate.startElapsedMs ?: continue
                 val endElapsed = candidate.endElapsedMs ?: continue
                 val coverage = tryDatabaseRead {
-                    StoreReadResult(telemetryStore?.historicalBusinessInputCoverage(bootId, startElapsed, endElapsed))
+                    StoreReadResult(independentBusinessStore?.historicalBusinessInputCoverage(bootId, startElapsed, endElapsed))
                 }?.value ?: return HistoricalBusinessCandidateSearch.Retry("main_maintenance_busy")
                 if (coverage.source != source) {
                     return HistoricalBusinessCandidateSearch.Retry("active_main_replaced")
@@ -503,7 +518,7 @@ class BydCollectorApplication : Application() {
             if (!historicalEnergyCanContinue(generation)) return false
             val page = tryDatabaseRead {
                 StoreReadResult(
-                    telemetryStore?.historicalBusinessInputPage(
+                    independentBusinessStore?.historicalBusinessInputPage(
                         tripBoot, 0L, tripEnd, afterInputId, HISTORICAL_BUSINESS_PAGE_SIZE
                     )
                 )
@@ -517,7 +532,7 @@ class BydCollectorApplication : Application() {
                 // Callback/boundary keys live in the payload, not necessarily in readingKeys.
                 if (checkNotNull(ref.acquiredElapsedMs) < tripStart && ref.kind == BusinessInputKind.TIMER) continue
                 val delta = tryDatabaseRead {
-                    StoreReadResult(telemetryStore?.loadBusinessInputDelta(ref))
+                    StoreReadResult(independentBusinessStore?.loadBusinessInputDelta(ref))
                 }?.value ?: return historicalEnergyRetry("main_maintenance_busy")
                 accumulator.accept(ref, delta)
             }
@@ -527,7 +542,7 @@ class BydCollectorApplication : Application() {
             if (page.inputs.size < HISTORICAL_BUSINESS_PAGE_SIZE) break
         }
         val finalSource = tryDatabaseRead {
-            StoreReadResult(telemetryStore?.historicalBusinessInputSource())
+            StoreReadResult(independentBusinessStore?.historicalBusinessInputSource())
         }?.value ?: return historicalEnergyRetry("main_maintenance_busy")
         if (finalSource != source) return historicalEnergyRetry("active_main_replaced")
 

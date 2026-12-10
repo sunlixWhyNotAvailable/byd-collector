@@ -8,7 +8,7 @@ public final class CollectorHelperProtocol {
     public static final String SPOOL_MODE_ARG = "spool";
     public static final String LOG_PATH = "/data/local/tmp/bydcollector_helper.log";
     public static final String LOCK_PATH = "/data/local/tmp/bydcollector_helper.lock";
-    public static final int PROTOCOL_VERSION = 23;
+    public static final int PROTOCOL_VERSION = 24;
     // PING's status/version/owner and STOP_OWNER layout is verified for these versions.
     public static final int MIN_STOP_PROTOCOL_VERSION = 13;
     public static final int TX_PING = 1;
@@ -61,6 +61,9 @@ public final class CollectorHelperProtocol {
     public static final int KPI_SOURCE_LOST = 3;
     public static final int STREAM_MAIN = 1;
     public static final int STREAM_SECONDARY = 2;
+    public static final int STREAM_BUSINESS = 4;
+    public static final int[] CALLBACK_STREAMS = { STREAM_MAIN, STREAM_SECONDARY, STREAM_BUSINESS };
+    public static boolean isCallbackStream(int stream) { return stream == 1 || stream == 2 || stream == 4; }
     public static final int CONTROL_CLAIM = 1;
     public static final int CONTROL_SET_DESIRED = 2;
     public static final int CONTROL_RENEW = 3;

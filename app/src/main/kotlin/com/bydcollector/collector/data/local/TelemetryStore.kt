@@ -266,7 +266,8 @@ class TelemetryStore(
     private val helper: TelemetryDatabaseHelper,
     private val clock: Clock = SystemClockAdapter(),
     private val eventRetention: Int = 200,
-    private val operationalEventJournal: OperationalEventJournal
+    private val operationalEventJournal: OperationalEventJournal,
+    private val businessSourceStream: Int = CallbackRawStore.MAIN_STREAM
 ) : PollStorage,
     WorkerPollStorage,
     NormalizedStateProvider,
@@ -285,16 +286,24 @@ class TelemetryStore(
         runCatching { File("/proc/sys/kernel/random/boot_id").readText().trim() }
             .getOrNull()?.takeIf { it.isNotBlank() }
     }
+    private val externalBusinessOwner = AtomicBoolean(false)
+    internal val mainBusinessProjections = BusinessMainProjectionStore { helper.writableDatabase }
+    internal fun useExternalBusinessOwner() { externalBusinessOwner.set(true) }
     private val businessInputStore = BusinessInputStore(
         database = { helper.writableDatabase },
         currentBootId = { currentBootId },
         nowMs = { java.time.OffsetDateTime.parse(clock.nowIso()).toInstant().toEpochMilli() },
-        businessInputKeys = BusinessInputCheckpointKeys.ALL + TelegramOrderedInput.rawSourceKeys
+        businessInputKeys = if (businessSourceStream == 4) com.bydcollector.collector.data.input.BusinessSourceCatalog.keys
+            else BusinessInputCheckpointKeys.ALL + TelegramOrderedInput.rawSourceKeys,
+        sourceStream = businessSourceStream
     )
     private val callbackRawStore = CallbackRawStore(
         database = { helper.writableDatabase },
         nowMs = { java.time.OffsetDateTime.parse(clock.nowIso()).toInstant().toEpochMilli() },
-        onMainBatchInserted = businessInputStore::enqueueCallbackBatchInTransaction
+        primaryStream = businessSourceStream,
+        onMainBatchInserted = { db, id, batch, events, boundaries, delivery ->
+            if (!externalBusinessOwner.get()) businessInputStore.enqueueCallbackBatchInTransaction(db, id, batch, events, boundaries, delivery)
+        }
     )
     private val influxCursorInitializer = InfluxCursorInitializer()
     private val influxPendingSummaryReader = BoundedInfluxPendingSummaryReader()
@@ -514,7 +523,7 @@ class TelemetryStore(
         digest: String,
         delivery: CallbackDelivery
     ): CallbackImportResult {
-        if (batch.stream != CallbackRawStore.MAIN_STREAM) {
+        if (batch.stream != businessSourceStream && !(businessSourceStream == 4 && batch.stream == 1)) {
             return CallbackImportResult.Rejected("Main store requires Main callback stream")
         }
         return callbackRawStore.importBatch(batch, digest, delivery)
@@ -568,9 +577,11 @@ class TelemetryStore(
         refs: List<BusinessInputRef>,
         updates: Map<String, NormalizedSourceInput>,
         continuity: Map<String, BusinessInputContinuity>,
-        observations: List<NormalizedObservation>
+        observations: List<NormalizedObservation>,
+        mainProjection: MainBusinessProjection? = null
     ): NormalizedWriteSummary {
         ensureNormalizedCatalogImported()
+        if (mainProjection != null) mainBusinessProjections.prepare()
         val db = helper.writableDatabase
         db.beginTransaction()
         try {
@@ -578,8 +589,40 @@ class TelemetryStore(
             val applied = businessInputStore.completeBusinessInputs(refs, updates, continuity)
             val summary = if (applied) normalizedStore.applyObservationsInTransaction(db, observations, keepNewerLocationCurrent = true)
                 else NormalizedWriteSummary(0, 0, 0)
+            if (mainProjection != null) mainBusinessProjections.stageInTransaction(db, mainProjection)
             db.setTransactionSuccessful()
             return summary
+        } finally { db.endTransaction() }
+    }
+
+    internal fun applyMainBusinessProjection(projection: MainBusinessProjection): NormalizedWriteSummary? {
+        ensureNormalizedCatalogImported()
+        val db = mainBusinessProjections.prepare()
+        db.beginTransaction()
+        try {
+            check(businessInputStore.businessInputGeneration(db) == projection.destinationGeneration) { "Main projection destination changed" }
+            val result = if (mainBusinessProjections.hasReceipt(db, projection.key)) null else {
+                val observations = projection.observations().map { it.copy(sourcePollId = null) }
+                val summary = normalizedStore.applyObservationsInTransaction(db, observations, keepNewerLocationCurrent = true)
+                mainBusinessProjections.receipt(db, projection.key)
+                summary
+            }
+            db.setTransactionSuccessful()
+            return result
+        } finally { db.endTransaction() }
+    }
+
+    internal fun applyBusinessObservations(observations: List<NormalizedObservation>, destinationGeneration: String?) {
+        ensureNormalizedCatalogImported()
+        val projection = destinationGeneration?.takeIf { observations.isNotEmpty() }
+            ?.let { MainBusinessProjection.observations(it, observations) }
+        if (projection != null) mainBusinessProjections.prepare()
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            normalizedStore.applyObservationsInTransaction(db, observations, keepNewerLocationCurrent = true)
+            if (projection != null) mainBusinessProjections.stageInTransaction(db, projection)
+            db.setTransactionSuccessful()
         } finally { db.endTransaction() }
     }
 
@@ -838,7 +881,7 @@ class TelemetryStore(
     }
 
     private fun callbackEventInput(event: StoredCallbackEvent): NormalizedSourceInput? {
-        if (event.stream != CallbackRawStore.MAIN_STREAM || event.rawBytes != null ||
+        if (event.stream != businessSourceStream && !(businessSourceStream == 4 && event.stream == 1) || event.rawBytes != null ||
             !usableNormalizedCallbackQuality(event.quality)
         ) {
             return null
@@ -989,7 +1032,7 @@ class TelemetryStore(
         db.beginTransaction()
         try {
             inserted = insertPollInTransaction(db, sessionId, input, parameters)
-            businessInputStore.enqueueGetInTransaction(db, inserted.pollId, sessionId, input)
+            if (!externalBusinessOwner.get()) businessInputStore.enqueueGetInTransaction(db, inserted.pollId, sessionId, input)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -1028,7 +1071,7 @@ class TelemetryStore(
                         put("imported_at", clock.nowIso())
                     }
                 )
-                businessInputStore.enqueueGetInTransaction(db, inserted.pollId, sessionId, input)
+                if (!externalBusinessOwner.get()) businessInputStore.enqueueGetInTransaction(db, inserted.pollId, sessionId, input)
                 decodedIdsToCache = inserted.decodedIds
                 result = WorkerPollImportResult(inserted.pollId, inserted = true)
             }
@@ -2218,7 +2261,9 @@ class TelemetryStore(
         return message.take(MAX_HEALTH_ERROR_MESSAGE_CHARS - marker.length) + marker
     }
 
-    fun databaseFile(): File = context.getDatabasePath(TelemetryDatabaseHelper.DATABASE_NAME)
+    fun databaseFile(): File = context.getDatabasePath(helper.databaseName)
+
+    internal fun businessDatabase(): SQLiteDatabase = helper.writableDatabase
 
     /** Read-only active-Main access for bounded historical reconstruction; never uses polls.elapsed_ms as time. */
     internal fun historicalPollHeaderPage(afterPollId: Long, limit: Int): HistoricalPollHeaderPage {
@@ -2254,12 +2299,7 @@ class TelemetryStore(
         }
         val valuesSql = keys.joinToString(separator = "") { key ->
             val raw = quoteIdentifier(PollValueColumns.raw(key))
-            val decoded = when {
-                PollValueColumns.descId(key) in columns ->
-                    "(SELECT d.value FROM decoded_value_dictionary d WHERE d.id = v.${quoteIdentifier(PollValueColumns.descId(key))})"
-                PollValueColumns.desc(key) in columns -> "v.${quoteIdentifier(PollValueColumns.desc(key))}"
-                else -> "NULL"
-            }
+            val decoded = PollValueColumns.decodedExpression(key, columns)
             ", v.$raw, $decoded"
         }
         val sql = "SELECT p.id, p.session_id, p.ts, p.ok$valuesSql FROM polls p " +

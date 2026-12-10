@@ -32,6 +32,10 @@ internal data class BusinessPage(
     }
     val key: String get() = "$generation:${entries.first().inputId}:${entries.last().inputId}"
 
+    fun projectionObservations(): List<NormalizedObservation> = entries.filter { it.projectEnergy }.flatMap {
+        com.bydcollector.collector.data.energy.EnergyTelemetryProjection.observations(checkNotNull(it.energy))
+    } + locationObservations
+
     fun requireReferences(refs: List<BusinessInputRef>) {
         check(refs.map { it.id to it.sourceIdentity } == entries.map { it.inputId to it.sourceIdentity }) {
             "Business page $key no longer matches its durable input references"

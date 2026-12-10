@@ -73,7 +73,7 @@ final class HelperCallbackController implements AutoCloseable {
 
     private final Object lock = new Object();
     private final java.util.concurrent.atomic.AtomicInteger callbacksAcquiring = new java.util.concurrent.atomic.AtomicInteger();
-    private final java.util.concurrent.atomic.AtomicIntegerArray sourceReadsAcquiring = new java.util.concurrent.atomic.AtomicIntegerArray(3);
+    private final java.util.concurrent.atomic.AtomicIntegerArray sourceReadsAcquiring = new java.util.concurrent.atomic.AtomicIntegerArray(5);
     private final Object kpiLock = new Object();
     private final String bootId;
     private final String generation;
@@ -82,24 +82,31 @@ final class HelperCallbackController implements AutoCloseable {
     private final LongSupplier elapsedClock;
     private final LongSupplier wallClock;
     private final KpiInvalidationSender kpiInvalidationSender;
-    private final ScheduledExecutorService[] streamWorkers = new ScheduledExecutorService[3];
-    private final ScheduledFuture<?>[] flushTasks = new ScheduledFuture<?>[3];
-    private final long[] flushDeadlines = { Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE };
-    private final long[] flushTokens = new long[3];
+    private final ScheduledExecutorService[] streamWorkers = new ScheduledExecutorService[5];
+    private final ScheduledFuture<?>[] flushTasks = new ScheduledFuture<?>[5];
+    private final long[] flushDeadlines = { Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE };
+    private final long[] flushTokens = new long[5];
     private final ScheduledExecutorService registrationWorker;
     private String lastRegistrationDiagnostic;
     private final ReentrantLock closeLock = new ReentrantLock();
-    private final TelemetryCallbackQueue[] queues = new TelemetryCallbackQueue[3];
-    private final long[] eventSequence = new long[3];
-    private final long[] sourceEpoch = new long[3];
-    private final long[] readIdentitySequence = new long[3];
-    private final long[] inFlightBytes = new long[3];
-    private final boolean[] desired = new boolean[3];
-    private final boolean[] capturePermitted = new boolean[3];
-    private final boolean[] captureEnabled = new boolean[3];
-    private final boolean[] fenceActive = new boolean[3];
-    private final long[] epochs = new long[3];
-    private final long[] plannedEpochs = new long[3];
+    private final TelemetryCallbackQueue[] queues = new TelemetryCallbackQueue[5];
+    private final long[] eventSequence = new long[5];
+    private final long[] sourceEpoch = new long[5];
+    private final long[] readIdentitySequence = new long[5];
+    private final long[] inFlightBytes = new long[5];
+    private final boolean[] desired = new boolean[5];
+    private final boolean[] capturePermitted = new boolean[5];
+    private final boolean[] captureEnabled = new boolean[5];
+    private final boolean[] fenceActive = new boolean[5];
+    private final long[] epochs = new long[5];
+    private final long[] plannedEpochs = new long[5];
+    private final List<CollectorHelperDaemon.Address> businessRows;
+    private final Set<NativeKey> businessKeys;
+    private final Map<CollectorHelperDaemon.Address, Integer> businessOrdinals;
+    private final HelperDueAddressSchedule businessDue;
+    private final Map<CollectorHelperDaemon.Address, CallbackValueSource> businessSources = new LinkedHashMap<>();
+    private final Map<CollectorHelperDaemon.Address, Long> businessCallbackWatermarks = new LinkedHashMap<>();
+    private final Map<CollectorHelperDaemon.Address, AcquisitionState> businessAcquisition = new LinkedHashMap<>();
     private final Set<NativeKey> mainKeys;
     private final Set<NativeKey> secondaryKeys;
     private final List<CollectorHelperDaemon.Address> mainRows;
@@ -152,12 +159,14 @@ final class HelperCallbackController implements AutoCloseable {
     private long sourceRecoveryGetAttempts;
     private long secondaryExceptionGetAttempts;
     private long callbackListenerGeneration;
-    private int tripBoundaryGear = -1, tripBoundaryPower = -1;
-    private long tripGearElapsed = -1L, tripPowerElapsed = -1L, tripBoundaryGetAttempts;
+    private final int[] tripBoundaryGear = {-1,-1,-1,-1,-1}, tripBoundaryPower = {-1,-1,-1,-1,-1};
+    private final long[] tripGearElapsed = {-1,-1,-1,-1,-1}, tripPowerElapsed = {-1,-1,-1,-1,-1};
+    private long tripBoundaryGetAttempts;
     private Boolean lastConfirmedStreamPowerOn;
     private long lastConfirmedStreamPowerElapsedMs = -1L;
     private HelperStreamRuntimeState.StreamView lastMainView;
     private HelperStreamRuntimeState.StreamView lastSecondaryView;
+    private HelperStreamRuntimeState.StreamView lastBusinessView;
 
     HelperCallbackController(String bootId, String generation,
         List<CollectorHelperDaemon.Address> mainRows, List<CollectorHelperDaemon.Address> secondaryRows,
@@ -193,6 +202,14 @@ final class HelperCallbackController implements AutoCloseable {
         this.secondaryDue = new HelperDueAddressSchedule(this.secondaryRows.size(), initialDue);
         this.mainKeys = nativeKeys(this.mainRows);
         this.secondaryKeys = nativeKeys(this.secondaryRows);
+        Set<CollectorHelperDaemon.Address> required = kpiSources(
+            com.bydcollector.collector.data.input.BusinessSourceCatalog.INSTANCE.getKeys());
+        List<CollectorHelperDaemon.Address> selected = new ArrayList<>();
+        for (CollectorHelperDaemon.Address row : this.mainRows) if (required.contains(row)) selected.add(row);
+        this.businessRows = Collections.unmodifiableList(selected);
+        this.businessKeys = nativeKeys(businessRows);
+        this.businessOrdinals = ordinalIndex(businessRows);
+        this.businessDue = new HelperDueAddressSchedule(businessRows.size(), initialDue);
         this.scalarAddresses = scalarAddresses(this.mainRows, this.secondaryRows);
         if (KPI_SOURCES.size() > CollectorHelperProtocol.MAX_KPI_VALUES) {
             throw new IllegalStateException("canonical KPI source count exceeds helper mailbox capacity");
@@ -222,6 +239,9 @@ final class HelperCallbackController implements AutoCloseable {
             CollectorHelperProtocol.STREAM_SECONDARY, bootId, generation, sourceEpoch[CollectorHelperProtocol.STREAM_SECONDARY]);
         streamWorkers[CollectorHelperProtocol.STREAM_MAIN] = newStreamWorker("main");
         streamWorkers[CollectorHelperProtocol.STREAM_SECONDARY] = newStreamWorker("secondary");
+        queues[CollectorHelperProtocol.STREAM_BUSINESS] = new TelemetryCallbackQueue(CollectorHelperProtocol.STREAM_BUSINESS,
+            bootId, generation, sourceEpoch[CollectorHelperProtocol.STREAM_BUSINESS]);
+        streamWorkers[CollectorHelperProtocol.STREAM_BUSINESS] = newStreamWorker("business");
         registrationWorker = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "byd-helper-callback-registration");
             thread.setDaemon(true);
@@ -242,29 +262,44 @@ final class HelperCallbackController implements AutoCloseable {
     }
 
     void updatePlan(HelperStreamRuntimeState.StreamView main, HelperStreamRuntimeState.StreamView secondary) {
-        List<TelemetryCallbackBatch> displaced;
+        updatePlan(main, secondary, new HelperStreamRuntimeState.StreamView(false, false, 1L, false, false));
+    }
+
+    void updatePlan(HelperStreamRuntimeState.StreamView main, HelperStreamRuntimeState.StreamView secondary,
+                    HelperStreamRuntimeState.StreamView business) {
+        List<TelemetryCallbackBatch> displaced = new ArrayList<>();
         boolean unionChanged;
         synchronized (lock) {
-            if (sameView(lastMainView, main) && sameView(lastSecondaryView, secondary)) return;
-            boolean firstPlan = lastMainView == null || lastSecondaryView == null;
-            displaced = new ArrayList<>();
-            boolean oldMain = desired[CollectorHelperProtocol.STREAM_MAIN];
-            boolean oldSecondary = desired[CollectorHelperProtocol.STREAM_SECONDARY];
-            updateStream(CollectorHelperProtocol.STREAM_MAIN, main, displaced);
-            updateStream(CollectorHelperProtocol.STREAM_SECONDARY, secondary, displaced);
-            boolean desiredChanged = oldMain != desired[CollectorHelperProtocol.STREAM_MAIN] ||
-                oldSecondary != desired[CollectorHelperProtocol.STREAM_SECONDARY];
-            unionChanged = firstPlan || (desiredChanged && !desiredUnion(oldMain, oldSecondary).equals(
-                desiredUnion(desired[CollectorHelperProtocol.STREAM_MAIN], desired[CollectorHelperProtocol.STREAM_SECONDARY])));
-            lastMainView = main;
-            lastSecondaryView = secondary;
-            // Lease loss must spill retained RAM even when no new callback arrives.
-            scheduleFlushLocked(CollectorHelperProtocol.STREAM_MAIN, 0L);
-            scheduleFlushLocked(CollectorHelperProtocol.STREAM_SECONDARY, 0L);
+            if (sameView(lastMainView, main) && sameView(lastSecondaryView, secondary) && sameView(lastBusinessView, business)) return;
+            Set<NativeKey> before = desiredUnion(desired[1], desired[2]);
+            updateStream(1, main, displaced);
+            updateStream(2, secondary, displaced);
+            updateStream(4, business, displaced);
+            unionChanged = lastBusinessView == null || !before.equals(desiredUnion(desired[1], desired[2]));
+            lastMainView = main; lastSecondaryView = secondary; lastBusinessView = business;
+            for (int stream : CollectorHelperProtocol.CALLBACK_STREAMS) scheduleFlushLocked(stream, 0L);
         }
         for (TelemetryCallbackBatch batch : displaced) submitBatch(batch);
         if (unionChanged) scheduleRegistration(0L, true);
     }
+
+    private List<CollectorHelperDaemon.Address> rows(int stream) {
+        return stream == 4 ? businessRows : stream == 1 ? mainRows : secondaryRows;
+    }
+    private Map<CollectorHelperDaemon.Address, Integer> ordinals(int stream) {
+        return stream == 4 ? businessOrdinals : stream == 1 ? mainOrdinals : secondaryOrdinals;
+    }
+    private HelperDueAddressSchedule due(int stream) {
+        return stream == 4 ? businessDue : stream == 1 ? mainDue : secondaryDue;
+    }
+    long businessSeedDelay() { return businessDue.nextDelayMs(nowElapsed(), IDLE_CONTROL_WAKE_MS); }
+    CollectorHelperDaemon.BatchResult readBusinessSeeds(Poller poller) throws Throwable {
+        List<Integer> selected = businessDue.takeDue(nowElapsed(), 128);
+        List<CollectorHelperDaemon.Address> rows = new ArrayList<>();
+        for (Integer ordinal : selected) rows.add(businessRows.get(ordinal));
+        return readHybrid(CollectorHelperProtocol.STREAM_BUSINESS, rows, false, poller);
+    }
+    List<CollectorHelperDaemon.Address> businessRows() { return businessRows; }
 
     /** Stops new events for one stream and waits until its queue/in-flight delivery is stable. */
     boolean quiesce(int stream, long timeoutMs) {
@@ -303,7 +338,7 @@ final class HelperCallbackController implements AutoCloseable {
         synchronized (lock) {
             long frontier = nowElapsed();
             // Energy is a Main consumer. Secondary status does not promise a proven capture frontier.
-            if (stream != CollectorHelperProtocol.STREAM_MAIN)
+            if (stream == CollectorHelperProtocol.STREAM_SECONDARY)
                 return new long[] { sourceEpoch[stream], frontier, 1L };
             TelemetryCallbackQueue.Snapshot queue = queues[stream].snapshot();
             boolean pending = callbacksAcquiring.get() != 0 || inFlightBytes[stream] != 0L ||
@@ -636,11 +671,30 @@ final class HelperCallbackController implements AutoCloseable {
                 long watermarkStart = callbackWatermarkBefore.getOrDefault(row, -1L);
                 long watermarkEnd = callbackWatermarks(stream).getOrDefault(row, -1L);
                 boolean supersededByCallback = watermarkEnd > watermarkStart;
+                long evidenceSequence = stream == CollectorHelperProtocol.STREAM_BUSINESS ? eventSequence[stream]++ : -1L;
                 long recordSequence = eventSequence[stream]++;
                 HelperGetLineage lineage = new HelperGetLineage(
                     bootId, generation, stream, capturedSourceEpoch, readIdentity, recordSequence,
                     readStartedWallMs, readStartedElapsedMs, readCompletedWallMs, readCompletedElapsedMs,
                     watermarkStart, watermarkEnd, supersededByCallback);
+                if (stream == CollectorHelperProtocol.STREAM_BUSINESS) {
+                    String rawError = actual.error;
+                    if (rawError != null && rawError.length() > 2048) rawError = rawError.substring(0, 2048) + " [TRUNCATED]";
+                    byte[] evidence = new org.json.JSONObject()
+                        .put("operation", "GET").put("reason", getReasons.get(row))
+                        .put("tx", row.tx).put("device", row.dev).put("fid", row.fid)
+                        .put("status", actual.status).put("raw", actual.raw == null ? org.json.JSONObject.NULL : actual.raw)
+                        .put("error", rawError == null ? org.json.JSONObject.NULL : rawError)
+                        .put("read_identity", lineage.readIdentity).put("source_epoch", capturedSourceEpoch)
+                        .put("started_elapsed_ms", readStartedElapsedMs).put("completed_elapsed_ms", readCompletedElapsedMs)
+                        .put("superseded_by_callback", supersededByCallback).toString()
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    queues[stream].offerDetailed(new TelemetryCallbackBatch.Event(evidenceSequence,
+                        row.dev, row.fid, TelemetryCallbackBatch.TYPE_BYTES, 0, evidence,
+                        readCompletedWallMs, readCompletedElapsedMs, null, "get_evidence"), epochs[stream],
+                        inFlightBytes[stream] + host.liveBytes(stream));
+                    scheduleFlushLocked(stream, 0L);
+                }
                 boolean nativeSuccess = actual.status == CollectorHelperProtocol.STATUS_OK && actual.raw != null;
                 boolean usable = nativeSuccess && addressValueUsable(row,
                     row.tx == CollectorHelperProtocol.AUTO_TX_FLOAT
@@ -669,6 +723,18 @@ final class HelperCallbackController implements AutoCloseable {
                     else scheduleAfterAvailable(stream, row, state, readCompletedElapsedMs);
                 } else if (usable && registrationAccepted && sourceEpochCurrent && listenerCurrent) {
                     if (autoservice != null) autoservice.noteData("stream_" + stream + "_seed");
+                    if (stream == CollectorHelperProtocol.STREAM_BUSINESS) {
+                        TelemetryCallbackBatch.Event seed = new TelemetryCallbackBatch.Event(lineage.recordSequence,
+                            row.dev, row.fid, row.tx == CollectorHelperProtocol.AUTO_TX_FLOAT ? 2 : 1,
+                            actual.raw, null, readCompletedWallMs, readCompletedElapsedMs, null, "usable");
+                        TelemetryCallbackQueue.OfferResult offered = queues[stream].offerDetailed(seed, epochs[stream],
+                            inFlightBytes[stream] + host.liveBytes(stream));
+                        if (offered != TelemetryCallbackQueue.OfferResult.ACCEPTED) {
+                            scheduleSeedRetry(stream, row, state, readCompletedElapsedMs);
+                            continue;
+                        }
+                        scheduleFlushLocked(stream, 0L);
+                    }
                     if (!state.sourceAvailable) enqueueGetAvailableLocked(
                         stream, row, lineage, readCompletedWallMs, readCompletedElapsedMs, displaced);
                     state.sourceAvailable = true;
@@ -676,8 +742,8 @@ final class HelperCallbackController implements AutoCloseable {
                     state.seedAttempts = 0;
                     scheduleAfterAvailable(stream, row, state, readCompletedElapsedMs);
                     state.nextSeedReason = seedReason(state);
-                    if (stream == CollectorHelperProtocol.STREAM_MAIN)
-                        observeTripBoundary(row, actual.raw, readCompletedElapsedMs);
+                    if (stream != CollectorHelperProtocol.STREAM_SECONDARY)
+                        observeTripBoundary(stream, row, actual.raw, readCompletedElapsedMs);
                 } else if (state.sourceAvailable && !registrationAccepted && sourceEpochCurrent && listenerCurrent) {
                     enqueueLostAddressLocked(stream, row, "native_registration_lost",
                         "GET value retained, but no accepted native callback registration exists",
@@ -816,10 +882,9 @@ final class HelperCallbackController implements AutoCloseable {
     }
 
     private void scheduleAddress(int stream, CollectorHelperDaemon.Address row, long dueElapsedMs) {
-        Integer ordinal = (stream == CollectorHelperProtocol.STREAM_MAIN
-            ? mainOrdinals : secondaryOrdinals).get(row);
+        Integer ordinal = ordinals(stream).get(row);
         if (ordinal == null) return;
-        (stream == CollectorHelperProtocol.STREAM_MAIN ? mainDue : secondaryDue)
+        due(stream)
             .schedule(ordinal, dueElapsedMs);
     }
 
@@ -832,7 +897,9 @@ final class HelperCallbackController implements AutoCloseable {
             boundarySequence, TelemetryCallbackBatch.SourceBoundary.SCOPE_ADDRESS,
             TelemetryCallbackBatch.SourceBoundary.STATE_AVAILABLE, row.dev, row.fid, row.tx,
             wallMs, elapsedMs, "get_seed", "native registration accepted; real GET value passed typed validity",
-            "get", lineage.readIdentity, lineage.recordSequence);
+            stream == 4 ? "get_event" : "get",
+            stream == 4 ? TelemetryCallbackBatch.eventIdentity(bootId, generation, stream, sourceEpoch[stream], lineage.recordSequence)
+                : lineage.readIdentity, lineage.recordSequence);
         TelemetryCallbackQueue.OfferResult offered = queues[stream].offerBoundary(boundary, epochs[stream]);
         if (offered == TelemetryCallbackQueue.OfferResult.FLUSH_EPOCH_FIRST) {
             displaced.addAll(drainAllLocked(stream));
@@ -1041,7 +1108,7 @@ final class HelperCallbackController implements AutoCloseable {
             lastConfirmedStreamPowerOn = powerOn;
             lastConfirmedStreamPowerElapsedMs = elapsed;
             if (!rising) return;
-            for (int stream : new int[] { CollectorHelperProtocol.STREAM_MAIN, CollectorHelperProtocol.STREAM_SECONDARY }) {
+            for (int stream : CollectorHelperProtocol.CALLBACK_STREAMS) {
                 if (!capturePermitted[stream]) continue;
                 for (Map.Entry<CollectorHelperDaemon.Address, AcquisitionState> entry : acquisition(stream).entrySet()) {
                     AcquisitionState state = entry.getValue();
@@ -1364,9 +1431,9 @@ final class HelperCallbackController implements AutoCloseable {
             }
         }
         sourceEpoch[stream] = nextEpoch(sourceEpoch[stream]);
-        if (stream == CollectorHelperProtocol.STREAM_MAIN) {
-            tripBoundaryGear = tripBoundaryPower = -1;
-            tripGearElapsed = tripPowerElapsed = -1L;
+        if (stream != CollectorHelperProtocol.STREAM_SECONDARY) {
+            tripBoundaryGear[stream] = tripBoundaryPower[stream] = -1;
+            tripGearElapsed[stream] = tripPowerElapsed[stream] = -1L;
         }
         queues[stream] = new TelemetryCallbackQueue(stream, bootId, generation, sourceEpoch[stream]);
         sources(stream).clear();
@@ -1382,8 +1449,7 @@ final class HelperCallbackController implements AutoCloseable {
     }
 
     private void scheduleStreamRows(int stream, long dueElapsedMs) {
-        List<CollectorHelperDaemon.Address> rows = stream == CollectorHelperProtocol.STREAM_MAIN
-            ? mainRows : secondaryRows;
+        List<CollectorHelperDaemon.Address> rows = rows(stream);
         for (int ordinal = 0; ordinal < rows.size(); ordinal++) {
             CollectorHelperDaemon.Address row = rows.get(ordinal);
             AcquisitionState state = acquisition(stream).computeIfAbsent(row, unused -> newAcquisition(dueElapsedMs));
@@ -1411,8 +1477,7 @@ final class HelperCallbackController implements AutoCloseable {
 
     private boolean canCapture(int stream, NativeKey key) {
         if (!captureEnabled[stream] || !host.captureAllowed(stream)) return false;
-        return stream == CollectorHelperProtocol.STREAM_MAIN
-            ? mainKeys.contains(key) : secondaryKeys.contains(key);
+        return (stream == 4 ? businessKeys : stream == 1 ? mainKeys : secondaryKeys).contains(key);
     }
 
     private boolean currentBinding(long identity) {
@@ -1437,8 +1502,7 @@ final class HelperCallbackController implements AutoCloseable {
                 autoservice.noteData("callback");
             }
             // Both independently stored streams need shared-key changes once periodic GET is gone.
-            for (int stream = CollectorHelperProtocol.STREAM_MAIN;
-                 stream <= CollectorHelperProtocol.STREAM_SECONDARY; stream++) {
+            for (int stream : CollectorHelperProtocol.CALLBACK_STREAMS) {
                 if (!canCapture(stream, key)) continue;
                 long sequence = eventSequence[stream]++;
                 for (CollectorHelperDaemon.Address address : scalarAddresses.getOrDefault(key, Collections.emptyList())) {
@@ -1505,6 +1569,8 @@ final class HelperCallbackController implements AutoCloseable {
                 wall, elapsed, true, displaced);
             markRegistrationUnavailable(CollectorHelperProtocol.STREAM_MAIN);
             markRegistrationUnavailable(CollectorHelperProtocol.STREAM_SECONDARY);
+            sourceLossLocked(4, "native_listener_failure", diagnostic, wall, elapsed, true, displaced);
+            markRegistrationUnavailable(4);
         }
         boolean kpiChanged = false;
         String kpiDiagnostic = diagnostic;
@@ -1674,6 +1740,7 @@ final class HelperCallbackController implements AutoCloseable {
     void maintenanceForTest() {
         maintenance(CollectorHelperProtocol.STREAM_MAIN);
         maintenance(CollectorHelperProtocol.STREAM_SECONDARY);
+        maintenance(4);
     }
 
     DiagnosticsSnapshot diagnosticsSnapshot() {
@@ -1683,6 +1750,7 @@ final class HelperCallbackController implements AutoCloseable {
             Set<NativeKey> fallback = new LinkedHashSet<>();
             addAcquisitionDiagnostics(mainSources, mainAcquisition, promoted, fallback);
             addAcquisitionDiagnostics(secondarySources, secondaryAcquisition, promoted, fallback);
+            addAcquisitionDiagnostics(businessSources, businessAcquisition, promoted, fallback);
             Set<NativeKey> wanted = desiredUnion(
                 desired[CollectorHelperProtocol.STREAM_MAIN], desired[CollectorHelperProtocol.STREAM_SECONDARY]);
             TelemetryCallbackQueue.Snapshot main = queues[CollectorHelperProtocol.STREAM_MAIN].snapshot();
@@ -1732,50 +1800,50 @@ final class HelperCallbackController implements AutoCloseable {
                         state.seededOnce = true;
                         state.nextSeedReason = seedReason(state);
                         scheduleAfterAvailable(batch.stream, row, state, nowElapsed());
-                        if (batch.stream == CollectorHelperProtocol.STREAM_MAIN)
-                            observeTripBoundary(row, event.rawBits, event.receivedElapsedMs);
+                        if (batch.stream != CollectorHelperProtocol.STREAM_SECONDARY)
+                            observeTripBoundary(batch.stream, row, event.rawBits, event.receivedElapsedMs);
                     }
                 }
             }
         }
     }
 
-    private void observeTripBoundary(CollectorHelperDaemon.Address row, int raw, long elapsed) {
+    private void observeTripBoundary(int stream, CollectorHelperDaemon.Address row, int raw, long elapsed) {
         boolean boundary = false;
-        if (row.equals(TRIP_GEAR_SOURCE) && raw >= 1 && raw <= 4 && elapsed >= tripGearElapsed) {
-            boundary = tripBoundaryGear != raw &&
-                ((raw != 1 && (tripBoundaryGear == -1 || tripBoundaryGear == 1)) ||
-                    (raw == 1 && tripBoundaryGear > 1));
-            tripBoundaryGear = raw;
-            tripGearElapsed = elapsed;
-        } else if (row.equals(KPI_POWER_SOURCE) && raw >= 0 && raw <= 4 && elapsed >= tripPowerElapsed) {
-            boundary = raw == 0 && tripBoundaryPower != 0 && tripBoundaryGear > 1;
-            tripBoundaryPower = raw;
-            tripPowerElapsed = elapsed;
+        if (row.equals(TRIP_GEAR_SOURCE) && raw >= 1 && raw <= 4 && elapsed >= tripGearElapsed[stream]) {
+            boundary = tripBoundaryGear[stream] != raw &&
+                ((raw != 1 && (tripBoundaryGear[stream] == -1 || tripBoundaryGear[stream] == 1)) ||
+                    (raw == 1 && tripBoundaryGear[stream] > 1));
+            tripBoundaryGear[stream] = raw;
+            tripGearElapsed[stream] = elapsed;
+        } else if (row.equals(KPI_POWER_SOURCE) && raw >= 0 && raw <= 4 && elapsed >= tripPowerElapsed[stream]) {
+            boundary = raw == 0 && tripBoundaryPower[stream] != 0 && tripBoundaryGear[stream] > 1;
+            tripBoundaryPower[stream] = raw;
+            tripPowerElapsed[stream] = elapsed;
         }
-        if (!boundary || !capturePermitted[CollectorHelperProtocol.STREAM_MAIN]) return;
-        AcquisitionState odometer = mainAcquisition.get(TRIP_ODOMETER_SOURCE);
+        if (!boundary || !capturePermitted[stream]) return;
+        AcquisitionState odometer = acquisition(stream).get(TRIP_ODOMETER_SOURCE);
         // A queued/in-flight initial or recovery seed already owns the missing value.
         if (odometer == null || odometer.sourceAvailable || !odometer.registrationAccepted ||
             odometer.nextDueElapsedMs != Long.MAX_VALUE) return;
         odometer.nextSeedReason = "trip_boundary_seed";
         odometer.nextDueElapsedMs = nowElapsed();
-        scheduleAddress(CollectorHelperProtocol.STREAM_MAIN, TRIP_ODOMETER_SOURCE, odometer.nextDueElapsedMs);
-        host.noteContext("trip_boundary_seed", "gear=" + tripBoundaryGear + " power=" + tripBoundaryPower
+        scheduleAddress(stream, TRIP_ODOMETER_SOURCE, odometer.nextDueElapsedMs);
+        host.noteContext("trip_boundary_seed", "gear=" + tripBoundaryGear[stream] + " power=" + tripBoundaryPower[stream]
             + " source_elapsed_ms=" + elapsed + " polling=false");
     }
 
     private void applyBoundary(TelemetryCallbackBatch.SourceBoundary boundary, int stream) {
         if (boundary.state == TelemetryCallbackBatch.SourceBoundary.STATE_LOST) {
             if (boundary.scope == TelemetryCallbackBatch.SourceBoundary.SCOPE_STREAM) {
-                for (CollectorHelperDaemon.Address row : stream == CollectorHelperProtocol.STREAM_MAIN
-                    ? mainRows : secondaryRows) invalidate(row, stream);
+                for (CollectorHelperDaemon.Address row : rows(stream)) invalidate(row, stream);
             } else if (boundary.scope == TelemetryCallbackBatch.SourceBoundary.SCOPE_NATIVE_KEY) {
                 List<CollectorHelperDaemon.Address> rows = scalarAddresses.get(
                     new NativeKey(boundary.device, boundary.fid));
                 if (rows != null) for (CollectorHelperDaemon.Address row : rows) {
                     if ((stream == CollectorHelperProtocol.STREAM_MAIN && mainOrdinals.containsKey(row)) ||
-                        (stream == CollectorHelperProtocol.STREAM_SECONDARY && secondaryOrdinals.containsKey(row))) {
+                        (stream == CollectorHelperProtocol.STREAM_SECONDARY && secondaryOrdinals.containsKey(row)) ||
+                        (stream == 4 && businessOrdinals.containsKey(row))) {
                         invalidate(row, stream);
                     }
                 }
@@ -1801,8 +1869,7 @@ final class HelperCallbackController implements AutoCloseable {
     }
 
     private void invalidate(CollectorHelperDaemon.Address row, int stream) {
-        if (!(stream == CollectorHelperProtocol.STREAM_MAIN
-            ? mainOrdinals : secondaryOrdinals).containsKey(row)) return;
+        if (!ordinals(stream).containsKey(row)) return;
         CallbackValueSource removed = sources(stream).remove(row);
         AcquisitionState state = acquisition(stream).computeIfAbsent(row, unused -> newAcquisition(nowElapsed()));
         boolean wasAvailable = state.sourceAvailable || removed != null;
@@ -1843,6 +1910,7 @@ final class HelperCallbackController implements AutoCloseable {
         Set<NativeKey> target;
         synchronized (lock) {
             target = new LinkedHashSet<>();
+            if (desired[CollectorHelperProtocol.STREAM_BUSINESS]) target.addAll(businessKeys);
             if (desired[CollectorHelperProtocol.STREAM_MAIN]) target.addAll(mainKeys);
             if (desired[CollectorHelperProtocol.STREAM_SECONDARY]) target.addAll(secondaryKeys);
         }
@@ -1883,9 +1951,8 @@ final class HelperCallbackController implements AutoCloseable {
         long now = nowElapsed();
         long wall = wallClock.getAsLong();
         synchronized (lock) {
-            for (int stream : new int[]{CollectorHelperProtocol.STREAM_MAIN, CollectorHelperProtocol.STREAM_SECONDARY}) {
-                for (CollectorHelperDaemon.Address row : stream == CollectorHelperProtocol.STREAM_MAIN
-                    ? mainRows : secondaryRows) {
+            for (int stream : CollectorHelperProtocol.CALLBACK_STREAMS) {
+                for (CollectorHelperDaemon.Address row : rows(stream)) {
                     AcquisitionState state = acquisition(stream).computeIfAbsent(row, unused -> newAcquisition(now));
                     boolean accepted = platform.accepts(new NativeKey(row.dev, row.fid));
                     if (accepted == state.registrationAccepted) continue;
@@ -2085,18 +2152,21 @@ final class HelperCallbackController implements AutoCloseable {
     }
 
     private Map<CollectorHelperDaemon.Address, CallbackValueSource> sources(int stream) {
+        if (stream == CollectorHelperProtocol.STREAM_BUSINESS) return businessSources;
         if (stream == CollectorHelperProtocol.STREAM_MAIN) return mainSources;
         if (stream == CollectorHelperProtocol.STREAM_SECONDARY) return secondarySources;
         throw new IllegalArgumentException("invalid stream: " + stream);
     }
 
     private Map<CollectorHelperDaemon.Address, Long> callbackWatermarks(int stream) {
+        if (stream == CollectorHelperProtocol.STREAM_BUSINESS) return businessCallbackWatermarks;
         if (stream == CollectorHelperProtocol.STREAM_MAIN) return mainCallbackWatermarks;
         if (stream == CollectorHelperProtocol.STREAM_SECONDARY) return secondaryCallbackWatermarks;
         throw new IllegalArgumentException("invalid stream: " + stream);
     }
 
     private Map<CollectorHelperDaemon.Address, AcquisitionState> acquisition(int stream) {
+        if (stream == CollectorHelperProtocol.STREAM_BUSINESS) return businessAcquisition;
         if (stream == CollectorHelperProtocol.STREAM_MAIN) return mainAcquisition;
         if (stream == CollectorHelperProtocol.STREAM_SECONDARY) return secondaryAcquisition;
         throw new IllegalArgumentException("invalid stream: " + stream);
@@ -2147,6 +2217,7 @@ final class HelperCallbackController implements AutoCloseable {
         LinkedHashSet<NativeKey> result = new LinkedHashSet<>();
         if (main) result.addAll(mainKeys);
         if (secondary) result.addAll(secondaryKeys);
+        if (desired[4]) result.addAll(businessKeys);
         return result;
     }
 
@@ -2236,27 +2307,28 @@ final class HelperCallbackController implements AutoCloseable {
 
                 List<TelemetryCallbackBatch> pending = new ArrayList<>();
                 synchronized (lock) {
-                    for (int stream = 1; stream <= 2; stream++) {
+                    for (int stream : CollectorHelperProtocol.CALLBACK_STREAMS) {
                         ++flushTokens[stream];
                         if (flushTasks[stream] != null) flushTasks[stream].cancel(false);
                     }
                     captureEnabled[CollectorHelperProtocol.STREAM_MAIN] = false;
                     captureEnabled[CollectorHelperProtocol.STREAM_SECONDARY] = false;
+                    captureEnabled[4] = false;
                     fenceActive[CollectorHelperProtocol.STREAM_MAIN] = true;
                     fenceActive[CollectorHelperProtocol.STREAM_SECONDARY] = true;
+                    fenceActive[4] = true;
                     pending.addAll(drainAllLocked(CollectorHelperProtocol.STREAM_MAIN));
                     pending.addAll(drainAllLocked(CollectorHelperProtocol.STREAM_SECONDARY));
+                    pending.addAll(drainAllLocked(4));
                 }
                 for (TelemetryCallbackBatch batch : pending) submitBatch(batch);
-                for (int stream = CollectorHelperProtocol.STREAM_MAIN;
-                     stream <= CollectorHelperProtocol.STREAM_SECONDARY; stream++) {
+                for (int stream : CollectorHelperProtocol.CALLBACK_STREAMS) {
                     streamWorkers[stream].shutdown();
                 }
                 streamWorkersShutdown = true;
             }
 
-            for (int stream = CollectorHelperProtocol.STREAM_MAIN;
-                 stream <= CollectorHelperProtocol.STREAM_SECONDARY; stream++) {
+            for (int stream : CollectorHelperProtocol.CALLBACK_STREAMS) {
                 while (!streamWorkers[stream].isTerminated()) {
                     long remaining = budget - (System.nanoTime() - started);
                     if (remaining <= 0L) break;
@@ -2265,7 +2337,7 @@ final class HelperCallbackController implements AutoCloseable {
                 }
             }
             streamWorkersTerminated = streamWorkers[CollectorHelperProtocol.STREAM_MAIN].isTerminated() &&
-                streamWorkers[CollectorHelperProtocol.STREAM_SECONDARY].isTerminated();
+                streamWorkers[CollectorHelperProtocol.STREAM_SECONDARY].isTerminated() && streamWorkers[4].isTerminated();
             long remaining = budget - (System.nanoTime() - started);
             if (remaining > 0L && !registrationWorker.isTerminated()) {
                 try { registrationWorker.awaitTermination(remaining, TimeUnit.NANOSECONDS); }

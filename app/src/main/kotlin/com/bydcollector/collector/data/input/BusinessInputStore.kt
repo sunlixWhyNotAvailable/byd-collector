@@ -34,7 +34,8 @@ class BusinessInputStore(
     private val database: () -> SQLiteDatabase,
     private val currentBootId: () -> String? = { null },
     private val nowMs: () -> Long = System::currentTimeMillis,
-    private val businessInputKeys: Set<String> = BusinessInputCheckpointKeys.ALL
+    private val businessInputKeys: Set<String> = BusinessInputCheckpointKeys.ALL,
+    private val sourceStream: Int = 1
 ) {
     private data class HistoryRange(val boot: String, val from: Long, val through: Long)
     private val historyBounds = object : LinkedHashMap<HistoryRange, LongRange>(32, .75f, true) {
@@ -91,10 +92,10 @@ class BusinessInputStore(
         delivery: CallbackDelivery
     ) {
         check(db.inTransaction()) { "business callback enqueue requires a transaction" }
-        if (batch.stream != 1) return
+        if (batch.stream != sourceStream && !(sourceStream == 4 && batch.stream == 1)) return
         require(eventIds.size == batch.events.size) { "callback journal references do not match batch" }
         require(boundaryIds.size == batch.boundaries.size) { "continuity journal references do not match batch" }
-        val sessionId = activeSessionId(db)
+        val sessionId = if (sourceStream == 4) null else activeSessionId(db)
         val ordered = buildList {
             batch.events.zip(eventIds).forEach { (event, id) -> add(OrderedCallbackRecord(event.sequence, id, event, null)) }
             batch.boundaries.zip(boundaryIds).forEach { (boundary, id) ->
@@ -859,6 +860,7 @@ class BusinessInputStore(
     }
 
     private fun isBusinessCallbackEvent(event: TelemetryCallbackBatch.Event): Boolean {
+        if (event.quality == "get_evidence") return false
         val tx = when (event.nativeType) {
             TelemetryCallbackBatch.TYPE_INT -> DirectFidRegistry.TX_GET_INT
             TelemetryCallbackBatch.TYPE_FLOAT -> DirectFidRegistry.TX_GET_FLOAT
@@ -946,7 +948,7 @@ class BusinessInputStore(
             expressions += "v.${quoteIdentifier(PollValueColumns.raw(key))} AS raw_$index"
             expressions += when {
                 PollValueColumns.descId(key) in layout.columns && layout.hasDecodedDictionary ->
-                    "(SELECT d.value FROM decoded_value_dictionary d WHERE d.id = v.${quoteIdentifier(PollValueColumns.descId(key))}) AS desc_$index"
+                    "${PollValueColumns.decodedExpression(key, layout.columns)} AS desc_$index"
                 PollValueColumns.descId(key) in layout.columns ->
                     error("poll $pollId has descriptor IDs but no decoded value dictionary")
                 PollValueColumns.desc(key) in layout.columns ->

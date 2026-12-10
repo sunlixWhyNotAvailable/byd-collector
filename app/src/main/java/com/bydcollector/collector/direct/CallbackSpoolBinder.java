@@ -14,15 +14,16 @@ public final class CallbackSpoolBinder implements AutoCloseable {
     public static final int MAX_REPLY_BYTES = 256 * 1024;
     private final CallbackSpool main;
     private final CallbackSpool secondary;
+    private final CallbackSpool business;
     private final String helperBootId;
     private final String helperGeneration;
     @SuppressWarnings("unchecked")
     private final ArrayDeque<LiveRecord>[] live = new ArrayDeque[] {
-        new ArrayDeque<>(), new ArrayDeque<>(), new ArrayDeque<>()
+        new ArrayDeque<>(), new ArrayDeque<>(), new ArrayDeque<>(), null, new ArrayDeque<>()
     };
-    private final AtomicLongArray retainedLiveBytes = new AtomicLongArray(3);
-    private final Object[] streamLocks = { null, new Object(), new Object() };
-    private final ReadyWaiter[] waiters = new ReadyWaiter[3];
+    private final AtomicLongArray retainedLiveBytes = new AtomicLongArray(5);
+    private final Object[] streamLocks = { null, new Object(), new Object(), null, new Object() };
+    private final ReadyWaiter[] waiters = new ReadyWaiter[5];
     private final ScheduledExecutorService ageFlush = Executors.newSingleThreadScheduledExecutor(task -> {
         Thread thread = new Thread(task, "byd-callback-memory-flush");
         thread.setDaemon(true);
@@ -35,7 +36,7 @@ public final class CallbackSpoolBinder implements AutoCloseable {
     }
 
     CallbackSpoolBinder(CallbackSpool main, CallbackSpool secondary) {
-        this(main, secondary, "test-boot", "test-generation");
+        this(main, secondary, main.openSibling("business"), "test-boot", "test-generation");
     }
 
     CallbackSpoolBinder(String helperBootId, String helperGeneration) {
@@ -45,11 +46,18 @@ public final class CallbackSpoolBinder implements AutoCloseable {
     private CallbackSpoolBinder(
         CallbackSpool main, CallbackSpool secondary, String helperBootId, String helperGeneration
     ) {
+        this(main, secondary, CallbackSpool.openBusiness(), helperBootId, helperGeneration);
+    }
+
+    private CallbackSpoolBinder(
+        CallbackSpool main, CallbackSpool secondary, CallbackSpool business, String helperBootId, String helperGeneration
+    ) {
         if (main == null || secondary == null) throw new IllegalArgumentException("callback spools are required");
         if (helperBootId == null || helperBootId.isEmpty() || helperGeneration == null || helperGeneration.isEmpty()) {
             throw new IllegalArgumentException("helper callback identity is required");
         }
         this.main = main; this.secondary = secondary;
+        this.business = business;
         this.helperBootId = helperBootId;
         this.helperGeneration = helperGeneration;
         startAgeFlush();
@@ -59,7 +67,7 @@ public final class CallbackSpoolBinder implements AutoCloseable {
         ageFlush.scheduleWithFixedDelay(() -> {
             if (closed) return;
             try {
-                for (int stream = 1; stream <= 2; stream++) spillExpired(stream, System.nanoTime() / 1_000_000L);
+                for (int stream : CollectorHelperProtocol.CALLBACK_STREAMS) spillExpired(stream, System.nanoTime() / 1_000_000L);
             } catch (Exception ignored) { /* Retained data remains available for the next retry or shutdown spill. */ }
         }, 1L, 1L, TimeUnit.SECONDS);
     }
@@ -67,6 +75,7 @@ public final class CallbackSpoolBinder implements AutoCloseable {
     CallbackSpool spool(int stream) {
         if (stream == CollectorHelperProtocol.STREAM_MAIN) return main;
         if (stream == CollectorHelperProtocol.STREAM_SECONDARY) return secondary;
+        if (stream == CollectorHelperProtocol.STREAM_BUSINESS) return business;
         throw new IllegalArgumentException("invalid callback stream");
     }
 
@@ -426,7 +435,7 @@ public final class CallbackSpoolBinder implements AutoCloseable {
         ageFlush.shutdown();
         boolean persisted = true;
         RuntimeException failure = null;
-        for (int stream = 1; stream <= 2; stream++) {
+        for (int stream : CollectorHelperProtocol.CALLBACK_STREAMS) {
             ReadyWaiter waiter;
             synchronized (streamLock(stream)) {
                 waiter = takeWaiterLocked(stream);
@@ -442,6 +451,7 @@ public final class CallbackSpoolBinder implements AutoCloseable {
         if (persisted) {
             main.close();
             secondary.close();
+            business.close();
         }
         return persisted;
     }

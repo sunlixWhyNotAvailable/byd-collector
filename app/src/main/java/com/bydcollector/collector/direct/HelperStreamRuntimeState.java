@@ -10,11 +10,12 @@ final class HelperStreamRuntimeState {
 
     private final StreamState main = new StreamState();
     private final StreamState secondary = new StreamState();
+    private final StreamState business = new StreamState();
     private String sessionNonce;
     private long controllerToken;
 
     synchronized ControlResult claim(String nonce, int desiredMask, long nowMs) {
-        if (!validNonce(nonce) || desiredMask < 0 || desiredMask > 3) {
+        if (!validNonce(nonce) || desiredMask < 0 || desiredMask > 7) {
             return result(CollectorHelperProtocol.STATUS_INVALID_REQUEST, 0, nowMs, "invalid claim");
         }
         if (nonce.equals(sessionNonce) && controllerToken != 0L) {
@@ -24,6 +25,7 @@ final class HelperStreamRuntimeState {
         controllerToken = newToken();
         replace(main, (desiredMask & DESIRED_MAIN) != 0);
         replace(secondary, (desiredMask & DESIRED_SECONDARY) != 0);
+        replace(business, (desiredMask & CollectorHelperProtocol.STREAM_BUSINESS) != 0);
         return result(CollectorHelperProtocol.STATUS_OK, 0, nowMs, null);
     }
 
@@ -221,7 +223,8 @@ final class HelperStreamRuntimeState {
     synchronized StreamView[] streamViews(long nowMs) {
         expire(main, nowMs);
         expire(secondary, nowMs);
-        return new StreamView[] { streamView(main, nowMs), streamView(secondary, nowMs) };
+        expire(business, nowMs);
+        return new StreamView[] { streamView(main, nowMs), streamView(secondary, nowMs), streamView(business, nowMs) };
     }
 
     private StreamView streamView(StreamState value, long nowMs) {
@@ -266,14 +269,16 @@ final class HelperStreamRuntimeState {
     private ControlResult result(int status, int selectedStream, long nowMs, String error) {
         expire(main, nowMs);
         expire(secondary, nowMs);
+        expire(business, nowMs);
         StreamState selected = stream(selectedStream);
         long expiry = selected != null && selected.desired ? selected.leaseExpiresMs : 0L;
-        return new ControlResult(status, controllerToken, main.epoch, secondary.epoch, expiry, error);
+        return new ControlResult(status, controllerToken, main.epoch, secondary.epoch, business.epoch, expiry, error);
     }
 
     private StreamState stream(int stream) {
         if (stream == CollectorHelperProtocol.STREAM_MAIN) return main;
         if (stream == CollectorHelperProtocol.STREAM_SECONDARY) return secondary;
+        if (stream == CollectorHelperProtocol.STREAM_BUSINESS) return business;
         return null;
     }
 
@@ -313,17 +318,23 @@ final class HelperStreamRuntimeState {
         final long controllerToken;
         final long mainEpoch;
         final long secondaryEpoch;
+        final long businessEpoch;
         final long leaseExpiresElapsedMs;
         final String error;
 
+        ControlResult(int status, long token, long mainEpoch, long secondaryEpoch, long expiry, String error) {
+            this(status, token, mainEpoch, secondaryEpoch, 0L, expiry, error);
+        }
+
         ControlResult(
-            int status, long controllerToken, long mainEpoch, long secondaryEpoch,
+            int status, long controllerToken, long mainEpoch, long secondaryEpoch, long businessEpoch,
             long leaseExpiresElapsedMs, String error
         ) {
             this.status = status;
             this.controllerToken = controllerToken;
             this.mainEpoch = mainEpoch;
             this.secondaryEpoch = secondaryEpoch;
+            this.businessEpoch = businessEpoch;
             this.leaseExpiresElapsedMs = leaseExpiresElapsedMs;
             this.error = error;
         }

@@ -28,7 +28,7 @@ internal fun normalizedSourceMatchesSeed(
     if (owner != null && (stamp.bootId != owner.bootId || stamp.generatorId == null ||
             stamp.generatorId != owner.generatorId || stamp.sourceEpoch != owner.sourceEpoch)) return false
     return when (seedKind) {
-        "callback" -> stamp.kind == NormalizedSourceKind.CALLBACK && stamp.identity == seedIdentity
+        "callback", "get_event" -> stamp.kind == NormalizedSourceKind.CALLBACK && stamp.identity == seedIdentity
         "get" -> stamp.kind == NormalizedSourceKind.POLL &&
             stamp.identity == normalizedGetSeedIdentity(seedIdentity, seedRecordSequence)
         else -> false

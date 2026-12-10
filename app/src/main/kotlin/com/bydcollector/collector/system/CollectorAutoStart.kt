@@ -516,6 +516,7 @@ object CollectorAutoStart {
         demand.recoveryActions().forEach { action ->
             when (action) {
                 RuntimeRecoveryAction.MAIN -> CollectorServiceController.start(context, forceKeepAliveStatusCheck)
+                RuntimeRecoveryAction.BUSINESS -> CollectorServiceController.reconcileTelegram(context, unblockBlocked = false)
                 RuntimeRecoveryAction.DEBUG -> CollectorServiceController.reconcileDebug(context)
                 RuntimeRecoveryAction.MQTT -> CollectorServiceController.reconcileMqttExport(context)
                 RuntimeRecoveryAction.INFLUX -> CollectorServiceController.reconcileInfluxExport(context)

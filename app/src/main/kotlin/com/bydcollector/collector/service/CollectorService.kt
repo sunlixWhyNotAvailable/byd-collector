@@ -217,6 +217,13 @@ class CollectorService : Service() {
     private lateinit var secondaryCallbackIntake: CallbackIntakeWorker
     private lateinit var callbackNormalizer: CallbackNormalizationWorker
     private lateinit var deferredEnergyWorker: CallbackNormalizationWorker
+    private lateinit var businessStore: TelemetryStore
+    private lateinit var businessIntake: CallbackIntakeWorker
+    private lateinit var businessNormalizer: CallbackNormalizationWorker
+    private lateinit var mainBusinessProjectionWorker: CallbackNormalizationWorker
+    @Volatile private var mainProjectionGeneration: String? = null
+    private val businessConsumerOwner = Any()
+    @Volatile private var businessLegacyReady = false
     private lateinit var businessWorker: CallbackNormalizationWorker
     private val mainPollFailure = java.util.concurrent.atomic.AtomicReference<PollCycleResult?>(null)
     private val lastMainCallbackCommitWallMs = AtomicLong(0L)
@@ -226,7 +233,7 @@ class CollectorService : Service() {
     private val businessTimerHelper = DirectVehicleHelperClient()
     private var nextBusinessCleanupElapsedMs = 0L
     private var businessCleanupFailure: String? = null
-    private val observedCallbackLoss = arrayOfNulls<String>(2)
+    private val observedCallbackLoss = arrayOfNulls<String>(4)
     private var businessGeneration: String? = null
     private var businessInputs: Map<String, NormalizedSourceInput> = emptyMap()
     private var businessContinuity: Map<String, BusinessInputContinuity> = emptyMap()
@@ -246,17 +253,19 @@ class CollectorService : Service() {
     private lateinit var energyCoordinator: EnergySessionCoordinator
     private var energyHydrated = false
     private val secondaryCallbackFinished = AtomicBoolean(true)
-    private val callbackDiagnosticQueued = arrayOf(AtomicBoolean(false), AtomicBoolean(false))
-    private val callbackBacklogBytes = arrayOf(AtomicLong(0L), AtomicLong(0L))
+    private val callbackDiagnosticQueued = Array(4) { AtomicBoolean(false) }
+    private val callbackBacklogBytes = Array(4) { AtomicLong(0L) }
     private val appProcessWindow = BoundedProcessWindow(SystemClock::elapsedRealtime, android.os.Process::getElapsedCpuTime)
     private val diagnosticOwners = mutableMapOf<Int, Any>() // guarded by appProcessWindow
     private data class NormalizationProgress(val processed: Int, val oldestWallMs: Long?, val completedWallMs: Long, val hasMore: Boolean)
     @Volatile private var normalizationProgress: NormalizationProgress? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val collectionPolicyListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == CollectorSettings.KEY_AUTO_START || key == CollectorSettings.KEY_DEBUG_AUTO_START) {
+        if (key == CollectorSettings.KEY_AUTO_START || key == CollectorSettings.KEY_DEBUG_AUTO_START ||
+            key == CollectorSettings.KEY_TELEGRAM_ENABLED || key == CollectorSettings.KEY_TRIP_HISTORY) {
             mainHandler.post {
                 if (running.get()) {
+                    if (runtimeInitialized) reconcileBusinessRuntime()
                     configureDesiredStreams()
                     reconcilePersistedHelperStateAsync()
                 }
@@ -527,6 +536,7 @@ class CollectorService : Service() {
             try {
                 startupPhase("main_store_open") { BydCollectorApplication.store(applicationContext) }
                 if (serviceDestroyed.get()) return@execute
+                startupPhase("business_store_open") { (applicationContext as BydCollectorApplication).businessStore() }
                 startupPhase("trips_store_open") { BydCollectorApplication.trips(applicationContext) }
                 mainHandler.post {
                     if (serviceDestroyed.get()) return@post
@@ -603,6 +613,8 @@ class CollectorService : Service() {
             )
         )
         store = BydCollectorApplication.store(applicationContext)
+        businessStore = (applicationContext as BydCollectorApplication).businessStore()
+        businessLegacyReady = com.bydcollector.collector.data.local.BusinessRuntimeStorage.legacyReplayComplete(businessStore)
         settings = CollectorSettings(applicationContext, store)
         if (!settings.isUserShutdownRequested()) {
             historicalEnergyGeneration = application.beginHistoricalEnergyBackfillOwner()
@@ -639,6 +651,20 @@ class CollectorService : Service() {
                 store.recordEvent("callback_normalization_error", "Main callback normalization failed", error.diagnosticDetail())
             }
         )
+        businessNormalizer = CallbackNormalizationWorker(
+            threadName = "byd-business-normalizer",
+            drainPage = {
+                val result = businessStore.normalizePendingCallbackPage(vehicleStateNormalizer, 64)
+                result.hasMore
+            },
+            onFault = { error -> businessStore.recordEvent("business_normalization_error", "Business normalization failed", error.diagnosticDetail()) }
+        )
+        mainBusinessProjectionWorker = CallbackNormalizationWorker(
+            threadName = "byd-main-business-projection",
+            drainPage = { drainMainBusinessProjection() },
+            onFault = { error -> businessStore.recordEvent("business_main_projection_pending", "Main projection retained for retry", error.diagnosticDetail()) }
+        )
+        businessIntake = createCallbackIntake(CollectorHelperProtocol.STREAM_BUSINESS)
         mainCallbackIntake = createCallbackIntake(CollectorHelperProtocol.STREAM_MAIN)
         secondaryCallbackIntake = createCallbackIntake(CollectorHelperProtocol.STREAM_SECONDARY)
         mqttCoordinator = createMqttCoordinator(processMqttClientFacade)
@@ -856,6 +882,7 @@ class CollectorService : Service() {
             ACTION_START -> reconcileCollection(forceKeepAliveStatusCheck = forceKeepAliveStatusCheck)
         }
         if (!stickyRestart) reconcilePendingCutoverArchiveStorage(action)
+        reconcileBusinessRuntime()
         configureDesiredStreams()
         reconcilePersistedHelperStateAsync()
         reconcileAccessSelfCheckSchedule()
@@ -895,6 +922,9 @@ class CollectorService : Service() {
             kpiVisibilityListenerAttached = false
         }
         signalKpiWorker()
+        if (::businessIntake.isInitialized) businessIntake.stopAndJoin(0L)
+        if (::businessNormalizer.isInitialized) businessNormalizer.stopAndJoin(0L)
+        if (::mainBusinessProjectionWorker.isInitialized) mainBusinessProjectionWorker.stopAndJoin(0L)
         if (::businessWorker.isInitialized) businessWorker.stopAndJoin(0L)
         scheduleBusinessTimer(false)
         if (::deferredEnergyWorker.isInitialized) deferredEnergyWorker.stopAndJoin(0L)
@@ -1092,8 +1122,7 @@ class CollectorService : Service() {
                 if (ownsCurrentPollerSlot()) {
                     mainCallbackIntake.stopAndJoin(0L)
                     callbackNormalizer.stopAndJoin(0L)
-                    businessWorker.stopAndJoin(0L)
-                    scheduleBusinessTimer(false)
+                    mainBusinessProjectionWorker.stopAndJoin(0L)
                 }
                 DirectStreamController.releaseLease(CollectorHelperProtocol.STREAM_MAIN, mainConsumerOwner)
             }
@@ -1111,20 +1140,35 @@ class CollectorService : Service() {
         var retainedOwnerChecked = false
         return CallbackIntakeWorker(
             threadName = "byd-callback-intake-$stream",
-            ready = { DirectStreamController.credentials(stream) != null },
+            ready = {
+                if (stream == CollectorHelperProtocol.STREAM_BUSINESS && DirectStreamController.credentials(stream) == null) {
+                    val launcher = DirectTelemetryClient(applicationContext, helper = helper,
+                        expectedOwnerMode = DirectHelperOwnerMode.APP_GAP_SPOOL,
+                        ensureStreamReady = { DirectStreamController.ensureReady(stream) })
+                    launcher.ensureHelperReady()?.let { error("${it.category}: ${it.message}") }
+                    transferLegacyBusinessTail()
+                    DirectStreamController.ensureConsumerReady(stream, businessConsumerOwner) {
+                        running.get() && settings.runtimeDemand().business
+                    }.also { ready ->
+                        if (ready) mainHandler.post {
+                            if (running.get() && !settings.isUserShutdownRequested()) reconcileBusinessRuntime()
+                        }
+                    }
+                } else DirectStreamController.credentials(stream) != null
+            },
             drain = {
                 val ticket = telegramTelemetryHealth.beginObservation()
                 try {
-                    val retainedOwners = if (stream == CollectorHelperProtocol.STREAM_MAIN && !retainedOwnerChecked)
-                        (applicationContext as BydCollectorApplication).withDatabaseRead {
-                            store.loadBusinessInputContinuityCheckpoint().values.mapNotNull {
+                    val retainedOwners = if (stream == CollectorHelperProtocol.STREAM_BUSINESS && !retainedOwnerChecked)
+                        (applicationContext as BydCollectorApplication).withBusinessDatabaseRead {
+                            businessStore.loadBusinessInputContinuityCheckpoint().values.mapNotNull {
                                 it.helperGeneration?.let { generation -> it.stamp.bootId to generation }
                             }.toSet()
                         } else emptySet()
                     helper.observeCallbackSource(stream, retainedOwners) { loss -> onConfirmedCallbackSourceLoss(stream, loss) }
                     retainedOwnerChecked = true
                 } catch (error: Exception) {
-                    if (stream == CollectorHelperProtocol.STREAM_MAIN && error !is InterruptedException) {
+                    if (stream == CollectorHelperProtocol.STREAM_BUSINESS && error !is InterruptedException) {
                         telegramTelemetryHealth.observe(TelegramTelemetryHealth.Channel.CALLBACK, ticket,
                             error.diagnosticDetail("callback source registration"), System.currentTimeMillis())
                     }
@@ -1138,13 +1182,13 @@ class CollectorService : Service() {
                     helper.awaitCallbackBatch(stream, wake) { loss ->
                         onConfirmedCallbackSourceLoss(stream, loss)
                     }.also {
-                        if (stream == CollectorHelperProtocol.STREAM_MAIN) {
+                        if (stream == CollectorHelperProtocol.STREAM_BUSINESS) {
                             telegramTelemetryHealth.observe(TelegramTelemetryHealth.Channel.CALLBACK,
                                 ticket, null, System.currentTimeMillis())
                         }
                     }
                 } catch (error: Exception) {
-                    if (stream == CollectorHelperProtocol.STREAM_MAIN && error !is InterruptedException) {
+                    if (stream == CollectorHelperProtocol.STREAM_BUSINESS && error !is InterruptedException) {
                         telegramTelemetryHealth.observe(TelegramTelemetryHealth.Channel.CALLBACK,
                             ticket, error.diagnosticDetail("callback wait registration"), System.currentTimeMillis())
                     }
@@ -1171,7 +1215,7 @@ class CollectorService : Service() {
             if (observedCallbackLoss[stream - 1] == identity) return
             observedCallbackLoss[stream - 1] = identity
         }
-        if (stream == CollectorHelperProtocol.STREAM_MAIN) {
+        if (stream == CollectorHelperProtocol.STREAM_BUSINESS) {
             telegramTelemetryHealth.observe(TelegramTelemetryHealth.Channel.CALLBACK,
                 telegramTelemetryHealth.beginObservation(), "${loss.reason}: ${loss.diagnostic}", loss.observedWallMs)
             // The existing business worker retries persistence failures; Binder callbacks never write SQLite.
@@ -1195,9 +1239,9 @@ class CollectorService : Service() {
     private fun queueCallbackDiagnostic(stream: Int, detail: String) {
         reportAppDiagnostics()
         val main = stream == CollectorHelperProtocol.STREAM_MAIN
-        val desired = if (main) settings.isPollingEnabled() else settings.isDebugPollingEnabled()
-        val automatic = if (main) settings.isAutoStartEnabled() else settings.isDebugAutoStartEnabled()
-        val stopped = if (main) settings.isMainManuallyStopped() else settings.isDebugManuallyStopped()
+        val desired = if (stream == 4) settings.runtimeDemand().business else if (main) settings.isPollingEnabled() else settings.isDebugPollingEnabled()
+        val automatic = stream == 4 || if (main) settings.isAutoStartEnabled() else settings.isDebugAutoStartEnabled()
+        val stopped = if (stream == 4) false else if (main) settings.isMainManuallyStopped() else settings.isDebugManuallyStopped()
         val stateDetail = "stream=$stream desired=$desired " +
             "consumer_ready=${DirectStreamController.credentials(stream) != null} " +
             "policy_autonomy=${desired && automatic && !stopped && !settings.isUserShutdownRequested()} $detail"
@@ -1281,7 +1325,7 @@ class CollectorService : Service() {
                 val ticket = telegramTelemetryHealth.beginObservation()
                 try {
                     helper.drainCallbackBatch(stream).also { reply ->
-                        if (stream == CollectorHelperProtocol.STREAM_MAIN &&
+                        if (stream == CollectorHelperProtocol.STREAM_BUSINESS &&
                             reply.status != CollectorHelperProtocol.STATUS_STALE_TOKEN &&
                             reply.status != CollectorHelperProtocol.STATUS_REPLAY_PENDING) {
                             telegramTelemetryHealth.observe(TelegramTelemetryHealth.Channel.CALLBACK, ticket,
@@ -1290,7 +1334,7 @@ class CollectorService : Service() {
                         }
                     }
                 } catch (error: Exception) {
-                    if (stream == CollectorHelperProtocol.STREAM_MAIN && error !is InterruptedException) {
+                    if (stream == CollectorHelperProtocol.STREAM_BUSINESS && error !is InterruptedException) {
                         telegramTelemetryHealth.observe(TelegramTelemetryHealth.Channel.CALLBACK, ticket,
                             error.diagnosticDetail("callback download"), System.currentTimeMillis())
                     }
@@ -1300,16 +1344,18 @@ class CollectorService : Service() {
             importBatch = { batch, digest, delivery ->
                 val application = applicationContext as BydCollectorApplication
                 val previousFailure = mainPollFailure.get()
-                val gate = if (stream == CollectorHelperProtocol.STREAM_MAIN) application.databaseMaintenanceGate
+                val gate = if (stream == CollectorHelperProtocol.STREAM_BUSINESS) application.businessDatabaseGate
+                    else if (stream == CollectorHelperProtocol.STREAM_MAIN) application.databaseMaintenanceGate
                     else application.secondaryDatabaseMaintenanceGate
                 val imported = gate.withRead {
                     if (!running.get() || Thread.currentThread().isInterrupted)
                         throw InterruptedException("Callback owner stopped")
-                    if (stream == CollectorHelperProtocol.STREAM_MAIN) store.importCallbackBatch(batch, digest, delivery)
+                    if (stream == CollectorHelperProtocol.STREAM_BUSINESS) businessStore.importCallbackBatch(batch, digest, delivery)
+                    else if (stream == CollectorHelperProtocol.STREAM_MAIN) store.importCallbackBatch(batch, digest, delivery)
                     else debugStore.importCallbackBatch(batch, digest, delivery)
                 }
                 if (imported is com.bydcollector.collector.data.callback.CallbackImportResult.Committed && !imported.duplicate) {
-                    if (imported.eventCount > 0) {
+                    if (imported.eventCount > 0 && stream != CollectorHelperProtocol.STREAM_BUSINESS) {
                         val main = stream == CollectorHelperProtocol.STREAM_MAIN
                         if (main) lastMainCallbackCommitWallMs.set(System.currentTimeMillis())
                         if (main && previousFailure?.category == "db_write_error")
@@ -1325,9 +1371,13 @@ class CollectorService : Service() {
                             }
                         }
                     }
+                    if (stream == CollectorHelperProtocol.STREAM_BUSINESS) {
+                        businessNormalizer.signal()
+                        businessWorker.signal()
+                    }
                     if (stream == CollectorHelperProtocol.STREAM_MAIN) {
                         callbackNormalizer.signal()
-                        businessWorker.signal()
+
                     }
                 }
                 imported
@@ -1393,7 +1443,7 @@ class CollectorService : Service() {
     private fun drainBusinessPage(maintenanceDrain: Boolean = false): Boolean {
         drainBusinessPageLocked(maintenanceDrain, null)?.let { return it }
         // No business-owner lock or database lease is held across the bounded Binder wait.
-        val status = businessTimerHelper.callbackSpoolStatus(CollectorHelperProtocol.STREAM_MAIN)
+        val status = businessTimerHelper.callbackSpoolStatus(CollectorHelperProtocol.STREAM_BUSINESS)
         return drainBusinessPageLocked(maintenanceDrain, status) ?: false
     }
 
@@ -1401,22 +1451,22 @@ class CollectorService : Service() {
         timerStatus: com.bydcollector.collector.data.direct.CallbackSpoolStatus?): Boolean? = synchronized(businessDrainLock) {
         checkBusinessOwner()
         val application = applicationContext as BydCollectorApplication
-        val selectedStore = store
+        val selectedStore = businessStore
         repeat(4) {
             val loss = pendingMainSourceLoss.peek() ?: return@repeat
-            application.withDatabaseRead {
-                selectedStore.recordAppObservedSourceLoss(loss.helperGeneration, CollectorHelperProtocol.STREAM_MAIN,
+            application.withBusinessDatabaseRead {
+                selectedStore.recordAppObservedSourceLoss(loss.helperGeneration, CollectorHelperProtocol.STREAM_BUSINESS,
                     BusinessInputCheckpointKeys.ALL, loss.reason, loss.diagnostic, LivePollSource.liveBootId,
                     loss.observedWallMs, loss.observedElapsedMs)
             }
             pendingMainSourceLoss.remove(loss)
         }
-        val generation = application.withDatabaseRead { selectedStore.businessInputGeneration() }
+        val generation = application.withBusinessDatabaseRead { selectedStore.businessInputGeneration() }
         val trips = BydCollectorApplication.trips(applicationContext)
         val pendingPage = trips.pendingBusinessPage()
         if (pendingPage != null) {
             check(pendingPage.generation == generation) { "Unfinished business page belongs to another Main generation" }
-            if (application.withDatabaseRead { selectedStore.completedBusinessInputId() } >= pendingPage.entries.last().inputId) {
+            if (application.withBusinessDatabaseRead { selectedStore.completedBusinessInputId() } >= pendingPage.entries.last().inputId) {
                 if (checkNotNull(telegramCoordinator).hasBusinessPageReceipt(pendingPage.key)) {
                     acknowledgeBusinessPage(pendingPage)
                 } else {
@@ -1426,18 +1476,18 @@ class CollectorService : Service() {
             }
         }
         if (businessGeneration != generation) {
-            businessInputs = application.withDatabaseRead { selectedStore.loadBusinessInputCheckpoint() }
-            businessContinuity = application.withDatabaseRead { selectedStore.loadBusinessInputContinuityCheckpoint() }
+            businessInputs = application.withBusinessDatabaseRead { selectedStore.loadBusinessInputCheckpoint() }
+            businessContinuity = application.withBusinessDatabaseRead { selectedStore.loadBusinessInputContinuityCheckpoint() }
             businessGeneration = generation
         }
-        val refs = application.withDatabaseRead { selectedStore.pendingBusinessInputs() }
+        val refs = application.withBusinessDatabaseRead { selectedStore.pendingBusinessInputs() }
             .let { if (pendingPage == null) it else it.take(pendingPage.entries.size) }
         pendingPage?.requireReferences(refs)
         if (refs.isEmpty()) {
             if (SystemClock.elapsedRealtime() >= nextBusinessCleanupElapsedMs) {
                 try {
                     // The business owner prevents a new handoff while both durable frontiers are checked.
-                    application.withDatabaseRead {
+                    application.withBusinessDatabaseRead {
                         check(selectedStore.businessInputGeneration() == generation)
                         checkNotNull(application.telegramStoreOrNull()).reconcileBusinessPageReceipts(
                             generation, selectedStore.completedBusinessInputId(), trips.pendingBusinessPage()?.key)
@@ -1459,7 +1509,7 @@ class CollectorService : Service() {
             val active = synchronized(energyCoordinator) { energyCoordinator.runtimeStatus().active }
             val telegramDue = settings.isTelegramEnabled() &&
                 telegramCoordinator?.detectorDeadlineAtMs?.let { it <= System.currentTimeMillis() } == true
-            if (!maintenanceDrain && (telegramDue || (active && mainPollingRunning.get() &&
+            if (!maintenanceDrain && (telegramDue || (active && businessWorker.isRunning() &&
                 SystemClock.elapsedRealtime() >= nextBusinessTimerElapsedMs))) {
                 if (!businessStatusRetry.isDue(SystemClock.elapsedRealtime())) {
                     scheduleBusinessTimer(true)
@@ -1479,27 +1529,27 @@ class CollectorService : Service() {
                 val proof = if (status.ok)
                     com.bydcollector.collector.data.input.BusinessInputSourceProof(
                         checkNotNull(status.helperBootId), checkNotNull(status.helperGeneration),
-                        CollectorHelperProtocol.STREAM_MAIN, status.sourceEpoch, status.frontierElapsedMs) else null
+                        CollectorHelperProtocol.STREAM_BUSINESS, status.sourceEpoch, status.frontierElapsedMs) else null
                 val elapsed = proof?.frontierElapsedMs ?: SystemClock.elapsedRealtime()
                 val proofDiagnostic = if (status.ok) null else org.json.JSONObject()
                     .put("operation", "callback_status").put("status", status.status)
                     .put("diagnostic", status.error ?: org.json.JSONObject.NULL).toString()
                 val source = businessTimerSource.capture(elapsed)
-                application.withDatabaseRead {
+                application.withBusinessDatabaseRead {
                     selectedStore.enqueueEvaluation(BusinessInputTimerSource(source.identity, source.bootId,
                         checkNotNull(source.generatorId), checkNotNull(source.sequence), System.currentTimeMillis(), elapsed,
-                        proof, proofDiagnostic), sessionId)
+                        proof, proofDiagnostic), null)
                 }
                 nextBusinessTimerElapsedMs = elapsed + 1_000L
                 scheduleBusinessTimer(true)
                 return@synchronized true
             }
-            scheduleBusinessTimer(!maintenanceDrain && active && mainPollingRunning.get())
+            scheduleBusinessTimer(!maintenanceDrain && active && businessWorker.isRunning())
             return@synchronized false
         }
         // Actual journal progress may unblock evaluation before the reserved retry deadline.
         businessStatusRetry.clear()
-        val completed = application.withDatabaseRead { selectedStore.completedBusinessInputId() }
+        val completed = application.withBusinessDatabaseRead { selectedStore.completedBusinessInputId() }
         val oldTripCursor = trips.businessInputCursor()
         val oldEnergyCursor = synchronized(energyCoordinator) { energyCoordinator.runtimeStatus() }
         val legacyPartial = pendingPage == null && (
@@ -1514,7 +1564,7 @@ class CollectorService : Service() {
         var evaluation = synchronized(energyCoordinator) { energyCoordinator.runtimeStatus() }
         for (ref in refs) {
             checkBusinessOwner()
-            val delta = application.withDatabaseRead { selectedStore.loadBusinessInputDelta(ref) }
+            val delta = application.withBusinessDatabaseRead { selectedStore.loadBusinessInputDelta(ref) }
             val source = BusinessInputProjection.source(ref)
             val timestamp = BusinessInputProjection.timestamp(ref)
             val previousInputs = inputs
@@ -1543,7 +1593,7 @@ class CollectorService : Service() {
             val readings = fresh.values.map { it.reading }
             val energyDue = BusinessInputProjection.needsEnergyCheckpoint(ref.kind, changedEnergy, merged.updates.keys, evaluation.active)
             val energyResult = if (energyDue) synchronized(energyCoordinator) {
-                if (application.withDatabaseRead { selectedStore.hasDeferredEnergy() }) {
+                if (application.withBusinessDatabaseRead { selectedStore.hasDeferredEnergy() }) {
                     deferredEnergyWorker.signal()
                     error("Legacy energy receipts must drain before business input ${ref.id}")
                 }
@@ -1631,8 +1681,8 @@ class CollectorService : Service() {
                 }
             }
         }
-        application.withDatabaseRead {
-            check(store === selectedStore && selectedStore.businessInputGeneration() == generation) {
+        application.withBusinessDatabaseRead {
+            check(businessStore === selectedStore && selectedStore.businessInputGeneration() == generation) {
                 "Main database changed before business completion"
             }
             selectedStore.completeBusinessInputs(refs, finalUpdates, finalContinuityUpdates)
@@ -1649,7 +1699,7 @@ class CollectorService : Service() {
         refs: List<BusinessInputRef>, pending: BusinessPage?, maintenanceDrain: Boolean): Boolean {
         val application = applicationContext as BydCollectorApplication
         val trips = BydCollectorApplication.trips(applicationContext)
-        val deltas = application.withDatabaseRead { refs.map(selectedStore::loadBusinessInputDelta) }
+        val deltas = application.withBusinessDatabaseRead { refs.map(selectedStore::loadBusinessInputDelta) }
         val mergeBoot = pending?.mergeBootId ?: LivePollSource.liveBootId
         val coordinator = checkNotNull(telegramCoordinator) { "Telegram owner is not initialized" }
         val telegramGeneration = telegramWorkGeneration.get()
@@ -1661,14 +1711,14 @@ class CollectorService : Service() {
                     "Telegram owner changed before business page"
                 }
                 if (pending == null) coordinator.recoverInitialHistory { boot, throughElapsed ->
-                    val frontier = application.withDatabaseRead { selectedStore.completedBusinessInputId() }
+                    val frontier = application.withBusinessDatabaseRead { selectedStore.completedBusinessInputId() }
                     sequence {
                         var after = 0L
                         while (after < frontier) {
                             checkBusinessOwner()
-                            val history = application.withDatabaseRead {
-                                check(store === selectedStore && selectedStore.businessInputGeneration() == generation) {
-                                    "Main store changed during Telegram history recovery"
+                            val history = application.withBusinessDatabaseRead {
+                                check(businessStore === selectedStore && selectedStore.businessInputGeneration() == generation) {
+                                    "Main businessStore changed during Telegram history recovery"
                                 }
                                 selectedStore.historicalBusinessInputPage(boot, 0L, throughElapsed, after, 512)
                                     .inputs.filter { it.id <= frontier }
@@ -1688,7 +1738,7 @@ class CollectorService : Service() {
                     allowWhilePaused = maintenanceDrain,
                     beforeTransaction = {
                         synchronized(energyCoordinator) {
-                            if (application.withDatabaseRead { selectedStore.hasDeferredEnergy() }) {
+                            if (application.withBusinessDatabaseRead { selectedStore.hasDeferredEnergy() }) {
                                 deferredEnergyWorker.signal()
                                 error("Legacy energy receipts must drain before a business page")
                             }
@@ -1748,19 +1798,36 @@ class CollectorService : Service() {
         val observations = page.entries.filter { it.projectEnergy }.flatMap {
             EnergyTelemetryProjection.observations(checkNotNull(it.energy))
         } + page.locationObservations
-        val summary = application.withDatabaseRead {
-            check(store === selectedStore) { "Main store replaced before business page commit" }
-            selectedStore.completeBusinessPage(generation, refs, updates, continuityUpdates, observations)
+        val projection = mainProjectionGeneration?.takeIf { mainPollingRunning.get() && observations.isNotEmpty() }
+            ?.let { com.bydcollector.collector.data.local.MainBusinessProjection(it, page) }
+        application.withBusinessDatabaseRead {
+            check(businessStore === selectedStore) { "Main businessStore replaced before business page commit" }
+            selectedStore.completeBusinessPage(generation, refs, updates, continuityUpdates, observations, projection)
         }
         businessInputs = inputs
         businessContinuity = continuity
         acknowledgeBusinessPage(page)
-        publishNormalizedWrite(summary, observations)
+        mainBusinessProjectionWorker.signal()
         businessProcessed.addAndGet(refs.size.toLong())
         businessOldestPageWallMs = refs.first().acquiredWallMs
         if (page.entries.any { it.trip?.closedPowerSession == true }) application.historicalEnergyCandidatesChanged(historicalEnergyGeneration)
         if (page.entries.any { it.trip?.confirmedPowerOn == true }) requestTelegramRecovery(RECOVERY_VEHICLE_ON)
         return true
+    }
+
+    private fun drainMainBusinessProjection(maintenance: Boolean = false): Boolean {
+        if (!running.get() || settings.isUserShutdownRequested() || Thread.currentThread().isInterrupted) return false
+        if (!maintenance && !mainPollingRunning.get()) return false
+        val application = applicationContext as BydCollectorApplication
+        return application.withDatabaseRead {
+            val target = store
+            val projection = businessStore.mainBusinessProjections.next(target.businessInputGeneration())
+                ?: return@withDatabaseRead false
+            val summary = target.applyMainBusinessProjection(projection)
+            if (summary != null) publishNormalizedWrite(summary, projection.observations())
+            businessStore.mainBusinessProjections.acknowledge(projection)
+            true
+        }
     }
 
     private fun calculateBusinessPage(generation: String, mergeBoot: String,
@@ -1830,7 +1897,7 @@ class CollectorService : Service() {
         telegram.archiveUnconfirmedBusinessPage(page, uncertain)
         telegram.ensureDeliveryDurable()
         trips.acknowledgeBusinessPage(page.key, uncertain)
-        store.recordEvent(
+        businessStore.recordEvent(
             "business_page_recovery",
             "Main business page committed without Telegram receipt",
             "action=archived_unconfirmed_handoff first_input_id=${page.entries.first().inputId} " +
@@ -1855,7 +1922,7 @@ class CollectorService : Service() {
             val detail = error.diagnosticDetail("Telegram page-receipt cleanup after durable ACK")
             if (businessCleanupFailure != detail) {
                 businessCleanupFailure = detail
-                try { store.recordEvent("business_receipt_cleanup_pending", "Receipt cleanup remains pending", detail) }
+                try { businessStore.recordEvent("business_receipt_cleanup_pending", "Receipt cleanup remains pending", detail) }
                 catch (logging: Exception) { error.addSuppressed(logging); Log.e("BydCollector", "Receipt cleanup diagnostic failed", error) }
             }
         }
@@ -1906,11 +1973,11 @@ class CollectorService : Service() {
         if (BydCollectorApplication.trips(applicationContext).pendingBusinessPage() != null) return false
         var waitingForRetry = false
         val hasMore = synchronized(energyCoordinator) {
-            val pending = (applicationContext as BydCollectorApplication).withDatabaseRead {
-                store.oldestDeferredEnergy(System.currentTimeMillis())
+            val pending = (applicationContext as BydCollectorApplication).withBusinessDatabaseRead {
+                businessStore.oldestDeferredEnergy(System.currentTimeMillis())
             }
             if (pending == null) {
-                val hasPending = (applicationContext as BydCollectorApplication).withDatabaseRead { store.hasDeferredEnergy() }
+                val hasPending = (applicationContext as BydCollectorApplication).withBusinessDatabaseRead { businessStore.hasDeferredEnergy() }
                 waitingForRetry = hasPending
                 return@synchronized hasPending
             }
@@ -1918,13 +1985,13 @@ class CollectorService : Service() {
                 prepareEnergyProjection()
                 val result = energyCoordinator.process(pending.receipt)
                 if (!result.stale) result.pendingProjection?.let(::persistEnergyProjection)
-                (applicationContext as BydCollectorApplication).withDatabaseRead { store.completeDeferredEnergy(pending.id) }
+                (applicationContext as BydCollectorApplication).withBusinessDatabaseRead { businessStore.completeDeferredEnergy(pending.id) }
             } catch (error: Exception) {
                 if (error is InterruptedException) throw error
-                (applicationContext as BydCollectorApplication).withDatabaseRead {
-                    store.deferEnergyRetry(pending.id, pending.retryCount, error, System.currentTimeMillis())
+                (applicationContext as BydCollectorApplication).withBusinessDatabaseRead {
+                    businessStore.deferEnergyRetry(pending.id, pending.retryCount, error, System.currentTimeMillis())
                 }
-                store.recordEvent("energy_deferred_retry", "Deferred energy projection will retry", error.diagnosticDetail())
+                businessStore.recordEvent("energy_deferred_retry", "Deferred energy projection will retry", error.diagnosticDetail())
             }
             true
         }
@@ -1953,14 +2020,14 @@ class CollectorService : Service() {
                     telegramCoordinator?.let { drainTripCompletions(it, watermark) }
                 }
             },
-            recordEvent = store::recordEvent,
+            recordEvent = businessStore::recordEvent,
             onConfirmedPowerOn = { requestTelegramRecovery(RECOVERY_VEHICLE_ON) }
         )
     }
 
     private fun persistLocationObservations(observations: List<NormalizedObservation>) {
-        val summary = store.applyNormalizedObservations(observations)
-        publishNormalizedWrite(summary)
+        businessStore.applyBusinessObservations(observations, mainProjectionGeneration?.takeIf { mainPollingRunning.get() })
+        mainBusinessProjectionWorker.signal()
     }
 
     private fun drainTripCompletions(coordinator: TelegramCoordinator, watermark: Long): Long? {
@@ -2009,6 +2076,7 @@ class CollectorService : Service() {
         }
         demand.recoveryActions().forEach { recoveryAction ->
             when (recoveryAction) {
+                RuntimeRecoveryAction.BUSINESS -> reconcileBusinessRuntime()
                 RuntimeRecoveryAction.MAIN -> reconcileCollection(
                     forceKeepAliveStatusCheck = forceKeepAliveStatusCheck
                 )
@@ -2066,11 +2134,12 @@ class CollectorService : Service() {
                 }
             }
             repair("kpi", kpiWorker?.isAlive != true) { startKpiWorker() }
+            repair("business", demand.business) { reconcileBusinessRuntime() }
             if (demand.main && !mainStartInProgress.get() && !mainStartRetryScheduled) {
                 if (poller.isRunning()) {
-                    repair("main_business", !businessWorker.isRunning()) { check(businessWorker.start()) { "Main business worker still stopping" } }
                     repair("main_normalizer", !callbackNormalizer.isRunning()) { check(callbackNormalizer.start()) { "Main normalizer still stopping" } }
                     repair("main_callback", !mainCallbackIntake.isRunning()) { check(mainCallbackIntake.start()) { "Main callback worker still stopping" } }
+                    repair("main_business_projection", !mainBusinessProjectionWorker.isRunning()) { check(mainBusinessProjectionWorker.start()) { "Main projection worker still stopping" } }
                 } else repair("main", true) { startMainIfNeeded() }
             }
             if (demand.debug && !debugStartInProgress.get() && !debugStartRetryScheduled) {
@@ -2243,13 +2312,89 @@ class CollectorService : Service() {
         }
     }
 
+    /** Drain the retired Main producer before admitting any new Main recording. */
+    private fun transferLegacyBusinessTail() {
+        if (businessLegacyReady) return
+        check(DirectStreamController.ensureReady(CollectorHelperProtocol.STREAM_MAIN)) { "Cannot claim retired Main tail" }
+        val legacy = DirectVehicleHelperClient(retiredCallbackReplay = true)
+        val drain = CallbackBatchDrainCoordinator(
+            download = { legacy.drainCallbackBatch(CollectorHelperProtocol.STREAM_MAIN) },
+            importBatch = { batch, digest, delivery -> businessStore.importCallbackBatch(batch, digest, delivery) },
+            acknowledge = { legacy.acknowledgeCallbackSpool(CollectorHelperProtocol.STREAM_MAIN, it) },
+            quarantine = { descriptor, reason -> legacy.quarantineCallbackSpool(CollectorHelperProtocol.STREAM_MAIN, descriptor, reason) }
+        )
+        while (true) {
+            checkBusinessOwner()
+            val result = drain.drain(4)
+            check(result.blockedReason == null) { "Legacy callback transfer: ${result.blockedReason}" }
+            if (result.drained) break
+        }
+        val pendingLegacy = legacy.pendingWorkerSamples(1)
+        check(pendingLegacy.ok) { "Legacy GET transfer: status=${pendingLegacy.status} ${pendingLegacy.error}" }
+        if (pendingLegacy.samples.isNotEmpty()) {
+        val replaySession = businessStore.openSession(sessionType = "business_legacy_replay")
+        try {
+            TelemetryWorkerReplayCoordinator(
+                store = businessStore,
+                ensureHelper = { null },
+                pendingSamples = legacy::pendingWorkerSamples,
+                acknowledgeSample = legacy::acknowledgeWorkerSample,
+                successfulPollObserver = object : SuccessfulPollObserver {
+                    override fun onSuccessfulPoll(sessionId: Long, pollId: Long, timestamp: String,
+                        readings: List<PollReading>, origin: PollOrigin) = Unit
+                    override fun onSourcePoll(sessionId: Long, pollId: Long, timestamp: String,
+                        readings: List<PollReading>, origin: PollOrigin,
+                        source: com.bydcollector.collector.data.polling.PollSampleSource) {
+                        businessStore.applySourcePollNormalization(pollId, timestamp, source, readings, vehicleStateNormalizer)
+                    }
+                },
+                isActive = { running.get() && !settings.isUserShutdownRequested() && !Thread.currentThread().isInterrupted }
+            ).drainFencedTail(replaySession) { checkBusinessOwner() }
+        } finally { businessStore.endSession(replaySession, "legacy_business_transfer") }
+        }
+        com.bydcollector.collector.data.local.BusinessRuntimeStorage.completeLegacyReplay(businessStore)
+        businessLegacyReady = true
+        businessNormalizer.signal()
+        businessWorker.signal()
+        businessStore.recordEvent("business_legacy_replay_complete", "Retired Main inputs transferred", "stream=4; original Main database retained")
+        mainHandler.post {
+            if (running.get() && !settings.isUserShutdownRequested()) {
+                configureDesiredStreams()
+                if (settings.isPollingEnabled() && !settings.isMainManuallyStopped()) startMainIfNeeded()
+            }
+        }
+    }
+
+    private fun reconcileBusinessRuntime() {
+        requireRuntimeOwner()
+        if (!::businessIntake.isInitialized || settings.isUserShutdownRequested()) return
+        configureDesiredStreams()
+        if (settings.runtimeDemand().business) {
+            ensureForegroundForChannel("Vehicle information active")
+            tripRuntime.resume()
+            if (!businessNormalizer.isRunning()) check(businessNormalizer.start()) { "Business normalizer is stopping" }
+            if (businessLegacyReady && DirectStreamController.credentials(CollectorHelperProtocol.STREAM_BUSINESS) != null &&
+                !businessWorker.isRunning()) check(businessWorker.start()) { "Business consumer is stopping" }
+            if (!businessIntake.isRunning()) check(businessIntake.start()) { "Business intake is stopping" }
+        } else {
+            businessIntake.stopAndJoin(0L)
+            businessNormalizer.stopAndJoin(0L)
+            businessWorker.stopAndJoin(0L)
+            scheduleBusinessTimer(false)
+            DirectStreamController.releaseLease(CollectorHelperProtocol.STREAM_BUSINESS)
+        }
+    }
+
     private fun configureDesiredStreams() {
         val userShutdown = settings.isUserShutdownRequested()
         DirectStreamController.configureDesired(
-            main = !userShutdown && settings.isPollingEnabled() && !settings.isMainManuallyStopped(),
+            main = !userShutdown && settings.isPollingEnabled() && !settings.isMainManuallyStopped() &&
+                (!settings.runtimeDemand().business || businessLegacyReady),
             secondary = !userShutdown && settings.isDebugPollingEnabled() && !settings.isDebugManuallyStopped(),
-            mainAutonomous = !userShutdown && settings.isAutoStartEnabled() && !settings.isMainManuallyStopped(),
-            secondaryAutonomous = !userShutdown && settings.isDebugAutoStartEnabled() && !settings.isDebugManuallyStopped()
+            mainAutonomous = !userShutdown && settings.isAutoStartEnabled() && !settings.isMainManuallyStopped() &&
+                (!settings.runtimeDemand().business || businessLegacyReady),
+            secondaryAutonomous = !userShutdown && settings.isDebugAutoStartEnabled() && !settings.isDebugManuallyStopped(),
+            business = !userShutdown && (settings.isTripHistoryEnabled() || settings.isTelegramEnabled())
         )
     }
 
@@ -2353,9 +2498,13 @@ class CollectorService : Service() {
     }
 
     private fun startMainIfNeeded() {
+        if (settings.runtimeDemand().business && !businessLegacyReady) {
+            reconcileBusinessRuntime()
+            return
+        }
         if (settings.isUserShutdownRequested()) return
         if (maintenanceBlocksRuntimeStart()) return
-        if (poller.isStopping() || mainCallbackIntake.isStopping() || callbackNormalizer.isStopping() || businessWorker.isStopping()) {
+        if (poller.isStopping() || mainCallbackIntake.isStopping() || callbackNormalizer.isStopping() || mainBusinessProjectionWorker.isStopping()) {
             setMainRuntime(RuntimeActionStatus.STARTING)
             if (!mainStartRetryScheduled) {
                 mainStartRetryScheduled = true
@@ -2380,6 +2529,7 @@ class CollectorService : Service() {
                     if (!mainStartStillCurrent(startGeneration)) return@withDatabaseRead
                     val startingStore = store
                     val opened = startupPhase("main_session_open") { startingStore.openSession() }
+                    val openedProjectionGeneration = startingStore.businessInputGeneration()
                     var accepted = false
                     try {
                         if (!mainStartStillCurrent(startGeneration)) return@withDatabaseRead
@@ -2391,13 +2541,13 @@ class CollectorService : Service() {
                         runOnRuntimeOwnerBlocking {
                             if (mainStartStillCurrent(startGeneration)) {
                                 sessionId = opened
-                                tripRuntime.resume()
-                                check(businessWorker.start()) { "Main previous business consumer has not stopped" }
+                                mainProjectionGeneration = openedProjectionGeneration
                                 check(callbackNormalizer.start()) { "Main previous normalizer has not stopped" }
                                 check(mainCallbackIntake.start()) { "Main previous callback consumer has not stopped" }
                                 check(poller.start(opened)) { "Main previous worker has not stopped" }
                                 accepted = true
                                 mainPollingRunning.set(true)
+                                if (!mainBusinessProjectionWorker.isRunning()) check(mainBusinessProjectionWorker.start())
                                 (applicationContext as BydCollectorApplication)
                                     .historicalEnergyCandidatesChanged(historicalEnergyGeneration)
                                 setMainRuntime(RuntimeActionStatus.RUNNING)
@@ -2807,6 +2957,9 @@ class CollectorService : Service() {
         runCatching { (applicationContext as BydCollectorApplication).updateHints.shutdown() }
         deferredEnergyWorker.requestStopAfterCurrentPage()
         businessWorker.stopAndJoin(0L)
+        businessIntake.stopAndJoin(0L)
+        businessNormalizer.stopAndJoin(0L)
+        mainBusinessProjectionWorker.stopAndJoin(0L)
         scheduleBusinessTimer(false)
         kpiRuntimeGeneration.incrementAndGet()
         kpiLiveMode = false
@@ -2876,7 +3029,10 @@ class CollectorService : Service() {
                 runCatching { callbackNormalizer.awaitStopped(remainingShutdownMs(deadlineElapsedMs)) }.getOrDefault(false)
             }
             val energyStop = workers.submit<Boolean> {
-                val businessStopped = runCatching { businessWorker.awaitStopped(remainingShutdownMs(deadlineElapsedMs)) }.getOrDefault(false)
+                val businessStopped = runCatching { businessWorker.awaitStopped(remainingShutdownMs(deadlineElapsedMs)) &&
+                    businessIntake.awaitStopped(remainingShutdownMs(deadlineElapsedMs)) &&
+                    businessNormalizer.awaitStopped(remainingShutdownMs(deadlineElapsedMs)) &&
+                    mainBusinessProjectionWorker.awaitStopped(remainingShutdownMs(deadlineElapsedMs)) }.getOrDefault(false)
                 businessStopped && runCatching { deferredEnergyWorker.awaitStopped(remainingShutdownMs(deadlineElapsedMs)) }.getOrDefault(false)
             }
             val kpiStop = workers.submit<Boolean> {
@@ -3132,8 +3288,7 @@ class CollectorService : Service() {
     }
 
     private fun stopMain(reason: String) {
-        businessWorker.stopAndJoin(0L)
-        scheduleBusinessTimer(false)
+        mainBusinessProjectionWorker.stopAndJoin(0L)
         mainStartGeneration.incrementAndGet()
         mainHandler.removeCallbacks(mainStartRetryTask)
         mainStartRetryScheduled = false
@@ -3158,9 +3313,6 @@ class CollectorService : Service() {
             else poller.stop()
         }
         if (reason != "user_shutdown") DirectStreamController.releaseLease(CollectorHelperProtocol.STREAM_MAIN)
-        if (::tripRuntime.isInitialized && reason != "service_destroyed" && reason != "user_shutdown") {
-            tripRuntime.pause(reason)
-        }
         mainPollingRunning.set(false)
         if (reason != "user_shutdown") {
             sessionId?.let { openedSessionId ->
@@ -4113,11 +4265,8 @@ class CollectorService : Service() {
     private fun stopRuntimeForMaintenance(operation: DbMaintenanceOperation) {
         check(!isRuntimeOwner()) { "Database maintenance must not wait for workers on the main handler" }
         if (operation != DbMaintenanceOperation.DEBUG_ARCHIVE) {
-            businessWorker.requestStopAfterCurrentPage()
-            scheduleBusinessTimer(false)
-            check(businessWorker.awaitStopped(2_000L)) { "Business input worker did not stop" }
-            deferredEnergyWorker.requestStopAfterCurrentPage()
-            check(deferredEnergyWorker.awaitStopped(2_000L)) { "Deferred energy worker did not stop" }
+            mainBusinessProjectionWorker.requestStopAfterCurrentPage()
+            check(mainBusinessProjectionWorker.awaitStopped(2_000L)) { "Main business projection worker did not stop" }
         }
         val detached = runOnRuntimeOwnerBlocking {
             prepareRuntimeStopForMaintenance(operation)
@@ -4153,21 +4302,14 @@ class CollectorService : Service() {
             maintenanceCoordinator.reportDrainProgress(operation, if (pending.hasMore) null else 0,
                 "нормалізація", "normalization", pending.processedCount > 0)
         } while (pending.hasMore)
-        while (drainBusinessPage(maintenanceDrain = true)) {
-            maintenanceCoordinator.checkDrainCancelled(operation)
-            maintenanceCoordinator.reportDrainProgress(operation, null, "події", "business inputs", true)
+        synchronized(businessDrainLock) {
+            while (drainMainBusinessProjection(maintenance = true)) maintenanceCoordinator.checkDrainCancelled(operation)
         }
-        if (!tripRuntime.pauseAndAwait("database_maintenance")) {
-            maintenanceRuntimeRestoreAllowed.set(false)
-            error("Trip runtime did not pause for database maintenance")
-        }
-
         detached.openedSessionId?.let { openedSessionId ->
             runCatching { store.endSession(openedSessionId, "database_maintenance") }
         }
         resetMqttExecutorForMaintenance()
         resetInfluxExecutorForMaintenance()
-        resetTelegramExecutorForMaintenance()
         resetKeepAliveSupervisorForMaintenance()
     }
 
@@ -4424,10 +4566,8 @@ class CollectorService : Service() {
         dashboardMetricsGeneration.incrementAndGet()
         dashboardUiStateStore.invalidateRowCounts()
         store = newStore
-        businessGeneration = null
-        businessInputs = emptyMap()
-        businessContinuity = emptyMap()
-        energyHydrated = false
+        mainProjectionGeneration = null
+        store.useExternalBusinessOwner()
         settings = CollectorSettings(applicationContext, store)
         dashboardStateProvider = DashboardStateProvider(applicationContext, { store }, settings)
         keepAliveSupervisor.shutdown()
@@ -4861,7 +5001,7 @@ class CollectorService : Service() {
                 done.complete(Unit)
             }) {
                 if (telegramCoordinator === coordinator && settings.isTelegramEnabled() && settings.isTelegramCommandsEnabled()) {
-                    app.withDatabaseRead {
+                    app.withBusinessDatabaseRead {
                         val tripStore = BydCollectorApplication.trips(app)
                         val uk = settings.uiLanguageCode() != "en"
                         val runtime = mapOf(
@@ -5136,6 +5276,8 @@ class CollectorService : Service() {
             influxQueued = influxRequestQueued.get(),
             influxInFlight = influxWorkInFlight.get() > 0,
             influxRetryScheduled = influxRetryScheduled,
+            business = ::businessIntake.isInitialized && businessIntake.isRunning(),
+            kpi = kpiWorker?.isAlive == true,
             influxOwned = influxConnection.owned,
             maintenance = maintenanceActive.get(),
             archiveStorage = archiveStorageOperations.isActive()
@@ -5172,14 +5314,13 @@ class CollectorService : Service() {
     }
 
     private fun handleMainStartFailure(error: RuntimeException) {
+        if (::mainBusinessProjectionWorker.isInitialized) mainBusinessProjectionWorker.stopAndJoin(0L)
         mainStartInProgress.set(false)
         Log.e(TAG, "Main collector start failed", error)
         store.recordEvent("main_start_error", "Main collector start failed", error.diagnosticDetail())
         if (::poller.isInitialized) poller.stop()
         if (::mainCallbackIntake.isInitialized) mainCallbackIntake.stopAndJoin(0L)
         if (::callbackNormalizer.isInitialized) callbackNormalizer.stopAndJoin(0L)
-        if (::businessWorker.isInitialized) businessWorker.stopAndJoin(0L)
-        scheduleBusinessTimer(false)
         mainPollingRunning.set(false)
         sessionId?.let { openedSessionId ->
             runCatching { store.endSession(openedSessionId, "main_start_error") }
@@ -6470,7 +6611,7 @@ class CollectorService : Service() {
                 return null
             }
             TelegramCoordinator(
-            eventStore = store,
+            eventStore = businessStore,
             telegramStore = telegramStore,
             settings = settings,
             normalizer = vehicleStateNormalizer,

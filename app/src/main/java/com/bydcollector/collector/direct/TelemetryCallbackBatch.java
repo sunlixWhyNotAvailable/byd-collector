@@ -60,7 +60,7 @@ public final class TelemetryCallbackBatch {
                                    List<Event> events, List<SourceBoundary> boundaries, int formatVersion) {
         this.bootId = checkedText(bootId, 256, "boot ID");
         this.helperGeneration = checkedText(helperGeneration, 256, "helper generation");
-        if (stream != 1 && stream != 2) throw new IllegalArgumentException("invalid callback stream");
+        if (!CollectorHelperProtocol.isCallbackStream(stream)) throw new IllegalArgumentException("invalid callback stream");
         if (epoch < 0 || batchSequence < 0 || sourceEpoch < 0) throw new IllegalArgumentException("negative callback identity");
         if (formatVersion != VERSION && formatVersion != LEGACY_VERSION) throw new IllegalArgumentException("invalid callback version");
         if (events == null || boundaries == null || events.size() + boundaries.size() < 1 ||
@@ -122,8 +122,12 @@ public final class TelemetryCallbackBatch {
 
     public String eventIdentity(Event event) {
         long identityEpoch = formatVersion == LEGACY_VERSION ? epoch : sourceEpoch;
+        return eventIdentity(bootId, helperGeneration, stream, identityEpoch, event.sequence);
+    }
+
+    public static String eventIdentity(String bootId, String helperGeneration, int stream, long sourceEpoch, long sequence) {
         return "callback:" + component(bootId) + ":" + component(helperGeneration) + ":" +
-            stream + ":" + identityEpoch + ":" + event.sequence;
+            stream + ":" + sourceEpoch + ":" + sequence;
     }
 
     public int formatVersion() { return formatVersion; }
