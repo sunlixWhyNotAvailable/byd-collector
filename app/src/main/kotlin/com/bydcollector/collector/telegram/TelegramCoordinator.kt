@@ -313,7 +313,7 @@ class TelegramCoordinator internal constructor(
     }
 
     fun tick(
-        mainCollectionExpected: Boolean,
+        businessExpected: Boolean,
         health: TelegramTelemetryHealthSnapshot
     ): Long? {
         activateEnabledRuntime() ?: return null
@@ -324,12 +324,12 @@ class TelegramCoordinator internal constructor(
         telegramStore.pruneTelegramDeliveryReceipts(tickAtMs)
         val result = engine.onTick(
             eventConfig(),
-            mainCollectionExpected,
+            businessExpected,
             tickAtMs,
             health
         )
         handle(result)
-        val detail = "expected=$mainCollectionExpected healthy=${health.confirmedHealthy} " +
+        val detail = "expected=$businessExpected healthy=${health.confirmedHealthy} " +
             "failure_since_ms=${result.state.telemetryFailureSinceMs} sent=${result.state.telemetryOutageSent} " +
             "error=${health.error ?: "none"}"
         if (detail != lastTelemetryHealthDiagnostic) {

@@ -1173,13 +1173,13 @@ class TelegramEventEngine(
 
     fun onTick(
         config: TelegramEventConfig,
-        mainCollectionExpected: Boolean,
+        businessExpected: Boolean,
         nowMs: Long,
         health: TelegramTelemetryHealthSnapshot = TelegramTelemetryHealthSnapshot()
     ): TelegramEventResult {
         val events = mutableListOf<TelegramDetectedEvent>()
         val original = state
-        if (!mainCollectionExpected || health.confirmedHealthy) {
+        if (!businessExpected || health.confirmedHealthy) {
             state = state.copy(telemetryExpectedSinceMs = null, telemetryOutageSent = false,
                 telemetryFailureSinceMs = null)
             return persistedResult(events, nowMs, force = state != original || events.isNotEmpty(), config = config)

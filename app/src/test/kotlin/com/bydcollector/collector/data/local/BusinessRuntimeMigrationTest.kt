@@ -9,6 +9,21 @@ import com.bydcollector.collector.data.polling.PollOrigin
 import com.bydcollector.collector.data.normalized.VehicleStateNormalizer
 import com.bydcollector.collector.diagnostics.OperationalEventJournal
 import com.bydcollector.collector.direct.TelemetryCallbackBatch
+import com.bydcollector.collector.service.CollectorSettings
+import com.bydcollector.collector.service.TelegramTelemetryHealth
+import com.bydcollector.collector.service.TelegramEventEngine
+import com.bydcollector.collector.service.TelegramEventConfig
+import com.bydcollector.collector.telegram.TelegramEventType
+import com.bydcollector.collector.telegram.TelegramCoordinator
+import com.bydcollector.collector.data.direct.DirectFidRegistry
+import com.bydcollector.collector.data.input.BusinessInputProjection
+import com.bydcollector.collector.data.input.BusinessInputReducer
+import com.bydcollector.collector.data.normalized.NormalizedSourceInput
+import com.bydcollector.collector.data.input.BusinessInputContinuity
+import com.bydcollector.collector.data.trips.TripDatabaseHelper
+import com.bydcollector.collector.data.trips.TripStore
+import com.bydcollector.collector.service.TripRuntimeCoordinator
+import java.util.concurrent.TimeUnit
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -19,6 +34,140 @@ import kotlin.test.*
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class)
 class BusinessRuntimeMigrationTest {
+    @Test fun durableBusinessCallbacksProduceTripAndTelegramOutboxWithBothCollectionsOff() {
+        val context = RuntimeEnvironment.getApplication()
+        val names = listOf("business-trip-input.db", "business-trip-trips.db", "business-trip-telegram.db")
+        val settings = CollectorSettings(context)
+        settings.setAutoStartEnabled(false); settings.setMainManuallyStopped(true)
+        settings.setDebugAutoStartEnabled(false); settings.setDebugManuallyStopped(true)
+        settings.setTelegramEnabled(true); settings.setTripHistoryEnabled(true)
+        settings.setTelegramEventEnabled(TelegramEventType.TRIP_SUMMARY.key, true)
+        fun open() = TelemetryStore(context, TelemetryDatabaseHelper(context, names[0]),
+            operationalEventJournal = OperationalEventJournal(context), businessSourceStream = 4)
+        val power = "bodywork_power_level"
+        val gear = "gearbox_1011_555745336_5"
+        val speed = "speed_1013_-1807745016_7"
+        val odo = "statistic_1014_1246765072_5"
+        val soc = "statistic_1014_1145045040_5"
+        val telemetry = listOf(power to 0, odo to 100000, soc to 75, gear to 1,
+            power to 2, gear to 4, speed to 20f.toRawBits(), odo to 100010,
+            speed to 0f.toRawBits(), gear to 1, power to 0)
+        val wall = System.currentTimeMillis() - 60_000
+        try {
+            open().use { store ->
+                val events = telemetry.mapIndexed { index, (key, raw) ->
+                    val address = DirectFidRegistry.entries.single { it.key == key }
+                    TelemetryCallbackBatch.Event(index.toLong(), address.dev, address.fid,
+                        if (address.tx == DirectFidRegistry.TX_GET_FLOAT) TelemetryCallbackBatch.TYPE_FLOAT else TelemetryCallbackBatch.TYPE_INT,
+                        raw, null, wall + index * 1000, 1000L + index * 1000, null, "callback")
+                }
+                val raw = TelemetryCallbackBatch("boot", "helper", 4, 1, 1, 1, events, emptyList())
+                assertIs<CallbackImportResult.Committed>(store.importCallbackBatch(raw,
+                    TelemetryCallbackBatch.digest(raw.encode()), CallbackDelivery.REPLAY))
+            }
+            open().use { store -> TripStore(TripDatabaseHelper(context, names[1])).use { trips ->
+                TelegramStore(context, TelegramDatabaseHelper(context, names[2])).use { telegram ->
+                    val runtime = TripRuntimeCoordinator(context, trips, settings::isTripHistoryEnabled, { false }, {},
+                        settings::isTelegramEnabled, {}, store::recordEvent, bootIdProvider = { "boot" })
+                    // A send observer is never invoked: this checks durable generation, not HTTP delivery.
+                    val dispatched = mutableListOf<Any>()
+                    val coordinator = TelegramCoordinator(store, telegram, settings, VehicleStateNormalizer(),
+                        dispatchSend = { dispatched += it })
+                    var inputs = emptyMap<String, NormalizedSourceInput>()
+                    var continuity = emptyMap<String, BusinessInputContinuity>()
+                    try {
+                        val generation = store.businessInputGeneration()
+                        for (ref in store.pendingBusinessInputs()) {
+                            val delta = store.loadBusinessInputDelta(ref)
+                            val merged = BusinessInputReducer.merge(inputs, BusinessInputProjection.incoming(delta), "boot")
+                            val mergedContinuity = BusinessInputReducer.mergeContinuity(continuity, delta.continuityUpdates, "boot", merged.inputs)
+                            inputs = merged.inputs; continuity = mergedContinuity.continuity
+                            val fresh = BusinessInputProjection.freshInputs(inputs, "boot", checkNotNull(ref.acquiredElapsedMs), continuity)
+                            val result = runtime.onBusinessInput(generation, ref.id, ref.sourceIdentity,
+                                BusinessInputProjection.timestamp(ref), fresh.values.map { it.reading },
+                                BusinessInputProjection.observations(VehicleStateNormalizer(), fresh), false,
+                                eventSourceStamp = delta.sourceInputs.values.single().stamp).get(2, TimeUnit.SECONDS)
+                            coordinator.onSourcePoll(0, BusinessInputProjection.timestamp(ref), BusinessInputProjection.source(ref),
+                                delta.readings, PollOrigin.REPLAY, "boot", continuityUpdates = delta.continuityUpdates,
+                                requireCommit = true, startedPowerSessionId = result.takeIf { it.confirmedPowerOn }?.powerSessionId)
+                            store.completeBusinessPage(generation, listOf(ref), merged.updates, mergedContinuity.updates, emptyList())
+                        }
+                        val completion = trips.allPendingCompletions().single()
+                        assertTrue(assertNotNull(completion.session).movementObserved)
+                        assertTrue(checkNotNull(completion.session?.distanceKm) > 0)
+                        assertNotNull(coordinator.acceptTripCompletion(completion, null))
+                        val queued = telegram.diagnosticSnapshot().outboxTotal
+                        assertTrue(queued > 0)
+                        assertNull(coordinator.acceptTripCompletion(completion, null))
+                        assertEquals(queued, telegram.diagnosticSnapshot().outboxTotal)
+                        assertTrue(store.pendingBusinessInputs().isEmpty())
+                        assertTrue(dispatched.isEmpty())
+                    } finally { runtime.close() }
+                }
+            } }
+            open().use { assertTrue(it.pendingBusinessInputs().isEmpty()) }
+            TripStore(TripDatabaseHelper(context, names[1])).use { assertEquals(1, it.allPendingCompletions().size) }
+            TelegramStore(context, TelegramDatabaseHelper(context, names[2])).use { assertTrue(it.diagnosticSnapshot().outboxTotal > 0) }
+            assertFalse(settings.runtimeDemand().main); assertFalse(settings.runtimeDemand().debug)
+        } finally { names.forEach(context::deleteDatabase) }
+    }
+
+    @Test fun businessOnlyHealthTracksActualReaderFailureAndDurableRecovery() {
+        val context = RuntimeEnvironment.getApplication()
+        val name = "business-health.db"
+        val settings = CollectorSettings(context)
+        settings.setAutoStartEnabled(false); settings.setMainManuallyStopped(true)
+        settings.setDebugAutoStartEnabled(false); settings.setDebugManuallyStopped(true)
+        settings.setTelegramEnabled(true)
+        var now = 1000L
+        val health = TelegramTelemetryHealth { now }
+        fun open(stream: Int) = TelemetryStore(context, TelemetryDatabaseHelper(context, name),
+            operationalEventJournal = OperationalEventJournal(context), businessSourceStream = stream)
+        try {
+            // Controlled raw input starts below Binder; no OEM/transport result is substituted.
+            open(4).use { store ->
+                val raw = batch(4, 1, 559)
+                assertIs<CallbackImportResult.Committed>(store.importCallbackBatch(raw,
+                    TelemetryCallbackBatch.digest(raw.encode()), CallbackDelivery.LIVE))
+                health.observe(TelegramTelemetryHealth.Channel.CALLBACK, health.beginObservation(), null, now)
+            }
+            open(1).use { wrongOwner ->
+                // The real reader rejects ownership, rather than an injected exception or failure flag.
+                val failure = assertFailsWith<IllegalStateException> {
+                    health.processBusinessInput { wrongOwner.loadBusinessInputDelta(wrongOwner.pendingBusinessInputs().single()) }
+                }
+                assertContains(failure.message.orEmpty(), "callback raw stream mismatch")
+                assertContains(health.snapshot().error.orEmpty(), failure.message.orEmpty())
+                assertEquals(1, wrongOwner.pendingBusinessInputs().size)
+            }
+            val demand = settings.runtimeDemand()
+            assertFalse(demand.main); assertFalse(demand.debug); assertTrue(demand.business)
+            assertFalse(health.snapshot().confirmedHealthy)
+            val engine = TelegramEventEngine()
+            val config = TelegramEventConfig(setOf(TelegramEventType.TELEMETRY_UNAVAILABLE), 5, 12.0, 1000, 1000)
+            now += 1000
+            assertEquals(listOf(TelegramEventType.TELEMETRY_UNAVAILABLE),
+                engine.onTick(config, demand.business, now, health.snapshot()).events.map { it.type })
+            now += 1000
+            assertTrue(engine.onTick(config, demand.business, now, health.snapshot()).events.isEmpty())
+            open(4).use { store ->
+                health.processBusinessInput {
+                    val refs = store.pendingBusinessInputs()
+                    val delta = store.loadBusinessInputDelta(refs.single())
+                    store.completeBusinessPage(store.businessInputGeneration(), refs,
+                        com.bydcollector.collector.data.input.BusinessInputProjection.incoming(delta),
+                        delta.continuityUpdates, emptyList())
+                }
+                assertTrue(store.pendingBusinessInputs().isEmpty())
+            }
+            assertTrue(health.snapshot().confirmedHealthy)
+            assertEquals(now, health.snapshot().recoveredAtMs)
+            assertNull(health.snapshot().error)
+            assertTrue(engine.onTick(config, demand.business, now, health.snapshot()).events.isEmpty())
+            assertNull(engine.state.telemetryFailureSinceMs)
+        } finally { context.deleteDatabase(name) }
+    }
+
     @Test fun migratedHistoricalTextAndDictionaryDescriptionsBothRemainReadable() {
         val context = RuntimeEnvironment.getApplication()
         val sourceName = "business-text-source.db"
@@ -73,7 +222,10 @@ class BusinessRuntimeMigrationTest {
                 val batch = TelemetryCallbackBatch("boot", "helper", 4, 1, 1, 2, listOf(seed), listOf(boundary))
                 assertIs<CallbackImportResult.Committed>(store.importCallbackBatch(batch,
                     TelemetryCallbackBatch.digest(batch.encode()), CallbackDelivery.LIVE))
-                val delta = store.loadBusinessInputDelta(store.pendingBusinessInputs().last())
+                val deltas = store.pendingBusinessInputs().map(store::loadBusinessInputDelta)
+                assertEquals(558, deltas.first().callbackEvent?.rawBits)
+                assertEquals(4, deltas.first().callbackEvent?.stream)
+                val delta = deltas.last()
                 val state = delta.continuityUpdates.getValue("charging_charge_battery_volt")
                 assertTrue(state.seedValid)
                 assertEquals("get_event", state.seedKind)
@@ -119,7 +271,20 @@ class BusinessRuntimeMigrationTest {
                 open(targetName, 4).use { reopened ->
                     BusinessRuntimeStorage.migrate(reopened.businessDatabase(), source.databaseFile().absolutePath)
                     assertEquals(generation, reopened.businessInputGeneration())
-                    assertEquals(expected.size + 1, reopened.pendingBusinessInputs().size)
+                    val pending = reopened.pendingBusinessInputs()
+                    assertEquals(expected.size + 1, pending.size)
+                    val deltas = pending.map(reopened::loadBusinessInputDelta)
+                    val callback = assertNotNull(deltas.last().callbackEvent)
+                    assertEquals(4, callback.stream)
+                    assertEquals(559, callback.rawBits)
+                    assertEquals(pending.last().sourceIdentity, liveIdentity(callback))
+                    reopened.completeBusinessPage(generation, pending,
+                        com.bydcollector.collector.data.input.BusinessInputProjection.incoming(deltas.last()),
+                        deltas.last().continuityUpdates, emptyList())
+                    assertTrue(reopened.pendingBusinessInputs().isEmpty())
+                    assertEquals(pending.last().id, reopened.completedBusinessInputId())
+                    assertEquals(2L, reopened.businessDatabase().rawQuery("SELECT COUNT(*) FROM raw_callback_events", null)
+                        .use { it.moveToFirst(); it.getLong(0) })
                 }
             }
         } finally { context.deleteDatabase(sourceName); context.deleteDatabase(targetName) }
@@ -128,4 +293,8 @@ class BusinessRuntimeMigrationTest {
     private fun batch(stream: Int, sequence: Long, raw: Int) = TelemetryCallbackBatch("boot", "helper", stream,
         1, sequence, 1, listOf(TelemetryCallbackBatch.Event(sequence, 1009, 1145045000, 1,
             raw, null, 1000 + sequence, 100 + sequence, null, "callback")), emptyList())
+
+    private fun liveIdentity(event: com.bydcollector.collector.data.callback.StoredCallbackEvent) =
+        TelemetryCallbackBatch.eventIdentity(event.bootId, event.helperGeneration, event.stream,
+            checkNotNull(event.sourceEpoch), event.eventSequence)
 }

@@ -92,7 +92,7 @@ class BusinessInputStore(
         delivery: CallbackDelivery
     ) {
         check(db.inTransaction()) { "business callback enqueue requires a transaction" }
-        if (batch.stream != sourceStream && !(sourceStream == 4 && batch.stream == 1)) return
+        if (!acceptsStream(batch.stream)) return
         require(eventIds.size == batch.events.size) { "callback journal references do not match batch" }
         require(boundaryIds.size == batch.boundaries.size) { "continuity journal references do not match batch" }
         val sessionId = if (sourceStream == 4) null else activeSessionId(db)
@@ -768,11 +768,11 @@ class BusinessInputStore(
                    e.source_wall_ms, e.quality, b.delivery
             FROM raw_callback_events e
             JOIN raw_callback_batches b ON b.id = e.batch_id
-            WHERE e.id = ? AND e.stream = 1
+            WHERE e.id = ?
             """.trimIndent(),
             arrayOf(eventId.toString())
         ).use { cursor ->
-            check(cursor.moveToFirst()) { "callback raw reference disappeared: $eventId" }
+            check(cursor.moveToFirst()) { "callback raw record not found: event_id=$eventId input_id=${ref.id}" }
             StoredCallbackEvent(
                 id = cursor.getLong(0),
                 batchId = cursor.getLong(1),
@@ -794,6 +794,16 @@ class BusinessInputStore(
                 quality = cursor.getString(17),
                 delivery = CallbackDelivery.entries.first { it.storageValue == cursor.getString(18) }
             )
+        }
+        check(acceptsStream(event.stream)) {
+            "callback raw stream mismatch: input_id=${ref.id} event_id=$eventId expected=$sourceStream legacy_main=${sourceStream == 4} actual=${event.stream}"
+        }
+        val sourceStamp = normalizedCallbackSourceStamp(
+            event.bootId, event.helperGeneration, event.stream, event.epoch,
+            event.eventSequence, event.receivedWallMs, event.receivedElapsedMs, event.sourceEpoch
+        )
+        check(sourceStamp.identity == ref.sourceIdentity) {
+            "callback raw identity mismatch: input_id=${ref.id} event_id=$eventId expected=${ref.sourceIdentity} actual=${sourceStamp.identity}"
         }
         val actualTx = when (event.nativeType) {
             TelemetryCallbackBatch.TYPE_INT -> DirectFidRegistry.TX_GET_INT
@@ -832,10 +842,6 @@ class BusinessInputStore(
             descValue = if (validValue) DirectValueDecoders.decode(entry, event.rawBits) else null,
             callbackSource = callbackSource
         )
-        val sourceStamp = normalizedCallbackSourceStamp(
-            event.bootId, event.helperGeneration, event.stream, event.epoch,
-            event.eventSequence, event.receivedWallMs, event.receivedElapsedMs, event.sourceEpoch
-        )
         val sourceInput = NormalizedSourceInput(reading = reading, stamp = sourceStamp, sourcePollId = null)
         val continuity = BusinessInputContinuity(
             state = if (validValue) BusinessContinuityState.AVAILABLE else BusinessContinuityState.LOST,
@@ -858,6 +864,8 @@ class BusinessInputStore(
             continuityUpdates = if (event.sourceEpoch != null) mapOf(entry.key to continuity) else emptyMap()
         )
     }
+
+    private fun acceptsStream(stream: Int): Boolean = stream == sourceStream || sourceStream == 4 && stream == 1
 
     private fun isBusinessCallbackEvent(event: TelemetryCallbackBatch.Event): Boolean {
         if (event.quality == "get_evidence") return false

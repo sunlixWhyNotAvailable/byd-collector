@@ -474,7 +474,7 @@ class CollectorService : Service() {
                 onSuccess = ::postTelegramTickSchedule
             ) {
                 coordinator.tick(
-                    mainCollectionExpected = settings.isPollingEnabled() && !settings.isMainManuallyStopped(),
+                    businessExpected = settings.runtimeDemand().business,
                     health = telegramTelemetryHealth.snapshot()
                 )
             }
@@ -1046,47 +1046,14 @@ class CollectorService : Service() {
         )
         val live = PollPersistenceCoordinator(
             store = store,
-            client = object : com.bydcollector.collector.data.remote.TelemetryClient {
-                override fun read(): com.bydcollector.collector.data.remote.TelemetryReadResult {
-                    val ticket = telegramTelemetryHealth.beginObservation()
-                    try {
-                        val result = liveClient.read()
-                        if (isOwnedPollerCurrent() && result !is com.bydcollector.collector.data.remote.TelemetryReadResult.ReplayPending) {
-                            val failure = result as? com.bydcollector.collector.data.remote.TelemetryReadResult.Failure
-                            telegramTelemetryHealth.observe(TelegramTelemetryHealth.Channel.READ, ticket,
-                                failure?.takeUnless { it.fieldFailureOnly }?.let { "${it.category}: ${it.message}" }, System.currentTimeMillis())
-                        }
-                        return result
-                    } catch (error: Exception) {
-                        if (error !is InterruptedException && isOwnedPollerCurrent()) {
-                            telegramTelemetryHealth.observe(TelegramTelemetryHealth.Channel.READ, ticket,
-                                error.diagnosticDetail("telemetry read"), System.currentTimeMillis())
-                        }
-                        throw error
-                    }
-                }
-            },
+            client = liveClient,
             successfulPollObserver = observer,
             isActive = isOwnedPollerCurrent
         )
         val replay = TelemetryWorkerReplayCoordinator(
             store = store,
             ensureHelper = {
-                val ticket = telegramTelemetryHealth.beginObservation()
-                try {
-                    liveClient.ensureHelperReady(ownerMode)?.let { failure ->
-                        val detail = "${failure.category}: ${failure.message}"
-                        if (isOwnedPollerCurrent()) telegramTelemetryHealth.observe(TelegramTelemetryHealth.Channel.READ, ticket,
-                            detail, System.currentTimeMillis())
-                        detail
-                    }
-                } catch (error: Exception) {
-                    if (error !is InterruptedException && isOwnedPollerCurrent()) {
-                        telegramTelemetryHealth.observe(TelegramTelemetryHealth.Channel.READ, ticket,
-                            error.diagnosticDetail("telemetry helper readiness"), System.currentTimeMillis())
-                    }
-                    throw error
-                }
+                liveClient.ensureHelperReady(ownerMode)?.let { failure -> "${failure.category}: ${failure.message}" }
             },
             pendingSamples = helper::pendingWorkerSamples,
             acknowledgeSample = helper::acknowledgeWorkerSample,
@@ -1141,20 +1108,29 @@ class CollectorService : Service() {
         return CallbackIntakeWorker(
             threadName = "byd-callback-intake-$stream",
             ready = {
-                if (stream == CollectorHelperProtocol.STREAM_BUSINESS && DirectStreamController.credentials(stream) == null) {
-                    val launcher = DirectTelemetryClient(applicationContext, helper = helper,
-                        expectedOwnerMode = DirectHelperOwnerMode.APP_GAP_SPOOL,
-                        ensureStreamReady = { DirectStreamController.ensureReady(stream) })
-                    launcher.ensureHelperReady()?.let { error("${it.category}: ${it.message}") }
-                    transferLegacyBusinessTail()
-                    DirectStreamController.ensureConsumerReady(stream, businessConsumerOwner) {
-                        running.get() && settings.runtimeDemand().business
-                    }.also { ready ->
-                        if (ready) mainHandler.post {
-                            if (running.get() && !settings.isUserShutdownRequested()) reconcileBusinessRuntime()
+                try {
+                    if (stream == CollectorHelperProtocol.STREAM_BUSINESS && DirectStreamController.credentials(stream) == null) {
+                        val launcher = DirectTelemetryClient(applicationContext, helper = helper,
+                            expectedOwnerMode = DirectHelperOwnerMode.APP_GAP_SPOOL,
+                            ensureStreamReady = { DirectStreamController.ensureReady(stream) })
+                        launcher.ensureHelperReady()?.let { error("${it.category}: ${it.message}") }
+                        transferLegacyBusinessTail()
+                        DirectStreamController.ensureConsumerReady(stream, businessConsumerOwner) {
+                            running.get() && settings.runtimeDemand().business
+                        }.also { ready ->
+                            if (ready) mainHandler.post {
+                                if (running.get() && !settings.isUserShutdownRequested()) reconcileBusinessRuntime()
+                            }
                         }
+                    } else DirectStreamController.credentials(stream) != null
+                } catch (error: Exception) {
+                    if (stream == CollectorHelperProtocol.STREAM_BUSINESS && error !is InterruptedException) {
+                        telegramTelemetryHealth.observe(TelegramTelemetryHealth.Channel.CALLBACK,
+                            telegramTelemetryHealth.beginObservation(), error.diagnosticDetail("business helper readiness"),
+                            System.currentTimeMillis())
                     }
-                } else DirectStreamController.credentials(stream) != null
+                    throw error
+                }
             },
             drain = {
                 val ticket = telegramTelemetryHealth.beginObservation()
@@ -1440,11 +1416,11 @@ class CollectorService : Service() {
         }
     }
 
-    private fun drainBusinessPage(maintenanceDrain: Boolean = false): Boolean {
-        drainBusinessPageLocked(maintenanceDrain, null)?.let { return it }
+    private fun drainBusinessPage(maintenanceDrain: Boolean = false): Boolean = telegramTelemetryHealth.processBusinessInput {
+        drainBusinessPageLocked(maintenanceDrain, null)?.let { return@processBusinessInput it }
         // No business-owner lock or database lease is held across the bounded Binder wait.
         val status = businessTimerHelper.callbackSpoolStatus(CollectorHelperProtocol.STREAM_BUSINESS)
-        return drainBusinessPageLocked(maintenanceDrain, status) ?: false
+        drainBusinessPageLocked(maintenanceDrain, status) ?: false
     }
 
     private fun drainBusinessPageLocked(maintenanceDrain: Boolean,
