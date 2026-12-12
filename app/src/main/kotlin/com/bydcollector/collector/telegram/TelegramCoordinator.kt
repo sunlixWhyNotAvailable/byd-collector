@@ -9,6 +9,10 @@ import com.bydcollector.collector.data.local.TelegramEnqueueResult
 import com.bydcollector.collector.diagnostics.diagnosticSha256
 import com.bydcollector.collector.data.local.PollReading
 import com.bydcollector.collector.data.input.BusinessInputContinuity
+import com.bydcollector.collector.data.input.BusinessInputDelta
+import com.bydcollector.collector.data.input.BusinessInputStore
+import com.bydcollector.collector.data.input.BusinessPage
+import com.bydcollector.collector.service.TelegramHistoryRepair
 import com.bydcollector.collector.data.normalized.VehicleStateNormalizer
 import com.bydcollector.collector.data.polling.PollOrigin
 import com.bydcollector.collector.data.polling.PollSampleSource
@@ -118,41 +122,74 @@ class TelegramCoordinator internal constructor(
         }
     }
 
-    /** Called on the owner at a completed Main frontier, before the next business page. */
-    internal fun recoverInitialHistory(history: (String, Long) -> Sequence<com.bydcollector.collector.data.input.BusinessInputDelta>) {
-        if (historyRepairAttempted) return
-        val energy = currentEnergySnapshot()
-        if (engine.state.initialSeedRecoveryVersion >= 2 &&
-            (energy?.active != true || engine.state.powerSession?.boundary != null)) return
-        historyRepairAttempted = true
+    private data class HistoryJob(val owner: Long, val key: String, val before: TelegramEventState,
+        val result: CompletableFuture<TelegramHistoryRepair.Result>)
+    private var historyJob: HistoryJob? = null
+    internal val historyRepairRunning: Boolean get() = historyJob?.result?.isDone == false
+
+    /** False keeps the head page unacknowledged while detached replay is in progress. */
+    internal fun recoverInitialHistory(page: BusinessPage, owner: Long, executor: java.util.concurrent.Executor,
+        wake: () -> Unit, checkpoint: (Long?) -> BusinessInputStore.ReplaySeed,
+        history: (String, Long, Long) -> Sequence<BusinessInputDelta>): Boolean {
+        if (historyRepairAttempted) return true
         check(businessBatch == null)
         try {
-            val activeGroup = energy?.active == true && energy.powerSessionId == engine.state.powerEnergyPoint?.powerSessionId
-            val timing = engine.state.detectorTiming
+            val before = engine.state
+            val job = historyJob
+            if (job != null) {
+                if (!job.result.isDone) return false
+                historyJob = null
+                if (job.owner == owner && job.key == page.key && job.before === before) {
+                    val result = job.result.get()
+                    telegramStore.saveTelegramRuntimeState(result.state.toJson(), nowMs())
+                    engine = createEngine(result.state)
+                    detectorDeadlineAtMs = engine.nextDetectorDeadlineAtMs()
+                    historyRepairAttempted = true
+                    eventStore.recordEvent("telegram_initial_history_recovered", "Telegram initial history examined",
+                        "reason=${result.reason} inputs=${result.inputs} restored_keys=${result.restoredKeys} " +
+                            "distance_complete=${result.state.bootTotalDistanceComplete} start_soc_known=${result.state.bootStartSoc != null}")
+                    return true
+                }
+            }
+            // Trips can already be far ahead of this page. A fresh ON belongs to
+            // the ordered detector and must not start recovery of the preceding boot.
+            val head = page.entries.first()
+            val energy = head.energy
+            val id = energy?.powerSessionId
+            val prefix = "energy:business:${page.generation}:"
+            val onId = id?.takeIf { it.startsWith(prefix) }?.removePrefix(prefix)?.toLongOrNull()
+            val migrated = before.initialSeedRecoveryVersion >= 2
+            if (migrated) {
+                if (energy?.active != true || id == null || before.powerSession?.boundary != null ||
+                    head.trip?.confirmedPowerOn == true || onId != null && onId >= head.inputId) return true
+                val priorId = before.powerSession?.id ?: before.powerEnergyPoint?.powerSessionId ?: before.tripPowerSessionId
+                if (priorId != id) return true
+            }
+            val activeGroup = energy?.active == true && energy.powerSessionId == before.powerEnergyPoint?.powerSessionId
+            val timing = before.detectorTiming
             val boot = timing.bootId ?: energy?.takeIf { it.active }?.sourceBootId
             val through = if (timing.bootId == boot) timing.evaluatedElapsedMs else energy?.sourceElapsedMs ?: 0L
-            val inputs = eventStore.loadBusinessInputInitialCheckpoint()
-            val continuity = eventStore.initialBusinessContinuity()
-            val prefix = inputs.filterKeys { it in com.bydcollector.collector.service.TelegramOrderedInput.rawSourceKeys }
-                .mapValues { (_, input) ->
-                    com.bydcollector.collector.service.TelegramRawSourceCursor(input.reading.rawValue,
-                        input.reading.descValue, input.stamp, valid = input.reading.rawValue != null)
-                }
-            val seed = continuity.values.firstOrNull()?.let {
-                com.bydcollector.collector.service.TelegramOrderedInput.merge(prefix, emptyList(), it.stamp, 0L,
-                    boot, continuity).cursors
-            } ?: prefix
-            val result = com.bydcollector.collector.service.TelegramHistoryRepair.recover(
-                engine.state, eventConfig(), normalizer, activeGroup,
-                boot?.let { history(it, through) } ?: emptySequence(), energy, seed)
-            // State and the revision marker are one durable value; delivery rows are untouched.
-            telegramStore.saveTelegramRuntimeState(result.state.toJson(), nowMs())
-            engine = createEngine(result.state)
-            eventStore.recordEvent("telegram_initial_history_recovered", "Telegram initial history examined",
-                "reason=${result.reason} inputs=${result.inputs} restored_keys=${result.restoredKeys} " +
-                    "distance_complete=${result.state.bootTotalDistanceComplete} start_soc_known=${result.state.bootStartSoc != null}")
+            val config = eventConfig()
+            val future = CompletableFuture.supplyAsync({
+                val saved = checkpoint(onId.takeIf { migrated })
+                val cursors = saved.inputs.filterKeys { it in com.bydcollector.collector.service.TelegramOrderedInput.rawSourceKeys }
+                    .mapValues { (_, input) ->
+                        com.bydcollector.collector.service.TelegramRawSourceCursor(input.reading.rawValue,
+                            input.reading.descValue, input.stamp, valid = input.reading.rawValue != null)
+                    }
+                val seed = saved.continuity.values.firstOrNull()?.let {
+                    com.bydcollector.collector.service.TelegramOrderedInput.merge(cursors, emptyList(), it.stamp, 0L,
+                        boot, saved.continuity).cursors
+                } ?: cursors
+                TelegramHistoryRepair.recover(before, config, normalizer, activeGroup,
+                    boot?.let { history(it, through, saved.afterId) } ?: emptySequence(), energy, seed)
+            }, executor)
+            historyJob = HistoryJob(owner, page.key, before, future)
+            future.whenComplete { _, _ -> wake() }
+            return false
         } catch (error: Exception) {
             if (error is InterruptedException) throw error
+            historyRepairAttempted = true
             try {
                 eventStore.recordEvent("telegram_initial_history_recovery_failed", "Telegram history recovery failed",
                     error.diagnosticDetail())
@@ -160,6 +197,7 @@ class TelegramCoordinator internal constructor(
                 error.addSuppressed(logging)
                 android.util.Log.e("TelegramCoordinator", "Cannot record history recovery failure", error)
             }
+            return true
         }
     }
     private class BusinessBatch {

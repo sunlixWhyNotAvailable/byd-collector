@@ -43,7 +43,13 @@ object EnergyTelemetryProjection {
             // APP-observed death and registration failures do not establish when the source stopped.
             if (loss != null && delta.callbackEvent == null && loss.reason !in EXACT_LOSS_REASONS) return unproven
         }
-        return EnergyIntervalContinuity(keys.maxOf { proven.getValue(it) })
+        val plug = previous.getValue("charging_1009_876609586_5").reading.rawValue?.toIntOrNull()
+        val gearKey = "gearbox_1011_555745336_5"
+        val parked = previous[gearKey]?.reading?.rawValue == "1" && gearKey in proven
+        val attachedInPark = plug != null && plug in 2..5 && parked
+        val since = keys.maxOf { proven.getValue(it) }
+        return EnergyIntervalContinuity(if (attachedInPark) maxOf(since, proven.getValue(gearKey)) else since,
+            previousPlugConfirmed = attachedInPark)
     }
 
     internal val REQUIRED_KEYS = setOf("charging_charge_battery_volt", "charging_charge_current",
@@ -56,15 +62,20 @@ object EnergyTelemetryProjection {
         val power = readings.firstOrNull { it.rawKey == "bodywork_power_level" }
             ?.descValue?.trim()?.toIntOrNull()?.takeIf { it >= 0 }
         val connected = usable["charge_gun_connected_raw"]?.value?.bool
-        // A charging type may remain remembered. Only active, contradictory evidence vetoes the gun gate.
-        val external = usable["charger_connected_raw"]?.value?.bool == true ||
-            usable["v2l_discharge_active_raw"]?.value?.bool == true ||
-            usable["charging_battery_device_state"]?.value?.text == "charging"
+        // 876609586 distinguishes disconnected (1) from AC/DC/VTOL (2..5).
+        // 614465584 is VTOV status, not a boolean VTOL signal. Retain its raw
+        // telemetry but never use a nonzero code as proof of a connected load.
+        val charging = usable["charging_battery_device_state"]?.value?.text == "charging"
+        val charger = usable["charger_connected_raw"]?.value?.bool == true
+        val external = connected == true && (charger || charging)
+        // A positive charger/BMS indication conflicting with a disconnected
+        // plug makes coverage unknown, not a confirmed charging exclusion.
+        val disconnected = connected?.not()?.takeUnless { it && (charger || charging) }
         return EnergyReceipt(source.identity, observedAt, EnergyInput(
             source.bootId, source.capturedElapsedMs,
             usable["hv_battery_voltage_v"]?.value?.number,
             usable["charge_current_a"]?.value?.number,
-            power?.let { it > 0 }, connected?.not(), external, continuity
+            power?.let { it > 0 }, disconnected, external, continuity
         ))
     }
 

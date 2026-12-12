@@ -375,12 +375,27 @@ class BusinessInputStore(
     fun initialContinuity(): Map<String, BusinessInputContinuity> =
         loadContinuityCheckpoint(database(), "business_continuity_seed")
 
-    private fun loadContinuityCheckpoint(db: SQLiteDatabase, table: String = CONTINUITY_CHECKPOINTS): Map<String, BusinessInputContinuity> = db.rawQuery(
+    internal data class ReplaySeed(val afterId: Long, val inputs: Map<String, NormalizedSourceInput>,
+        val continuity: Map<String, BusinessInputContinuity>)
+
+    /** Use a closed checkpoint strictly before ON. A newer cut can contain future readings. */
+    internal fun replaySeedBefore(onId: Long?): ReplaySeed {
+        val db = database()
+        val cut = onId?.let {
+            db.rawQuery("SELECT MAX(frontier) FROM business_cuts WHERE frontier < ?", arrayOf(it.toString()))
+                .use { row -> check(row.moveToFirst()); row.getNullableLong(0) }
+        } ?: return ReplaySeed(0L, loadBusinessInputInitialCheckpoint(), initialContinuity())
+        return ReplaySeed(cut, loadSourceCheckpoint(db, "cut_$SOURCE_CHECKPOINTS", cut),
+            loadContinuityCheckpoint(db, "cut_$CONTINUITY_CHECKPOINTS", cut))
+    }
+
+    private fun loadContinuityCheckpoint(db: SQLiteDatabase, table: String = CONTINUITY_CHECKPOINTS,
+        cut: Long? = null): Map<String, BusinessInputContinuity> = db.rawQuery(
         "SELECT source_key, state, source_kind, source_identity, source_boot_id, source_generation, source_stream, " +
             "source_epoch, source_sequence, source_wall_ms, source_elapsed_ms, seed_kind, seed_identity, " +
             "seed_record_sequence, seed_valid, reason, diagnostic, raw_boundary_id " +
-        "FROM $table ORDER BY source_key",
-        emptyArray()
+        "FROM $table " + (if (cut == null) "" else "WHERE frontier=? ") + "ORDER BY source_key",
+        if (cut == null) emptyArray() else arrayOf(cut.toString())
     ).use { cursor ->
         buildMap {
             while (cursor.moveToNext()) {
@@ -421,11 +436,11 @@ class BusinessInputStore(
         }
     }
 
-    private fun loadSourceCheckpoint(db: SQLiteDatabase, table: String): Map<String, NormalizedSourceInput> = db.rawQuery(
+    private fun loadSourceCheckpoint(db: SQLiteDatabase, table: String, cut: Long? = null): Map<String, NormalizedSourceInput> = db.rawQuery(
         "SELECT source_key, raw_value, desc_value, source_kind, source_identity, source_boot_id, " +
             "source_generator_id, source_sequence, source_epoch, source_wall_ms, source_elapsed_ms, source_poll_id " +
-            "FROM $table ORDER BY source_key",
-        emptyArray()
+            "FROM $table " + (if (cut == null) "" else "WHERE frontier=? ") + "ORDER BY source_key",
+        if (cut == null) emptyArray() else arrayOf(cut.toString())
     ).use { cursor ->
         buildMap {
             while (cursor.moveToNext()) {

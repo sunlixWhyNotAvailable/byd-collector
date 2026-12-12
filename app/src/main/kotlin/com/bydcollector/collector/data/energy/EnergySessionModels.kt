@@ -123,7 +123,8 @@ data class EnergySnapshot(
     val acquiredBootId: String? = null,
     val acquiredElapsedMs: Long? = null,
     val coveredInterval: EnergyCoveredInterval? = null,
-    val calculationRevision: Int = EnergyCalculationRevision.LEGACY
+    val calculationRevision: Int = EnergyCalculationRevision.LEGACY,
+    val energyExcludedMs: Long = 0L
 ) {
     init {
         require(calculationRevision >= 0)
@@ -150,6 +151,7 @@ data class EnergySnapshot(
         }
         require(energyCoveredMs >= 0L)
         require(energyUncoveredMs >= 0L)
+        require(energyExcludedMs >= 0L)
         require(listOfNotNull(dischargedKwh, regeneratedKwh, netKwh).all(Double::isFinite))
         require((dischargedKwh == null) == (regeneratedKwh == null) && (dischargedKwh == null) == (netKwh == null))
         require((dischargedKwh != null) == (energyCoveredMs > 0L))
@@ -185,7 +187,7 @@ data class EnergySnapshot(
             dischargedKwh = totals.dischargedKwh.takeIf { totals.coveredMs > 0 },
             regeneratedKwh = totals.regeneratedKwh.takeIf { totals.coveredMs > 0 },
             netKwh = totals.netKwh.takeIf { totals.coveredMs > 0 }, energyCoveredMs = totals.coveredMs,
-            energyUncoveredMs = totals.uncoveredMs, energyPartial = totals.partial,
+            energyUncoveredMs = totals.uncoveredMs, energyExcludedMs = totals.excludedMs, energyPartial = totals.partial,
             acquiredBootId = bootId, acquiredElapsedMs = elapsedMs, coveredInterval = null,
             reason = "covered_boundary")
     }
@@ -259,6 +261,7 @@ data class EnergyRuntimeState(
             require(it.active == active)
             require(it.energyCoveredMs == totals.coveredMs)
             require(it.energyUncoveredMs == totals.uncoveredMs)
+            require(it.energyExcludedMs == totals.excludedMs)
             require(it.energyPartial == totals.partial)
             require(it.dischargedKwh == totals.dischargedKwh.takeIf { totals.coveredMs > 0L })
             require(it.regeneratedKwh == totals.regeneratedKwh.takeIf { totals.coveredMs > 0L })

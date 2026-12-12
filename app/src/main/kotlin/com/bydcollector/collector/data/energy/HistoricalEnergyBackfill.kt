@@ -331,6 +331,7 @@ internal class HistoricalBusinessEnergyAccumulator(
                 netKwh = totals.netKwh.takeIf { totals.coveredMs > 0 },
                 energyCoveredMs = totals.coveredMs,
                 energyUncoveredMs = totals.uncoveredMs,
+                energyExcludedMs = totals.excludedMs,
                 energyPartial = partial,
                 integrationQuality = lastIntegrationQuality,
                 reason = if (partial) "historical_confirmed_source_break" else "historical_event_complete",

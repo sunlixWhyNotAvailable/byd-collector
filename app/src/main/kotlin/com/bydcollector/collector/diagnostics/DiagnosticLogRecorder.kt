@@ -714,8 +714,10 @@ object DiagnosticLogRecorder {
                             previous = used
                         }
                     }
-                    db.rawQuery("SELECT min(first_input),COUNT(*) FROM business_telegram_pages", null).use { c ->
-                        if (c.moveToFirst()) lines += "telegram_pages=${c.getLong(1)} oldest_dependency=${c.getString(0)}"
+                    db.rawQuery("SELECT min(CASE WHEN activation IS NOT NULL THEN first_input END), " +
+                        "COUNT(activation), COUNT(*)-COUNT(activation) FROM business_telegram_pages", null).use { c ->
+                        if (c.moveToFirst()) lines += "telegram_pages=${c.getLong(1)} oldest_dependency=${c.getString(0)} " +
+                            "isolated_telegram_pages=${c.getLong(2)}"
                     }
                 }
                 val tables = listOf(

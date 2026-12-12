@@ -319,12 +319,36 @@ class TelegramStore(
     /** Called at the serialized business frontier, never before the durable Main/Trips ACK. */
     internal fun retentionDependency(): String? {
         val db = helper.readableDatabase
-        if (db.rawQuery("SELECT 1 FROM telegram_unconfirmed_business_recovery WHERE status<>'resolved' LIMIT 1",
+        if (db.rawQuery("SELECT 1 FROM telegram_unconfirmed_business_recovery " +
+                "WHERE status NOT IN ('resolved','source_unavailable') LIMIT 1",
                 null).use { it.moveToFirst() }) return "telegram_recovery"
         if (db.rawQuery("SELECT 1 FROM telegram_outbox LIMIT 1", null).use { it.moveToFirst() } ||
             activeTelegramDeliveryAttempt() != null) return "telegram_delivery"
         return null
     }
+
+    /** Terminal recovery never retries. Preserve the original page and its input range
+     * without preventing unrelated completed pages from ageing out. */
+    internal fun isolatedBusinessInputs(generation: String): List<LongRange> =
+        helper.readableDatabase.rawQuery(
+            "SELECT page_key FROM telegram_unconfirmed_business_recovery WHERE status='source_unavailable'",
+            null
+        ).use { rows ->
+            buildList {
+                while (rows.moveToNext()) {
+                    // BusinessPage.key has the same format in both pre- and post-cutover stores.
+                    val key = rows.getString(0)
+                    val prefix = key.substringBeforeLast(':', "")
+                    val owner = prefix.substringBeforeLast(':', "")
+                    val first = prefix.substringAfterLast(':').toLong()
+                    val last = key.substringAfterLast(':').toLong()
+                    check(owner.isNotBlank() && first > 0 && last >= first) {
+                        "Invalid Telegram recovery page range during BUSINESS retention"
+                    }
+                    if (owner == generation) add(first..last)
+                }
+            }
+        }
 
     internal fun reconcileBusinessPageReceipts(generation: String, completedId: Long, pendingKey: String?): Int {
         val db = helper.writableDatabase

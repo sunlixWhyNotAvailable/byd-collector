@@ -52,11 +52,11 @@ internal object BusinessRetention {
     }
 
     /** Only called at a closed, fully consumed frontier with exclusive access to history. */
-    fun advance(db: SQLiteDatabase, now: Long): Long {
+    fun advance(db: SQLiteDatabase, now: Long, isolatedInputs: List<LongRange> = emptyList()): Long {
         db.beginTransactionNonExclusive()
         var primary: Throwable? = null
         try {
-            val result = step(db, now)
+            val result = step(db, now, isolatedInputs)
             db.setTransactionSuccessful()
             return result
         } catch (error: Throwable) {
@@ -67,7 +67,7 @@ internal object BusinessRetention {
         }
     }
 
-    private fun step(db: SQLiteDatabase, now: Long): Long {
+    private fun step(db: SQLiteDatabase, now: Long, isolatedInputs: List<LongRange>): Long {
         check(db.scalar("SELECT COUNT(*) FROM business_legacy_replay") == 1L)
         val completed = db.scalar("SELECT completed_input_id FROM business_input_meta")
         if (completed <= 0) return TTL
@@ -129,10 +129,12 @@ internal object BusinessRetention {
             FROM business_input_journal j LEFT JOIN raw_callback_events e ON e.id=j.raw_ref_id
             WHERE $range AND j.ok=1 AND j.error_category IS NULL AND
             (j.input_kind='timer' OR (j.input_kind='callback' AND e.raw_bytes IS NULL AND e.id IS NOT NULL))
-            AND j.id>COALESCE((SELECT p.last_input FROM business_telegram_pages p
-                WHERE p.first_input<=j.id ORDER BY p.first_input DESC LIMIT 1),0)""", null).use { cursor ->
+            AND NOT EXISTS(SELECT 1 FROM business_telegram_pages p
+                WHERE j.id BETWEEN p.first_input AND p.last_input)""", null).use { cursor ->
+            val pinned = isolatedInputs.filter { it.last > scanned && it.first <= to }
             buildList {
                 while (cursor.moveToNext()) {
+                    if (pinned.any { cursor.getLong(0) in it }) continue
                     if (cursor.getString(1) == "callback") {
                         if (!usableNormalizedCallbackQuality(cursor.getString(6))) continue
                         val tx = when (cursor.getInt(4)) {

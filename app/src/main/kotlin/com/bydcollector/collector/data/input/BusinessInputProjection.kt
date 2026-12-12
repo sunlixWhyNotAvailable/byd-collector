@@ -19,7 +19,7 @@ object BusinessInputProjection {
     val energyKeys = setOf(
         "charging_charge_battery_volt", "charging_charge_current", "bodywork_power_level",
         "charging_1009_876609586_5", "charging_1009_89128973_5",
-        "charging_charging_vtov_discharge_status", "charging_1009_876609560_5"
+        "charging_1009_876609560_5"
     )
     val energyBoundaryKeys = NormalizedFieldCatalog.gearAutoMode.sourceKeys.toSet()
 

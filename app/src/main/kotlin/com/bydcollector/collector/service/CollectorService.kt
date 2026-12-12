@@ -1560,7 +1560,10 @@ class CollectorService : Service() {
                     if (dependency == "history") app.historicalEnergyCandidatesChanged(historicalEnergyGeneration)
                     if (dependency == null && running.get() && !settings.isUserShutdownRequested()) {
                         delay = app.businessDatabaseGate.tryWithExclusive(0L) {
-                            BusinessRetention.advance(db, now)
+                            val store = businessStore
+                            check(store.businessDatabase() === db) { "BUSINESS store changed during retention" }
+                            val isolated = checkNotNull(telegram).isolatedBusinessInputs(store.businessInputGeneration())
+                            BusinessRetention.advance(db, now, isolated)
                         } ?: 60_000L
                     }
                 } catch (e: Exception) {
@@ -1957,6 +1960,7 @@ class CollectorService : Service() {
 
     /** Only this serialized Telegram owner consumes the durable BUSINESS handoff. */
     private fun deliverBusinessPage(coordinator: TelegramCoordinator, owner: Long): Boolean {
+        if (coordinator.historyRepairRunning) return false
         val application = applicationContext as BydCollectorApplication
         val selectedStore = businessStore
         val queue = selectedStore.businessTelegram
@@ -1981,12 +1985,27 @@ class CollectorService : Service() {
             page.requireReferences(refs)
             refs.map(selectedStore::loadBusinessInputDelta)
         }
-        coordinator.recoverInitialHistory { boot, throughElapsed ->
+        fun checkHistoryOwner() {
+            checkBusinessOwner()
+            check(owner == telegramWorkGeneration.get() && telegramCoordinator === coordinator &&
+                businessStore === selectedStore && settings.isTelegramEnabled()) { "Telegram history owner changed" }
+        }
+        checkHistoryOwner()
+        val ready = coordinator.recoverInitialHistory(page, owner, archiveStorageExecutor,
+            wake = { mainHandler.post { requestTelegramPage() } },
+            checkpoint = { onId ->
+                checkHistoryOwner()
+                application.withBusinessDatabaseRead {
+                    check(selectedStore.businessInputGeneration() == generation) { "Telegram history generation changed" }
+                    selectedStore.telegramReplaySeedBefore(onId)
+                }
+            }
+        ) { boot, throughElapsed, afterId ->
             val frontier = page.entries.first().inputId - 1
             sequence {
-                var after = 0L
+                var after = afterId
                 while (after < frontier) {
-                    checkBusinessOwner()
+                    checkHistoryOwner()
                     val history = application.withBusinessDatabaseRead {
                         check(businessStore === selectedStore && selectedStore.businessInputGeneration() == generation) {
                             "Main businessStore changed during Telegram history recovery"
@@ -2001,6 +2020,7 @@ class CollectorService : Service() {
                 }
             }
         }
+        if (!ready) return false
         val completions = work.completions
         val accepted = mutableSetOf<Long>()
         fun completeThrough(watermark: Long) {

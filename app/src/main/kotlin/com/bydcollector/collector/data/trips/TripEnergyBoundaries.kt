@@ -76,7 +76,8 @@ internal object TripEnergyBoundaries {
             JSONArray().put(interval.startedElapsedMs).put(interval.startPowerKw).put(interval.endPowerKw)
                 .put(totals.dischargedKwh).put(totals.regeneratedKwh).put(totals.coveredMs)
                 .put(totals.uncoveredMs).put(totals.partial).put(interval.held)
-        } ?: JSONObject.NULL).put(point.calculationRevision).toString()
+        } ?: JSONObject.NULL).put(point.calculationRevision)
+        .apply { if (point.energyExcludedMs > 0) put(point.energyExcludedMs) }.toString()
 
     private fun decode(session: String, boot: String, elapsed: Long, encoded: String): EnergySnapshot {
         val row = JSONArray(encoded)
@@ -91,9 +92,12 @@ internal object TripEnergyBoundaries {
             energyCoveredMs = row.getLong(6), energyUncoveredMs = row.getLong(7), energyPartial = row.getBoolean(8),
             integrationQuality = EnergyIntegrationQuality.valueOf(row.getString(9)), reason = row.getString(10),
             calculationRevision = if (row.length() > 12) row.getInt(12) else 0,
+            energyExcludedMs = if (row.length() > 13) row.getLong(13) else 0L,
             coveredInterval = row.optJSONArray(11)?.let {
                 EnergyCoveredInterval(it.getLong(0), it.getDouble(1), it.getDouble(2),
-                    EnergyTotals(it.getDouble(3), it.getDouble(4), it.getLong(5), it.getLong(6), it.getBoolean(7)),
+                    // A covered interval cannot change the excluded duration.
+                    EnergyTotals(it.getDouble(3), it.getDouble(4), it.getLong(5), it.getLong(6), it.getBoolean(7),
+                        if (row.length() > 13) row.getLong(13) else 0L),
                     it.getBoolean(8))
             }
         )

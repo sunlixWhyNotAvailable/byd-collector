@@ -216,6 +216,7 @@ class EnergySessionCoordinator(
             netKwh = totals.netKwh.takeIf { hasMeasuredInterval },
             energyCoveredMs = totals.coveredMs,
             energyUncoveredMs = totals.uncoveredMs,
+            energyExcludedMs = totals.excludedMs,
             energyPartial = totals.partial,
             integrationQuality = integration.quality,
             reason = reason,
@@ -335,6 +336,7 @@ class EnergySessionCoordinator(
             regeneratedKwh = snapshot.regeneratedKwh ?: 0.0,
             coveredMs = snapshot.energyCoveredMs,
             uncoveredMs = snapshot.energyUncoveredMs,
+            excludedMs = snapshot.energyExcludedMs,
             partial = true
         )
         return EnergyRuntimeState(

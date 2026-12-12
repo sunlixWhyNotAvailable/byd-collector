@@ -92,6 +92,7 @@ object EnergyStateCodec {
         .put("regenerated_kwh", totals.regeneratedKwh)
         .put("covered_ms", totals.coveredMs)
         .put("uncovered_ms", totals.uncoveredMs)
+        .apply { if (totals.excludedMs > 0) put("excluded_ms", totals.excludedMs) }
         .put("partial", totals.partial)
 
     private fun decodeTotals(json: JSONObject) = EnergyTotals(
@@ -99,6 +100,7 @@ object EnergyStateCodec {
         regeneratedKwh = json.finiteDouble("regenerated_kwh"),
         coveredMs = json.getLong("covered_ms"),
         uncoveredMs = json.getLong("uncovered_ms"),
+        excludedMs = if (json.has("excluded_ms")) json.getLong("excluded_ms") else 0L,
         partial = json.getBoolean("partial")
     )
 
@@ -124,6 +126,7 @@ object EnergyStateCodec {
         putNullable("net_kwh", snapshot.netKwh)
         put("energy_covered_ms", snapshot.energyCoveredMs)
         put("energy_uncovered_ms", snapshot.energyUncoveredMs)
+        if (snapshot.energyExcludedMs > 0) put("energy_excluded_ms", snapshot.energyExcludedMs)
         put("energy_partial", snapshot.energyPartial)
         put("integration_quality", snapshot.integrationQuality.name)
         put("reason", snapshot.reason)
@@ -144,6 +147,7 @@ object EnergyStateCodec {
         netKwh = json.finiteDoubleOrNull("net_kwh"),
         energyCoveredMs = json.getLong("energy_covered_ms"),
         energyUncoveredMs = json.getLong("energy_uncovered_ms"),
+        energyExcludedMs = if (json.has("energy_excluded_ms")) json.getLong("energy_excluded_ms") else 0L,
         energyPartial = json.getBoolean("energy_partial"),
         integrationQuality = enumValueOf(json.getString("integration_quality")),
         reason = json.getString("reason"),

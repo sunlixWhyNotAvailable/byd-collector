@@ -16,7 +16,8 @@ data class TelegramEnergyPoint(
     val energyUncoveredMs: Long,
     val energyPartial: Boolean,
     val integrationReason: String? = null,
-    val qualifiedAnchor: Boolean = false
+    val qualifiedAnchor: Boolean = false,
+    val energyExcludedMs: Long = 0L
 ) {
     init {
         require(powerSessionId.isNotBlank())
@@ -28,6 +29,7 @@ data class TelegramEnergyPoint(
         require(listOfNotNull(dischargedKwh, regeneratedKwh).all { it.isFinite() && it >= 0.0 })
         require(energyCoveredMs >= 0L)
         require(energyUncoveredMs >= 0L)
+        require(energyExcludedMs >= 0L)
     }
 
     fun baselineDischargedKwh(): Double? = dischargedKwh ?: knownZero()
@@ -44,6 +46,7 @@ data class TelegramEnergyPoint(
         put("regenerated_kwh", regeneratedKwh ?: JSONObject.NULL)
         put("energy_covered_ms", energyCoveredMs)
         put("energy_uncovered_ms", energyUncoveredMs)
+        if (energyExcludedMs > 0) put("energy_excluded_ms", energyExcludedMs)
         put("energy_partial", energyPartial)
         put("integration_reason", integrationReason ?: JSONObject.NULL)
         put("qualified_anchor", qualifiedAnchor)
@@ -66,6 +69,7 @@ data class TelegramEnergyPoint(
                     regeneratedKwh = snapshot.regeneratedKwh,
                     energyCoveredMs = snapshot.energyCoveredMs,
                     energyUncoveredMs = snapshot.energyUncoveredMs,
+                    energyExcludedMs = snapshot.energyExcludedMs,
                     energyPartial = snapshot.energyPartial,
                     integrationReason = snapshot.reason,
                     qualifiedAnchor = snapshot.reason == "covered_boundary" ||
@@ -87,6 +91,7 @@ data class TelegramEnergyPoint(
                     regeneratedKwh = json.finiteDoubleOrNull("regenerated_kwh"),
                     energyCoveredMs = json.getLong("energy_covered_ms"),
                     energyUncoveredMs = json.getLong("energy_uncovered_ms"),
+                    energyExcludedMs = if (json.has("energy_excluded_ms")) json.getLong("energy_excluded_ms") else 0L,
                     energyPartial = json.getBoolean("energy_partial"),
                     integrationReason = json.optString("integration_reason").takeIf(String::isNotBlank),
                     qualifiedAnchor = json.optBoolean("qualified_anchor")

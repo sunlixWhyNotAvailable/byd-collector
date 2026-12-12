@@ -11,7 +11,8 @@ data class EnergyTotals(
     val regeneratedKwh: Double = 0.0,
     val coveredMs: Long = 0L,
     val uncoveredMs: Long = 0L,
-    val partial: Boolean = false
+    val partial: Boolean = false,
+    val excludedMs: Long = 0L
 ) {
     val netKwh: Double
         get() = dischargedKwh - regeneratedKwh
@@ -21,11 +22,15 @@ data class EnergyTotals(
         require(regeneratedKwh.isFinite() && regeneratedKwh >= 0.0)
         require(coveredMs >= 0L)
         require(uncoveredMs >= 0L)
+        require(excludedMs >= 0L)
     }
 }
 
 /** Null proof means an observed callback interval whose continuity is not established. */
-data class EnergyIntervalContinuity(val previousValidSinceMs: Long?)
+data class EnergyIntervalContinuity(
+    val previousValidSinceMs: Long?,
+    val previousPlugConfirmed: Boolean = false
+)
 
 data class EnergyInput(
     val bootId: String,
@@ -190,13 +195,19 @@ object BatteryEnergyIntegrator {
         val covered = previous != null && duration != null && duration > 0L &&
             previous.elapsedMs >= 0L && previous.powerKw.isFinite() && since != null &&
             since >= 0L && since <= previous.elapsedMs
-        val missing = if (duration != null && duration > 0L && !covered) duration else
-            if (previous == null && totals.partial && previousEvaluationElapsedMs != null)
-                (input.elapsedMs - previousEvaluationElapsedMs).coerceAtLeast(0L) else 0L
+        // Only a proven plugged interval is intentionally outside driving energy.
+        // Classify the interval that just ended, including the first gap after anchor loss.
+        val elapsed = (duration ?: previousEvaluationElapsedMs?.let { input.elapsedMs - it } ?: 0L)
+            .coerceAtLeast(0L)
+        val excluded = previous == null && previousEvaluationElapsedMs != null &&
+            since != null && since <= previousEvaluationElapsedMs &&
+            input.continuity?.previousPlugConfirmed == true
+        val missing = if (covered || excluded) 0L else elapsed
         val boundaryInvalid = previous != null && (previous.bootId != input.bootId || duration == null || duration < 0L)
         val advanced = if (covered) integrateCoveredInterval(totals, previous!!.powerKw, previous.powerKw,
             requireNotNull(duration), held = true) else totals.copy(
             uncoveredMs = addDuration(totals.uncoveredMs, missing),
+            excludedMs = addDuration(totals.excludedMs, if (excluded) elapsed else 0L),
             partial = totals.partial || missing > 0L || boundaryInvalid)
         // The new value governs only the next interval, even when this event is a loss or OFF.
         val next = integrate(null, advanced, input.copy(continuity = null))
