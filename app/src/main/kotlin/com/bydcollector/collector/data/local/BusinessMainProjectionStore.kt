@@ -57,11 +57,60 @@ internal class BusinessMainProjectionStore(private val database: () -> SQLiteDat
                 db.execSQL("CREATE TABLE IF NOT EXISTS business_main_projections (page_key TEXT PRIMARY KEY, destination_generation TEXT NOT NULL, page_json TEXT NOT NULL)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS idx_business_main_projection_destination ON business_main_projections(destination_generation)")
                 db.execSQL("CREATE TABLE IF NOT EXISTS business_main_projection_receipts (page_key TEXT PRIMARY KEY)")
+                db.execSQL("""CREATE TABLE IF NOT EXISTS business_main_windows (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT, boot TEXT NOT NULL, start_ms INTEGER NOT NULL,
+                    stop_ms INTEGER, generation TEXT NOT NULL, main_session INTEGER NOT NULL
+                )""")
+                db.execSQL("CREATE INDEX IF NOT EXISTS business_main_time ON business_main_windows(boot,start_ms,seq)")
                 configured = db
             }
         }
         return db
     }
+
+    fun beginSession(boot: String, elapsed: Long, generation: String, session: Long) {
+        val db = prepare()
+        db.beginTransaction()
+        try {
+            endSession(boot, elapsed)
+            db.execSQL("INSERT INTO business_main_windows(boot,start_ms,generation,main_session) VALUES (?,?,?,?)",
+                arrayOf(boot, elapsed, generation, session))
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
+
+    fun endSession(boot: String, elapsed: Long) {
+        prepare().execSQL("UPDATE business_main_windows SET stop_ms=? WHERE boot=? AND stop_ms IS NULL",
+            arrayOf(elapsed, boot))
+    }
+
+    // Resolve on the acquisition clock, also when replaying a page after process death.
+    // The sequence separates two sessions in one database and orders same-ms transitions.
+    fun stageByAcquisition(db: SQLiteDatabase, observations: List<NormalizedObservation>, pageKey: String? = null) {
+        data class Window(val seq: Long, val generation: String, val start: Long, val stop: Long)
+        val routed = linkedMapOf<Window, MutableList<NormalizedObservation>>()
+        for ((boot, batch) in observations.groupBy { it.acquisitionBoot }) {
+            if (boot == null) continue // Legacy observations with no clock remain in BUSINESS.
+            val times = batch.map { checkNotNull(it.acquisitionElapsedMs) }
+            val windows = db.rawQuery("""SELECT seq,generation,start_ms,stop_ms FROM business_main_windows
+                WHERE boot=? AND start_ms<=? AND (stop_ms IS NULL OR stop_ms>?) ORDER BY seq DESC""",
+                arrayOf(boot, times.max().toString(), times.min().toString())).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) add(Window(cursor.getLong(0), cursor.getString(1), cursor.getLong(2),
+                        if (cursor.isNull(3)) Long.MAX_VALUE else cursor.getLong(3)))
+                }
+            }
+            batch.forEachIndexed { i, observation ->
+                val window = windows.firstOrNull { times[i] >= it.start && times[i] < it.stop } ?: return@forEachIndexed
+                routed.getOrPut(window) { mutableListOf() }.add(observation)
+            }
+        }
+        for ((window, values) in routed) {
+            val job = MainBusinessProjection.observations(window.generation, values)
+            stageInTransaction(db, job.copy(key = "session:${window.seq}:${pageKey ?: job.key}"))
+        }
+    }
+
 
     fun stageInTransaction(db: SQLiteDatabase, projection: MainBusinessProjection) {
         check(db.inTransaction()) { "Main projection must be staged with business completion" }

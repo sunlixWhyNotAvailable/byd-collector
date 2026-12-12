@@ -278,7 +278,7 @@ class TelemetryStore(
     Closeable {
     private val directImporter = DirectCatalogImporter(helper)
     private val ecImporter = EcDatabaseImporter(context, helper, clock)
-    private val normalizedStore = NormalizedStateStore(helper, clock)
+    private val normalizedStore = NormalizedStateStore(helper, clock, businessOnly = businessSourceStream == 4)
     private val mainEntriesByAddress = DirectFidRegistry.entries
         .groupBy { Triple(it.dev, it.fid, it.tx) }
         .mapValues { (_, entries) -> entries.singleOrNull() }
@@ -287,6 +287,7 @@ class TelemetryStore(
             .getOrNull()?.takeIf { it.isNotBlank() }
     }
     private val externalBusinessOwner = AtomicBoolean(false)
+    internal val businessTelegram = BusinessTelegramQueue { helper.writableDatabase }
     internal val mainBusinessProjections = BusinessMainProjectionStore { helper.writableDatabase }
     internal fun useExternalBusinessOwner() { externalBusinessOwner.set(true) }
     private val businessInputStore = BusinessInputStore(
@@ -554,6 +555,8 @@ class TelemetryStore(
     fun loadBusinessInputInitialCheckpoint(): Map<String, NormalizedSourceInput> =
         businessInputStore.loadBusinessInputInitialCheckpoint()
 
+    internal fun initialBusinessContinuity() = businessInputStore.initialContinuity()
+
     fun loadBusinessInputContinuityCheckpoint(): Map<String, BusinessInputContinuity> =
         businessInputStore.loadBusinessInputContinuityCheckpoint()
 
@@ -578,10 +581,12 @@ class TelemetryStore(
         updates: Map<String, NormalizedSourceInput>,
         continuity: Map<String, BusinessInputContinuity>,
         observations: List<NormalizedObservation>,
-        mainProjection: MainBusinessProjection? = null
+        mainProjection: MainBusinessProjection? = null,
+        telegramWork: BusinessTelegramQueue.Work? = null,
+        routeByAcquisition: Boolean = false
     ): NormalizedWriteSummary {
         ensureNormalizedCatalogImported()
-        if (mainProjection != null) mainBusinessProjections.prepare()
+        if (mainProjection != null || routeByAcquisition) mainBusinessProjections.prepare()
         val db = helper.writableDatabase
         db.beginTransaction()
         try {
@@ -589,6 +594,10 @@ class TelemetryStore(
             val applied = businessInputStore.completeBusinessInputs(refs, updates, continuity)
             val summary = if (applied) normalizedStore.applyObservationsInTransaction(db, observations, keepNewerLocationCurrent = true)
                 else NormalizedWriteSummary(0, 0, 0)
+            if (applied && telegramWork != null) businessTelegram.stage(db, telegramWork)
+            if (applied && routeByAcquisition && observations.isNotEmpty()) {
+                mainBusinessProjections.stageByAcquisition(db, observations, checkNotNull(telegramWork).page.key)
+            }
             if (mainProjection != null) mainBusinessProjections.stageInTransaction(db, mainProjection)
             db.setTransactionSuccessful()
             return summary
@@ -616,12 +625,13 @@ class TelemetryStore(
         ensureNormalizedCatalogImported()
         val projection = destinationGeneration?.takeIf { observations.isNotEmpty() }
             ?.let { MainBusinessProjection.observations(it, observations) }
-        if (projection != null) mainBusinessProjections.prepare()
+        mainBusinessProjections.prepare()
         val db = helper.writableDatabase
         db.beginTransaction()
         try {
             normalizedStore.applyObservationsInTransaction(db, observations, keepNewerLocationCurrent = true)
             if (projection != null) mainBusinessProjections.stageInTransaction(db, projection)
+            else if (observations.isNotEmpty()) mainBusinessProjections.stageByAcquisition(db, observations)
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
     }
@@ -1209,7 +1219,12 @@ class TelemetryStore(
             put("target_type", targetType)
             put("topic", message.topic)
             put("payload", message.payload)
-            put("payload_hash", sha256(message.payload))
+            put("category_key", message.category)
+            put("permission_revision", message.permissionRevision)
+            putNull("hold_reason")
+            // Include permission in the CAS fingerprint so an older cancellation cannot delete a new grant.
+            put("payload_hash", sha256(if (message.category == null) message.payload else
+                "${message.category}:${message.permissionRevision}:${message.payload}"))
             if (destinationKey == null) putNull("destination_key") else put("destination_key", destinationKey)
             put("retained", if (message.retained) 1 else 0)
             put("qos", message.qos)
@@ -1255,8 +1270,9 @@ class TelemetryStore(
         helper.readableDatabase.rawQuery(
             """
             SELECT target_key, target_type, topic, payload, payload_hash, retained, qos, priority, attempt_count, destination_key
+                , category_key, permission_revision
             FROM mqtt_outbox
-            WHERE next_attempt_at IS NULL OR next_attempt_at <= ?
+            WHERE hold_reason IS NULL AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
             ORDER BY priority, updated_at
             LIMIT ?
             """.trimIndent(),
@@ -1273,7 +1289,8 @@ class TelemetryStore(
                                 topic = cursor.getString(2),
                                 payload = cursor.getString(3),
                                 retained = cursor.getInt(5) == 1,
-                                qos = cursor.getInt(6)
+                                qos = cursor.getInt(6), category = cursor.getString(10),
+                                permissionRevision = cursor.getLong(11)
                             ),
                             priority = cursor.getInt(7),
                             attemptCount = cursor.getInt(8),
@@ -1387,6 +1404,13 @@ class TelemetryStore(
         return deleted == 1
     }
 
+    override fun holdUnclassified(pending: PendingMqttMessage): Boolean {
+        val (where, args) = mqttOutboxIdentity(pending.targetKey, pending.payloadHash, pending.destinationKey)
+        return helper.writableDatabase.update("mqtt_outbox", ContentValues().apply {
+            put("hold_reason", "category_not_in_catalog")
+        }, where, args) == 1
+    }
+
     private fun mqttOutboxIdentity(targetKey: String, payloadHash: String, destinationKey: String?): Pair<String, Array<String>> {
         return if (destinationKey == null) {
             "target_key = ? AND payload_hash = ? AND destination_key IS NULL" to arrayOf(targetKey, payloadHash)
@@ -1395,15 +1419,15 @@ class TelemetryStore(
         }
     }
 
-    override fun pendingCount(): Long = scalarLong("SELECT COUNT(*) FROM mqtt_outbox")
+    override fun pendingCount(): Long = scalarLong("SELECT COUNT(*) FROM mqtt_outbox WHERE hold_reason IS NULL")
 
     /** Cancellable owner-side count that propagates SQLite failures instead of reporting false zero. */
     internal fun refreshMqttPendingCount(cancellationSignal: CancellationSignal?): Long {
         val db = helper.readableDatabase
         val cursor = if (cancellationSignal == null) {
-            db.rawQuery("SELECT COUNT(*) FROM mqtt_outbox", emptyArray())
+            db.rawQuery("SELECT COUNT(*) FROM mqtt_outbox WHERE hold_reason IS NULL", emptyArray())
         } else {
-            db.rawQuery("SELECT COUNT(*) FROM mqtt_outbox", emptyArray(), cancellationSignal)
+            db.rawQuery("SELECT COUNT(*) FROM mqtt_outbox WHERE hold_reason IS NULL", emptyArray(), cancellationSignal)
         }
         cursor.use {
             check(it.moveToFirst()) { "MQTT outbox count returned no row" }
@@ -1633,12 +1657,20 @@ class TelemetryStore(
         )
     }
 
+    // Installed on the first actual export, never on the startup or BUSINESS migration path.
+    private val influxHistoryOrder by lazy {
+        val keys = if (compactV2) "field_id,observed_at_ms,quality_code" else "field_key,observed_at,quality"
+        helper.writableDatabase.execSQL("CREATE INDEX IF NOT EXISTS influx_history_order ON vehicle_state_history($keys)")
+        InfluxHistoryOrder(context, businessInputGeneration())
+    }
+
     override fun pendingInfluxRows(
         fieldKeys: Set<String>,
         limit: Int
     ): List<InfluxPendingHistoryRow> {
         if (fieldKeys.isEmpty() || limit <= 0) return emptyList()
         ensureInfluxCursors(fieldKeys)
+        val order = influxHistoryOrder
         val placeholders = fieldKeys.joinToString(",") { "?" }
         val args = fieldKeys.toList() + limit.toString()
         val sql = if (compactV2) {
@@ -1646,7 +1678,9 @@ class TelemetryStore(
             SELECT history.id, field.field_key, field.category, field.value_type,
                    history.value_text, history.value_number, history.value_bool,
                    history.quality_code, NULLIF(field.unit, ''), history.source_poll_id,
-                   field.source_keys, history.observed_at_ms, history.changed_at_ms, history.quality_detail
+                field.source_keys, history.observed_at_ms, history.changed_at_ms, history.quality_detail,
+                (SELECT COUNT(*) FROM vehicle_state_history p WHERE p.field_id=history.field_id
+                  AND p.observed_at_ms=history.observed_at_ms AND p.quality_code=history.quality_code AND p.id<history.id)
             FROM vehicle_state_history AS history
             INNER JOIN normalized_history_field_catalog AS field ON field.id = history.field_id
             INNER JOIN influx_export_cursor AS export_cursor
@@ -1661,7 +1695,9 @@ class TelemetryStore(
             SELECT history.id, history.field_key, history.category, history.value_type,
                    history.value_text, history.value_number, history.value_bool,
                    history.quality, history.unit, history.source_poll_id,
-                   history.source_keys, history.observed_at, history.changed_at, history.quality_detail
+                history.source_keys, history.observed_at, history.changed_at, history.quality_detail,
+                (SELECT COUNT(*) FROM vehicle_state_history p WHERE p.field_key=history.field_key
+                  AND p.observed_at=history.observed_at AND p.quality=history.quality AND p.id<history.id)
             FROM vehicle_state_history AS history
             INNER JOIN influx_export_cursor AS export_cursor
                     ON export_cursor.field_key = history.field_key
@@ -1696,12 +1732,40 @@ class TelemetryStore(
                             sourceKeys = cursor.getString(10),
                             observedAt = if (compactV2) normalizedIsoTime(cursor.getLong(11)) else cursor.getString(11),
                             changedAt = if (compactV2) normalizedIsoTime(cursor.getLong(12)) else cursor.getString(12),
-                            qualityDetail = cursor.getNullableString(13)
+                            qualityDetail = cursor.getNullableString(13),
+                            nanoOffset = cursor.getLong(14)
                         )
                     )
                 }
-            }
+            }.let(order::reserve)
         }
+    }
+
+    override fun confirmInfluxPart(rows: List<InfluxPendingHistoryRow>, acknowledgedAt: String) {
+        require(rows.isNotEmpty())
+        val groups = rows.groupBy { it.fieldKey }
+        ensureInfluxCursors(groups.keys)
+        val db = helper.writableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            var advanced = 0L
+            for ((key, part) in groups) {
+                val before = db.rawQuery("SELECT last_exported_history_id FROM influx_export_cursor WHERE field_key=?",
+                    arrayOf(key)).use { check(it.moveToFirst()); it.getLong(0) }
+                val last = part.maxOf { it.id }
+                if (last <= before) continue
+                advanced += part.count { it.id > before }
+                updateInfluxCursorSuccess(key, last, acknowledgedAt)
+            }
+            if (advanced > 0L) {
+                db.execSQL("INSERT OR IGNORE INTO influx_export_state(id) VALUES(1)")
+                db.execSQL("""UPDATE influx_export_state SET exported_rows_total=exported_rows_total+?,
+                    last_success_at=?, updated_at=?, pending_rows=CASE WHEN pending_rows<0 THEN pending_rows
+                    ELSE MAX(0,pending_rows-?) END WHERE id=1""",
+                    arrayOf(advanced, acknowledgedAt, acknowledgedAt, advanced))
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
     }
 
     override fun updateInfluxCursorSuccess(fieldKey: String, historyId: Long, exportedAt: String) {

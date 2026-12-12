@@ -84,7 +84,10 @@ data class NormalizedObservation(
     val observedAt: String,
     val reason: String? = null,
     // Transient UI freshness metadata; no storage/export schema change.
-    val sourceStamp: NormalizedSourceStamp? = null
+    val sourceStamp: NormalizedSourceStamp? = null,
+    // Retained only across the BUSINESS handoff. Never exported as an HA field.
+    val acquisitionBoot: String? = null,
+    val acquisitionElapsedMs: Long? = null
 ) {
     fun semanticKey(): String {
         return listOf(

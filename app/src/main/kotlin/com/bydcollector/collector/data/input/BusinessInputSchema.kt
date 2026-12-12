@@ -109,6 +109,7 @@ object BusinessInputSchema {
             ) WITHOUT ROWID
             """.trimIndent()
         )
+        ensureColumn(db, "business_input_meta", "retired_input_id", "INTEGER NOT NULL DEFAULT 0")
         CHECKPOINT_TABLES.forEach { createCheckpointTable(db, it) }
         db.execSQL(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_business_input_raw_ref " +
@@ -120,6 +121,7 @@ object BusinessInputSchema {
                 "ON business_input_journal(source_boot_id, acquired_elapsed_ms, id)"
         )
         db.execSQL(CONTINUITY_CHECKPOINTS)
+        db.execSQL("CREATE TABLE IF NOT EXISTS business_continuity_seed AS SELECT * FROM business_input_source_continuity WHERE 0")
         ensureColumn(db, "business_input_source_checkpoints", "source_epoch", "INTEGER")
         ensureColumn(db, "business_input_source_seed", "source_epoch", "INTEGER")
     }

@@ -285,6 +285,33 @@ class BusinessRuntimeMigrationTest {
                     assertEquals(pending.last().id, reopened.completedBusinessInputId())
                     assertEquals(2L, reopened.businessDatabase().rawQuery("SELECT COUNT(*) FROM raw_callback_events", null)
                         .use { it.moveToFirst(); it.getLong(0) })
+                    val db = reopened.businessDatabase()
+                    BusinessRetention.prepare(db)
+                    reopened.businessTelegram.prepare()
+                    reopened.mainBusinessProjections.prepare()
+                    BusinessRuntimeStorage.completeLegacyReplay(reopened)
+                    val expiry = db.rawQuery("SELECT MAX(completed_at_ms) FROM business_input_receipts", null)
+                        .use { it.moveToFirst(); it.getLong(0) } + BusinessRetention.TTL
+                    BusinessRetention.advance(db, expiry - 1)
+                    assertEquals(callback, reopened.loadBusinessInputDelta(pending.last()).callbackEvent)
+                    // Roll back the actual SQLite transaction and reopen before committing the same cut.
+                    db.beginTransaction()
+                    try { BusinessRetention.advance(db, expiry) } finally { db.endTransaction() }
+                    assertEquals(callback, reopened.loadBusinessInputDelta(pending.last()).callbackEvent)
+                }
+                open(targetName, 4).use { reopened ->
+                    val db = reopened.businessDatabase()
+                    BusinessRetention.advance(db, System.currentTimeMillis() + BusinessRetention.TTL)
+                    assertTrue(reopened.businessInputEventHistory().isEmpty())
+                    assertEquals(reopened.loadBusinessInputCheckpoint(), reopened.loadBusinessInputInitialCheckpoint())
+                    assertEquals(reopened.loadBusinessInputContinuityCheckpoint(), reopened.initialBusinessContinuity())
+                }
+                open(targetName, 4).use { reopened ->
+                    val live = batch(4, 1, 559)
+                    assertTrue(assertIs<CallbackImportResult.Committed>(reopened.importCallbackBatch(live,
+                        TelemetryCallbackBatch.digest(live.encode()), CallbackDelivery.REPLAY)).duplicate)
+                    assertTrue(reopened.pendingBusinessInputs().isEmpty())
+                    assertEquals(558, source.loadBusinessInputDelta(refs.first()).callbackEvent?.rawBits)
                 }
             }
         } finally { context.deleteDatabase(sourceName); context.deleteDatabase(targetName) }

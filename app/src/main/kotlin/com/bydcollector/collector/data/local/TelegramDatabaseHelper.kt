@@ -109,6 +109,7 @@ class TelegramDatabaseHelper(
             VALUES (1, 0)
             """.trimIndent()
         )
+        addColumn(db, "telegram_migration_state", "automatic_epoch", "TEXT")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -171,6 +172,13 @@ class TelegramDatabaseHelper(
                 }
             }
         }
+        if (oldVersion < 12) {
+            // A prior failed handoff without saved detector results cannot prove activation.
+            db.execSQL("UPDATE telegram_command_inbox SET template=NULL,payload=NULL,last_error=NULL " +
+                "WHERE state='delivered' AND (template IS NOT NULL OR payload IS NOT NULL OR last_error IS NOT NULL)")
+            db.execSQL("UPDATE telegram_unconfirmed_business_recovery SET status='unconfirmed' " +
+                "WHERE status IN ('pending','waiting_capacity') AND messages_json IS NULL")
+        }
     }
 
     private fun addColumn(db: SQLiteDatabase, table: String, column: String, declaration: String) {
@@ -190,7 +198,7 @@ class TelegramDatabaseHelper(
 
     companion object {
         const val DATABASE_NAME = "bydcollector_telegram.db"
-        const val DATABASE_VERSION = 11
+        const val DATABASE_VERSION = 12
         const val MAX_PENDING = 1_000L
         const val RETENTION_MS = 30L * 24L * 60L * 60L * 1_000L
         const val LEGACY_UNCLAIMED_BOT_SCOPE = "__legacy_unclaimed__"

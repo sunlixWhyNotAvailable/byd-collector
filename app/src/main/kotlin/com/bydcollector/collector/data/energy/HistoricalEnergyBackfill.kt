@@ -167,7 +167,8 @@ internal class HistoricalBusinessEnergyAccumulator(
     private val trip: TripSession,
     private val businessGeneration: String,
     initialSeed: Map<String, NormalizedSourceInput>,
-    private val normalizer: VehicleStateNormalizer = VehicleStateNormalizer()
+    private val normalizer: VehicleStateNormalizer = VehicleStateNormalizer(),
+    initialContinuity: Map<String, com.bydcollector.collector.data.input.BusinessInputContinuity> = emptyMap()
 ) {
     private val bootId = trip.startBootId
     private val startedElapsedMs = trip.startElapsedMs
@@ -178,7 +179,9 @@ internal class HistoricalBusinessEnergyAccumulator(
         value.stamp.bootId == bootId &&
             (startedElapsedMs == null || value.stamp.elapsedMs <= startedElapsedMs)
     }
-    private var continuity: Map<String, com.bydcollector.collector.data.input.BusinessInputContinuity> = emptyMap()
+    private var continuity = initialContinuity.filterValues {
+        it.stamp.bootId == bootId && (startedElapsedMs == null || it.stamp.elapsedMs <= startedElapsedMs)
+    }
     private var failure: String? = when {
         businessGeneration.isBlank() -> "missing_business_generation"
         started == null || ended == null || !ended.isAfter(started) -> "malformed_trip_bounds"

@@ -58,7 +58,8 @@ class TelegramStore(
         businessPageKey: String? = null,
         pageCompletions: List<Pair<Long, String>> = emptyList(),
         tripReportEvidence: Map<String, JSONObject> = emptyMap(),
-        updateLegacyPageReceipt: Boolean = true
+        updateLegacyPageReceipt: Boolean = true,
+        activation: String? = null
     ): List<TelegramEnqueueResult> {
         require((completionSequence == null) == (completionIdentity == null))
         require(pageCompletions.isEmpty() || businessPageKey != null)
@@ -82,7 +83,14 @@ class TelegramStore(
             val protectedIds = protectedTelegramIds + readActiveTelegramDeliveryAttempt(db)?.outboxId?.let(::setOf).orEmpty()
             if (results.isNotEmpty()) {
                 val repaired = repairTelegramDependencies(db, protectedIds)
-                val removed = trimTelegramGroups(db, protectedIds)
+                if (businessPageKey != null) {
+                    val queued = countOutbox(db).toLong()
+                    if (queued > TelegramDatabaseHelper.MAX_PENDING) {
+                        val added = results.count { it.inserted }
+                        throw TelegramRecoveryCapacityException(queued - added, added)
+                    }
+                }
+                val removed = if (businessPageKey != null) 0 else trimTelegramGroups(db, protectedIds)
                 results[results.lastIndex] = results.last().copy(overflowCount = removed, orphanCount = repaired.second)
             }
             stateJson?.let { saveTelegramRuntimeState(db, it, nowMs) }
@@ -106,6 +114,7 @@ class TelegramStore(
                 })
                 }
             }
+            activation?.let { db.execSQL("UPDATE telegram_migration_state SET automatic_epoch=? WHERE id=1", arrayOf(it)) }
             businessPageKey?.let { key ->
                 require(key.isNotBlank())
                 if (updateLegacyPageReceipt) check(db.insertWithOnConflict("telegram_business_page_receipt", null, ContentValues().apply {
@@ -293,6 +302,10 @@ class TelegramStore(
         }
     }
 
+    internal fun automaticEpoch(): String? = helper.readableDatabase.rawQuery(
+        "SELECT automatic_epoch FROM telegram_migration_state WHERE id=1", null
+    ).use { if (it.moveToFirst()) it.getString(0) else null }
+
     internal fun hasBusinessPageReceipt(key: String): Boolean = helper.readableDatabase.rawQuery(
         "SELECT 1 FROM telegram_page_receipts WHERE page_key=? UNION ALL " +
             "SELECT 1 FROM telegram_business_page_receipt WHERE singleton=1 AND page_key=? LIMIT 1", arrayOf(key, key)
@@ -304,6 +317,15 @@ class TelegramStore(
     }
 
     /** Called at the serialized business frontier, never before the durable Main/Trips ACK. */
+    internal fun retentionDependency(): String? {
+        val db = helper.readableDatabase
+        if (db.rawQuery("SELECT 1 FROM telegram_unconfirmed_business_recovery WHERE status<>'resolved' LIMIT 1",
+                null).use { it.moveToFirst() }) return "telegram_recovery"
+        if (db.rawQuery("SELECT 1 FROM telegram_outbox LIMIT 1", null).use { it.moveToFirst() } ||
+            activeTelegramDeliveryAttempt() != null) return "telegram_delivery"
+        return null
+    }
+
     internal fun reconcileBusinessPageReceipts(generation: String, completedId: Long, pendingKey: String?): Int {
         val db = helper.writableDatabase
         var removed = 0
@@ -1013,7 +1035,7 @@ class TelegramStore(
                 return false
             }
             db.execSQL(TelegramDatabaseSql.DELETE_OUTBOX_BY_KEY, arrayOf(receipt.dedupeKey))
-            db.execSQL("UPDATE telegram_command_inbox SET state='delivered', last_error=NULL WHERE 'command:' || scope || ':' || update_id=?", arrayOf(receipt.dedupeKey))
+            clearDeliveredCommand(db, receipt.dedupeKey)
             db.execSQL(TelegramDatabaseSql.RELEASE_SUMMARY_DEPENDENTS, arrayOf(receipt.dedupeKey))
             stateJson?.let { saveTelegramRuntimeState(db, it, receipt.confirmedAtMs) }
             db.setTransactionSuccessful()
@@ -1070,7 +1092,7 @@ class TelegramStore(
             check(db.delete("telegram_outbox", "id = ? AND dedupe_key = ?", arrayOf(
                 attempt.outboxId.toString(), receipt.dedupeKey
             )) == 1) { "Telegram outbox row disappeared before local success settlement" }
-            db.execSQL("UPDATE telegram_command_inbox SET state='delivered', last_error=NULL WHERE 'command:' || scope || ':' || update_id=?", arrayOf(receipt.dedupeKey))
+            clearDeliveredCommand(db, receipt.dedupeKey)
             db.execSQL(TelegramDatabaseSql.RELEASE_SUMMARY_DEPENDENTS, arrayOf(receipt.dedupeKey))
             stateJson?.let { saveTelegramRuntimeState(db, it, receipt.confirmedAtMs) }
             check(db.update(
@@ -1084,6 +1106,12 @@ class TelegramStore(
         } finally {
             db.endTransaction()
         }
+    }
+
+    private fun clearDeliveredCommand(db: SQLiteDatabase, key: String) {
+        if (!key.startsWith("command:")) return
+        db.execSQL("UPDATE telegram_command_inbox SET state='delivered', last_error=NULL, template=NULL, payload=NULL " +
+            "WHERE 'command:' || scope || ':' || update_id=?", arrayOf(key))
     }
 
     override fun settleTelegramDeliveryFailure(
@@ -1385,6 +1413,11 @@ class TelegramStore(
                     com.bydcollector.collector.util.DurableFiles.write(evidence,
                         org.json.JSONObject().put("state", original)
                             .put("error", error.stackTraceToString()).toString().toByteArray(Charsets.UTF_8))
+                    // Never persist a fresh detector in place of an unreadable document.
+                    val document = org.json.JSONObject(original)
+                    require(document.has("detectorTiming") || document.has("recoveryBaselines")) {
+                        "Telegram state damage is outside the recoverable timing section"
+                    }
                     val recovered = TelegramEventState.recoverJson(original)
                     saveTelegramRuntimeState(db, recovered.toJson(), clockMs())
                     recovery = error to evidence.name

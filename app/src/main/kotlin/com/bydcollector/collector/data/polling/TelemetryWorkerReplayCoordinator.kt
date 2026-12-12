@@ -108,6 +108,7 @@ class TelemetryWorkerReplayCoordinator(
     private val ensureHelper: () -> String?,
     private val pendingSamples: (Int) -> PendingTelemetryWorkerSamples,
     private val acknowledgeSample: (TelemetryWorkerSampleIdentity, Long) -> TelemetryWorkerAckResult,
+    private val mirrorBeforeAck: ((TelemetryWorkerSampleIdentity, PersistedPollInput, PollSampleSource, List<CatalogParameter>) -> Unit)? = null,
     private val successfulPollObserver: SuccessfulPollObserver? = null,
     private val replayEntriesForCatalog: (String) -> List<DirectFidEntry>? =
         DirectFidRegistry::workerReplayEntriesForCatalog,
@@ -201,6 +202,7 @@ class TelemetryWorkerReplayCoordinator(
                 }
                 importAttempts += 1L
                 val imported = store.insertWorkerPoll(sessionId, sample.identity, input, parameters)
+                mirrorBeforeAck?.invoke(sample.identity, input, source, parameters)
                 importedPolls += 1L
                 if (imported.inserted) insertedPolls += 1L else duplicatePolls += 1L
                 lastPollId = imported.pollId

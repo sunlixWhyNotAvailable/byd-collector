@@ -17,11 +17,17 @@ internal object BusinessRuntimeStorage {
             arrayOf(System.currentTimeMillis()))
     }
 
-    fun open(context: Context, source: TelemetryStore, journal: OperationalEventJournal): TelemetryStore {
+    fun open(context: Context, journal: OperationalEventJournal, migrateFromMain: (SQLiteDatabase) -> Unit): TelemetryStore {
         val result = TelemetryStore(context, TelemetryDatabaseHelper(context, DATABASE_NAME),
             operationalEventJournal = journal, businessSourceStream = CollectorHelperProtocol.STREAM_BUSINESS)
         try {
-            migrate(result.businessDatabase(), source.databaseFile().absolutePath)
+            val db = result.businessDatabase()
+            prepareMarkers(db)
+            if (!cutoverComplete(db)) migrateFromMain(db)
+            check(cutoverComplete(db)) { "Independent BUSINESS migration did not commit" }
+            result.businessTelegram.prepare()
+            result.mainBusinessProjections.prepare()
+            BusinessRetention.prepare(db)
             result.ensureCatalogImported()
             result.ensureNormalizedCatalogImported()
             return result
@@ -31,11 +37,22 @@ internal object BusinessRuntimeStorage {
         }
     }
 
-    /** Source remains untouched. Marker and copied evidence commit in the same destination transaction. */
-    internal fun migrate(db: SQLiteDatabase, sourcePath: String) {
+    private fun cutoverComplete(db: SQLiteDatabase) =
+        db.rawQuery("SELECT 1 FROM business_runtime_cutover WHERE singleton=1", null).use { it.moveToFirst() }
+
+    private fun prepareMarkers(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE IF NOT EXISTS business_legacy_replay (singleton INTEGER PRIMARY KEY CHECK(singleton=1), completed_at_ms INTEGER NOT NULL)")
         db.execSQL("CREATE TABLE IF NOT EXISTS business_runtime_cutover (singleton INTEGER PRIMARY KEY CHECK(singleton=1), source_path TEXT NOT NULL, completed_at_ms INTEGER NOT NULL)")
-        if (db.rawQuery("SELECT 1 FROM business_runtime_cutover WHERE singleton=1", null).use { it.moveToFirst() }) return
+    }
+
+    /** Source remains untouched. Marker and copied evidence commit in the same destination transaction. */
+    internal fun migrate(db: SQLiteDatabase, sourcePath: String) {
+        prepareMarkers(db)
+        if (cutoverComplete(db)) return
+        val volume = java.io.File(db.path).parentFile ?: error("BUSINESS migration volume unavailable")
+        val available = volume.usableSpace
+        val minimum = minOf(java.io.File(sourcePath).length(), 16L * 1024 * 1024)
+        check(available > minimum) { "BUSINESS migration lacks working space: available=$available minimum=$minimum" }
         db.execSQL("ATTACH DATABASE ? AS legacy_business", arrayOf(sourcePath))
         var failure: Throwable? = null
         try {

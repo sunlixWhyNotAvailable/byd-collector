@@ -42,6 +42,11 @@ internal data class TripBusinessInputReplay(
 
 class TripStore(private val helper: TripDatabaseHelper) : AutoCloseable, EnergyRuntimeStorage {
     @Synchronized
+    internal fun repairStamp(): Pair<SQLiteDatabase, Long> = readableDb.let { db ->
+        db to db.compileStatement("PRAGMA schema_version").use { it.simpleQueryForLong() }
+    }
+
+    @Synchronized
     internal fun durabilityDiagnosticLines() =
         com.bydcollector.collector.data.local.DurableSqlite.diagnosticLines(readableDb, "trips") +
             readableDb.rawQuery("SELECT trip_id, review_status, reason, previous_energy_json, reviewed_energy_json " +
@@ -126,6 +131,10 @@ class TripStore(private val helper: TripDatabaseHelper) : AutoCloseable, EnergyR
     @Synchronized
     internal fun energyAtBoundary(session: String, boot: String, elapsed: Long, through: Long): EnergySnapshot? =
         TripEnergyBoundaries.find(readableDb, session, boot, elapsed, through)
+
+    @Synchronized
+    internal fun measuredEnergyEdge(session: String, boot: String, from: Long, to: Long, first: Boolean): EnergySnapshot? =
+        TripEnergyBoundaries.measuredEdge(readableDb, session, boot, from, to, first)
 
     @Synchronized
     internal fun syncEnergyBoundariesFrom(source: TripStore, checkReserve: () -> Unit) =

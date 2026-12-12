@@ -125,7 +125,12 @@ internal class TelegramDeliveryQueue(
             TelegramHelperProtocol.dedupeReference(entry.dedupeKey) != persisted.dedupeRef) {
             return TelegramPreparedAttemptAction.DISCARD
         }
-        if (entry.eventType == "command_reply" && !config.commandsEnabled) return TelegramPreparedAttemptAction.DISCARD
+        // Automatic backlog follows the current bot and chat. A prepared request still belongs
+        // to its original pair until the helper proves it was never submitted.
+        if (entry.eventType == "command_reply" && (!config.commandsEnabled ||
+                !store.telegramDestinationAllowed(entry, config.token, config.chatId))) {
+            return TelegramPreparedAttemptAction.DISCARD
+        }
         return if (config.enabled) TelegramPreparedAttemptAction.SUBMIT else TelegramPreparedAttemptAction.WAIT
     }
 

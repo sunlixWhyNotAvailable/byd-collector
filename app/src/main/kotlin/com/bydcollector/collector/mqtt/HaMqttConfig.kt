@@ -21,7 +21,8 @@ data class HaMqttConfig(
     /** Optional alternative host; a non-blank host requires [alternativePort]. */
     val alternativeHost: String? = null,
     /** Optional alternative port; a value requires [alternativeHost]. */
-    val alternativePort: Int? = null
+    val alternativePort: Int? = null,
+    val categoryRevisions: Map<String, Long> = emptyMap()
 ) {
     val serverUri: String get() = "tcp://$host:$port"
 

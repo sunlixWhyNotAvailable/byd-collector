@@ -48,6 +48,23 @@ internal object TripEnergyBoundaries {
             else decode(session, boot, cursor.getLong(0), cursor.getString(1)).atBoundary(boot, elapsed)
         }
 
+    /** Strictly inside an unmeasured edge. Never project a later sample back over the gap. */
+    fun measuredEdge(db: SQLiteDatabase, session: String, boot: String, from: Long, to: Long,
+                     first: Boolean): EnergySnapshot? {
+        val order = if (first) "ASC" else "DESC"
+        return db.rawQuery(
+            """SELECT elapsed_ms,checkpoint FROM $TABLE WHERE session_id=? AND boot_id=?
+               AND elapsed_ms>? AND elapsed_ms<? ORDER BY elapsed_ms $order""",
+            arrayOf(session, boot, from.toString(), to.toString())
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val point = decode(session, boot, cursor.getLong(0), cursor.getString(1))
+                if (point.dischargedKwh != null && point.regeneratedKwh != null) return@use point
+            }
+            null
+        }
+    }
+
     // The index already holds the session, boot and clock. Store only the inputs needed to split the interval.
     private fun encode(point: EnergySnapshot): String = JSONArray()
         .put(point.sourceIdentity).put(point.startedAt).put(point.observedAt).put(point.active)

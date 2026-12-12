@@ -213,24 +213,25 @@ class BusinessPageRecoveryTest {
             }
             repeat(2) {
                 TelegramStore(context, TelegramDatabaseHelper(context, name)).use { store ->
-                    val recovered = assertNotNull(store.nextBusinessRecovery(Long.MAX_VALUE))
-                    assertEquals("original-page-data", recovered.pagePayload)
-                    assertEquals(payload, recovered.completionsJson)
-                    assertNull(recovered.beforeStateJson)
+                    assertNull(store.nextBusinessRecovery(Long.MAX_VALUE))
                     assertTrue(store.hasTripCompletionReceipt(intent.sequence, intent.identity))
                     assertNull(store.activeTelegramDeliveryAttempt())
                     store.ensureDeliveryDurable()
-                    val parseError = assertFailsWith<org.json.JSONException> {
-                        org.json.JSONObject("{\"payload\":\"private archived report\", broken")
-                    }
-                    store.failBusinessRecovery(recovered.pageKey, parseError, false, System.currentTimeMillis())
                     val diagnostic = store.recoveryDiagnosticLines().joinToString("\n")
                     assertContains(diagnostic, "telegram_sqlite_synchronous=2")
                     assertContains(diagnostic, "\"before_state_saved\":false")
                     assertFalse(diagnostic.contains("original-page-data"))
                     assertFalse(diagnostic.contains(intent.identity))
-                    assertFalse(diagnostic.contains("private archived report"))
-                    assertContains(diagnostic, "org.json.JSONException")
+                }
+                context.openOrCreateDatabase(name, 0, null).use { db ->
+                    db.rawQuery("SELECT page_payload,completions_json,before_state_json,status " +
+                        "FROM telegram_unconfirmed_business_recovery WHERE page_key='old-page'", null).use { cursor ->
+                        assertTrue(cursor.moveToFirst())
+                        assertEquals("original-page-data", cursor.getString(0))
+                        assertEquals(payload, cursor.getString(1))
+                        assertTrue(cursor.isNull(2))
+                        assertEquals("unconfirmed", cursor.getString(3))
+                    }
                 }
             }
         } finally { context.deleteDatabase(name) }

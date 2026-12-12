@@ -92,8 +92,18 @@ class InfluxStorageRecoveryTest {
             store = TelemetryStore(context, helper, operationalEventJournal = OperationalEventJournal(context))
             reader = com.bydcollector.collector.data.local.BoundedInfluxPendingSummaryReader(pageSize = 3)
             checkSummary(fields)
-            val last = store.pendingInfluxRows(fields, 100).last().id
-            fields.forEach { store.updateInfluxCursorSuccess(it, last, "2026-12-05T09:01:00Z") }
+            val part = store.pendingInfluxRows(fields, 100)
+            assertEquals(fields, part.map { it.fieldKey }.toSet())
+            val confirmed = Instant.now().toString()
+            store.confirmInfluxPart(part, confirmed)
+            store.close()
+            helper = TelemetryDatabaseHelper(context, name)
+            store = TelemetryStore(context, helper, operationalEventJournal = OperationalEventJournal(context))
+            assertTrue(store.pendingInfluxRows(fields, 100).isEmpty())
+            store.confirmInfluxPart(part, Instant.now().toString())
+            assertEquals(part.size.toLong(), store.influxExportState().exportedRowsTotal)
+            assertEquals(confirmed, store.influxExportState().lastSuccessAt)
+            reader = com.bydcollector.collector.data.local.BoundedInfluxPendingSummaryReader(pageSize = 3)
             checkSummary(fields)
         } finally {
             store.close()

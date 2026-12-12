@@ -678,6 +678,7 @@ object DiagnosticLogRecorder {
         val lines = mutableListOf("captured_at=${timestampIso()}")
         val status = try {
             val settings = com.bydcollector.collector.service.CollectorSettings(context)
+            lines += com.bydcollector.collector.service.CollectorService.businessWorkerDiagnostic()
             lines += "trips_enabled=${settings.isTripHistoryEnabled()} telegram_enabled=${settings.isTelegramEnabled()} shutdown=${settings.isUserShutdownRequested()}"
             lines += "main_recording=${settings.isPollingEnabled()} secondary_recording=${settings.isDebugPollingEnabled()}"
             lines += "source_keys=${com.bydcollector.collector.data.input.BusinessSourceCatalog.keys.sorted().joinToString(",")}"
@@ -690,6 +691,33 @@ object DiagnosticLogRecorder {
                 lines += "database_status=missing"
                 "missing"
             } else SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                fun count(sql: String) = db.rawQuery(sql, null).use { check(it.moveToFirst()); it.getLong(0) }
+                val pages = count("PRAGMA page_count")
+                val free = count("PRAGMA freelist_count")
+                val size = count("PRAGMA page_size")
+                val wal = File(file.absolutePath + "-wal").length()
+                lines += "db_bytes=${file.length()} wal_bytes=$wal combined_bytes=${file.length()+wal} available_bytes=${file.usableSpace}"
+                lines += "pages=$pages free_pages=$free page_size=$size used_bytes=${(pages-free)*size}"
+                val pending = "FROM business_input_journal WHERE id>(SELECT completed_input_id FROM business_input_meta)"
+                lines += "pending_count=" + count("SELECT COUNT(*) $pending") +
+                    " oldest_pending_wall_ms=" + count("SELECT COALESCE(MIN(acquired_wall_ms),0) $pending")
+                if (count("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='business_usage'") > 0L) {
+                    db.rawQuery("SELECT scanned,removed FROM business_retention", null).use { c ->
+                        if (c.moveToFirst()) lines += "retention_scanned=${c.getLong(0)} retired_rows=${c.getLong(1)} ttl_hours=48"
+                    }
+                    db.rawQuery("SELECT at_ms,mode,db_bytes,wal_bytes,used_bytes,free_pages,completed,dependency FROM business_usage ORDER BY id", null).use { c ->
+                        var previous: Long? = null
+                        while (c.moveToNext()) {
+                            val used = c.getLong(4)
+                            lines += "sample_ms=${c.getLong(0)} mode=${c.getString(1)} db=${c.getLong(2)} wal=${c.getLong(3)} " +
+                                "used=$used growth=${previous?.let { used-it }} free_pages=${c.getLong(5)} checkpoint=${c.getLong(6)} pin=${c.getString(7)}"
+                            previous = used
+                        }
+                    }
+                    db.rawQuery("SELECT min(first_input),COUNT(*) FROM business_telegram_pages", null).use { c ->
+                        if (c.moveToFirst()) lines += "telegram_pages=${c.getLong(1)} oldest_dependency=${c.getString(0)}"
+                    }
+                }
                 val tables = listOf(
                     "business_runtime_cutover", "business_legacy_replay", "business_input_meta",
                     "business_input_source_checkpoints", "business_input_source_continuity"

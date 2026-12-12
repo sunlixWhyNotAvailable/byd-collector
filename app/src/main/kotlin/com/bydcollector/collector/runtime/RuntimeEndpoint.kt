@@ -152,6 +152,22 @@ class RuntimeEndpointProvider : ContentProvider() {
                     Bundle()
                 }
                 "preferences" -> RuntimePreferences.snapshot(RuntimePreferences.get(ctx))
+                "preferences.switch" -> {
+                    val preferences = RuntimePreferences.get(ctx)
+                    require(extras.containsKey("enabled"))
+                    val enabled = extras.getBoolean("enabled")
+                    when (val key = requireNotNull(extras.getString("key"))) {
+                        CollectorSettings.KEY_MQTT_CATEGORIES -> {
+                            val category = requireNotNull(extras.getString("category"))
+                            require(category in com.bydcollector.collector.ha.HaIntegrationCategories.visible)
+                            CollectorSettings(ctx).setMqttCategoryEnabled(category, enabled)
+                        }
+                        CollectorSettings.KEY_TELEGRAM_ENABLED, CollectorSettings.KEY_TELEGRAM_COMMANDS_ENABLED ->
+                            com.bydcollector.collector.telegram.TelegramCommandActivation.set(preferences, key, enabled)
+                        else -> error("Unknown runtime switch")
+                    }
+                    RuntimePreferences.snapshot(preferences)
+                }
                 "preferences.edit" -> RuntimePreferences.editOwner(ctx, RuntimePreferences.get(ctx), requireNotNull(extras))
                 "telegram.credentials" -> Bundle().apply {
                     val token = extras.getString("token")

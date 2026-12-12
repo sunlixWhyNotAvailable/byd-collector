@@ -57,7 +57,7 @@ internal data class BusinessPage(
                 put(JSONObject().put("field", value.field.fieldKey).put("text", value.value.text)
                     .put("number", value.value.number).put("bool", value.value.bool).put("quality", value.quality.name)
                     .put("poll", value.sourcePollId).put("key", value.sourceKey).put("at", value.observedAt)
-                    .put("reason", value.reason))
+                .put("reason", value.reason).put("boot", value.acquisitionBoot).put("elapsed", value.acquisitionElapsedMs))
             }
         }).toString()
 
@@ -131,7 +131,9 @@ internal data class BusinessPage(
                         if (value.isNull("bool")) null else value.getBoolean("bool")),
                         NormalizedQuality.valueOf(value.getString("quality")),
                         if (value.isNull("poll")) null else value.getLong("poll"), value.stringOrNull("key"),
-                        value.getString("at"), value.stringOrNull("reason"))
+                    value.getString("at"), value.stringOrNull("reason"),
+                    acquisitionBoot = value.stringOrNull("boot"),
+                    acquisitionElapsedMs = if (value.isNull("elapsed")) null else value.getLong("elapsed"))
                 })
         }
         private fun JSONObject.stringOrNull(key: String): String? = if (isNull(key)) null else getString(key)

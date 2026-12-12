@@ -14,21 +14,23 @@ internal object TelegramHistoryRepair {
     data class Result(val state: TelegramEventState, val reason: String, val inputs: Int, val restoredKeys: Int)
 
     fun recover(current: TelegramEventState, config: TelegramEventConfig, normalizer: VehicleStateNormalizer,
-        activeGroup: Boolean, history: Sequence<BusinessInputDelta>, energy: EnergySnapshot? = null): Result {
+        activeGroup: Boolean, history: Sequence<BusinessInputDelta>, energy: EnergySnapshot? = null,
+        seed: Map<String, TelegramRawSourceCursor> = emptyMap()): Result {
         val boot = current.detectorTiming.bootId ?: energy?.takeIf { it.active }?.sourceBootId
             ?: return Result(current.copy(initialSeedRecoveryVersion = 2), "no_source_boot", 0, 0)
         val through = if (current.detectorTiming.bootId == boot) current.detectorTiming.evaluatedElapsedMs
             else requireNotNull(energy).sourceElapsedMs
         val start = current.bootTotalStartedAtMs.takeIf { activeGroup }
         val silent = config.copy(enabledEvents = emptySet())
-        var before = emptyMap<String, TelegramRawSourceCursor>()
-        var restored = current.rawSourceInputs
+        val prefix = seed.filterValues { it.stamp.bootId == boot && it.stamp.elapsedMs <= through }
+        var before = prefix
+        var restored = prefix + current.rawSourceInputs
         var replay: TelegramEventEngine? = null
         val power = energy?.takeIf { it.active && it.sourceBootId == boot &&
             (current.powerSession == null || current.powerSession.id == it.powerSessionId) &&
             (current.powerEnergyPoint == null || current.powerEnergyPoint.powerSessionId == it.powerSessionId) }
         val powerStart = power?.startedAt?.let { TripTime.instant(it)?.toEpochMilli() }
-        var powerPrefix = emptyMap<String, TelegramRawSourceCursor>()
+        var powerPrefix = prefix
         var powerReplay: TelegramEventEngine? = null
         var count = 0
         history.forEach { delta ->

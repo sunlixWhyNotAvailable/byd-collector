@@ -64,7 +64,8 @@ data class InfluxPendingHistoryRow(
     val sourceKeys: String,
     val observedAt: String,
     val changedAt: String,
-    val qualityDetail: String? = null
+    val qualityDetail: String? = null,
+    val nanoOffset: Long = 0L
 )
 
 data class InfluxExportStateSnapshot(
@@ -95,6 +96,7 @@ interface InfluxExportStore {
     fun ensureInfluxCursors(fieldKeys: Set<String>)
     fun pendingInfluxSummary(fieldKeys: Set<String>): InfluxPendingSummary
     fun pendingInfluxRows(fieldKeys: Set<String>, limit: Int): List<InfluxPendingHistoryRow>
+    fun confirmInfluxPart(rows: List<InfluxPendingHistoryRow>, acknowledgedAt: String)
     fun updateInfluxCursorSuccess(fieldKey: String, historyId: Long, exportedAt: String)
     fun skipInfluxRow(fieldKey: String, historyId: Long, reason: String, skippedAt: String)
     fun updateInfluxCursorError(fieldKey: String, error: String, errorAt: String)

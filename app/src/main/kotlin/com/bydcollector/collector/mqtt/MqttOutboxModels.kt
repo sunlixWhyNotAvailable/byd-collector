@@ -16,6 +16,7 @@ interface MqttOutboxStore {
     fun pendingMessages(limit: Int): List<PendingMqttMessage> {
         return dueMessages("9999-12-31T23:59:59Z", limit)
     }
+    fun holdUnclassified(pending: PendingMqttMessage): Boolean
     fun isCurrent(targetKey: String, payloadHash: String, destinationKey: String?): Boolean
     fun discardPending(targetKey: String, payloadHash: String, destinationKey: String?): Boolean
     fun markAttempt(targetKey: String, payloadHash: String, attemptedAt: String, destinationKey: String? = null): Boolean

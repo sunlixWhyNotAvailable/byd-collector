@@ -24,6 +24,16 @@ class RuntimePreferences private constructor(private val context: Context) : Sha
 
     @Synchronized fun refresh() = replace(RuntimeEndpoint.call(context, "preferences"))
 
+    /** Read-modify-write must use the publisher's lock and the owner's activation clock. */
+    @Synchronized
+    internal fun setOwnerSwitch(key: String, enabled: Boolean, category: String? = null) {
+        replace(RuntimeEndpoint.call(context, "preferences.switch", Bundle().apply {
+            putString("key", key)
+            putBoolean("enabled", enabled)
+            category?.let { putString("category", it) }
+        }))
+    }
+
     private fun replace(snapshot: Bundle) {
         val next = snapshot.keySet().associateWith { key ->
             @Suppress("DEPRECATION") val value = snapshot.get(key)

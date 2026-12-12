@@ -372,11 +372,14 @@ class BusinessInputStore(
     fun loadBusinessInputContinuityCheckpoint(): Map<String, BusinessInputContinuity> =
         loadContinuityCheckpoint(database())
 
-    private fun loadContinuityCheckpoint(db: SQLiteDatabase): Map<String, BusinessInputContinuity> = db.rawQuery(
+    fun initialContinuity(): Map<String, BusinessInputContinuity> =
+        loadContinuityCheckpoint(database(), "business_continuity_seed")
+
+    private fun loadContinuityCheckpoint(db: SQLiteDatabase, table: String = CONTINUITY_CHECKPOINTS): Map<String, BusinessInputContinuity> = db.rawQuery(
         "SELECT source_key, state, source_kind, source_identity, source_boot_id, source_generation, source_stream, " +
             "source_epoch, source_sequence, source_wall_ms, source_elapsed_ms, seed_kind, seed_identity, " +
             "seed_record_sequence, seed_valid, reason, diagnostic, raw_boundary_id " +
-            "FROM $CONTINUITY_CHECKPOINTS ORDER BY source_key",
+        "FROM $table ORDER BY source_key",
         emptyArray()
     ).use { cursor ->
         buildMap {
@@ -580,7 +583,8 @@ class BusinessInputStore(
             if (afterId == 0L || range !in historyBounds) {
                 historyBounds[range] = database().rawQuery(
                     "SELECT MIN(id), MAX(id) FROM $JOURNAL INDEXED BY idx_business_input_boot_elapsed_id " +
-                        "WHERE source_boot_id=? AND acquired_elapsed_ms>=? AND acquired_elapsed_ms<=?",
+                        "WHERE source_boot_id=? AND acquired_elapsed_ms>=? AND acquired_elapsed_ms<=? " +
+                        "AND id>(SELECT retired_input_id FROM $META WHERE singleton=1)",
                     arrayOf(bootId, fromElapsedMs.toString(), throughElapsedMs.toString())
                 ).use { c -> check(c.moveToFirst()); if (c.isNull(0)) LongRange.EMPTY else c.getLong(0)..c.getLong(1) }
             }
@@ -590,7 +594,7 @@ class BusinessInputStore(
         return database().rawQuery(
             "SELECT ${REF_COLUMNS.joinToString(", ")} FROM $JOURNAL j NOT INDEXED " +
                 "WHERE j.source_boot_id = ? AND j.acquired_elapsed_ms >= ? AND j.acquired_elapsed_ms <= ? " +
-                "AND j.id >= ? AND j.id <= ? AND j.id > ? ORDER BY j.id LIMIT ?",
+                "AND j.id >= ? AND j.id <= ? AND j.id > ? AND j.id>(SELECT retired_input_id FROM $META WHERE singleton=1) ORDER BY j.id LIMIT ?",
             arrayOf(bootId, fromElapsedMs.toString(), throughElapsedMs.toString(), bounds.first.toString(),
                 bounds.last.toString(), afterId.toString(), limit.toString())
         ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.toBusinessInputRef()) } }
@@ -600,7 +604,7 @@ class BusinessInputStore(
         require(bootId.isNotBlank()) { "business input history boot ID is blank" }
         require(elapsedMs >= 0L) { "business input history elapsed time is negative" }
         return database().rawQuery(
-            "SELECT 1 FROM $JOURNAL WHERE source_boot_id = ? AND acquired_elapsed_ms = ? LIMIT 1",
+            "SELECT 1 FROM $JOURNAL WHERE source_boot_id = ? AND acquired_elapsed_ms = ? AND id>(SELECT retired_input_id FROM $META WHERE singleton=1) LIMIT 1",
             arrayOf(bootId, elapsedMs.toString())
         ).use { it.moveToFirst() }
     }

@@ -332,6 +332,7 @@ class CollectorSettings(
             deviceName = mqttDeviceName(),
             deviceModel = mqttDeviceModel(),
             enabledCategories = mqttEnabledCategories(),
+            categoryRevisions = mqttCategoryRevisions(),
             alternativeHost = mqttAlternativeHost(),
             alternativePort = mqttAlternativePort()
         )
@@ -553,14 +554,25 @@ class CollectorSettings(
             ?: HaIntegrationCategories.defaults
     }
 
+    private fun mqttCategoryRevisions() = HaIntegrationCategories.visible.associateWith {
+        prefs.getLong("mqtt.categoryRevision.$it", 0L)
+    }
+
+    fun mqttPermissions() = mqttEnabledCategories() to mqttCategoryRevisions()
+
     fun setMqttCategoryEnabled(category: String, enabled: Boolean) {
-        val categories = mqttEnabledCategories().toMutableSet()
-        if (enabled) {
-            categories.add(category)
-        } else {
-            categories.remove(category)
+        if (prefs is com.bydcollector.collector.runtime.RuntimePreferences) {
+            prefs.setOwnerSwitch(KEY_MQTT_CATEGORIES, enabled, category)
+            return
         }
-        prefs.edit().putStringSet(KEY_MQTT_CATEGORIES, categories).apply()
+        com.bydcollector.collector.mqtt.MqttPublicationGate.withLock {
+            val categories = mqttEnabledCategories().toMutableSet()
+            if (enabled == categories.contains(category)) return@withLock
+            if (enabled) categories.add(category) else categories.remove(category)
+            val key = "mqtt.categoryRevision.$category"
+            check(prefs.edit().putStringSet(KEY_MQTT_CATEGORIES, categories)
+                .putLong(key, prefs.getLong(key, 0L) + 1).commit()) { "Cannot persist MQTT category permission" }
+        }
     }
 
     fun influxConfig(includeCredentials: Boolean = true): InfluxConfig {
@@ -674,6 +686,8 @@ class CollectorSettings(
     }
 
     fun isTelegramEnabled(): Boolean = prefs.getBoolean(KEY_TELEGRAM_ENABLED, false)
+    internal fun bindBusinessBoot() = com.bydcollector.collector.telegram.TelegramCommandActivation.bindBoot(prefs)
+    internal fun telegramTimeline() = com.bydcollector.collector.telegram.TelegramCommandActivation.timeline(prefs)
 
     fun setTelegramEnabled(enabled: Boolean) {
         com.bydcollector.collector.telegram.TelegramCommandActivation.set(prefs, KEY_TELEGRAM_ENABLED, enabled)

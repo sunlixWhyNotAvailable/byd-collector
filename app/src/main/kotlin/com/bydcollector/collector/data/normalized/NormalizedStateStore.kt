@@ -14,7 +14,8 @@ import java.time.temporal.ChronoUnit
 //stores latest semantic vehicle state plus change history for ha live state and influx time series
 class NormalizedStateStore(
     private val helper: TelemetryDatabaseHelper,
-    private val clock: Clock = SystemClockAdapter()
+    private val clock: Clock = SystemClockAdapter(),
+    private val businessOnly: Boolean = false
 ) {
     private data class CatalogIdentity(val normalizerId: String, val catalogVersion: String)
 
@@ -110,8 +111,10 @@ class NormalizedStateStore(
 
                         if (decision.insertHistory) {
                             changedCount += 1
-                            insertHistory(db, historyStatement, decision.current)
-                            historyInsertedCount += 1
+                            if (!businessOnly || observation.field.category == NormalizedCategory.LOCATION) {
+                                insertHistory(db, historyStatement, decision.current)
+                                historyInsertedCount += 1
+                            }
                             changedCategories += decision.current.category
                         }
                         if (previous == null) {
@@ -183,7 +186,7 @@ class NormalizedStateStore(
         db.beginTransaction()
         try {
             staleRows.forEach { stale ->
-                insertHistory(db, stale)
+                if (!businessOnly || stale.category == NormalizedCategory.LOCATION.mqttKey) insertHistory(db, stale)
                 upsertCurrent(db, stale)
             }
             db.setTransactionSuccessful()

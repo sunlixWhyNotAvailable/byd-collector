@@ -51,11 +51,17 @@ object InfluxLineProtocol {
             add("raw_value=\"${escapeFieldString(row.valueText ?: row.valueNumber?.toString() ?: row.valueBool?.toString().orEmpty())}\"")
             add("desc_value=\"${escapeFieldString(row.valueText ?: "")}\"")
             row.sourcePollId?.let { add("source_poll_id=${it}i") }
+            if (row.nanoOffset != 0L) add("observed_at_iso=\"${escapeFieldString(row.observedAt)}\"")
             add("changed_at=\"${escapeFieldString(row.changedAt)}\"")
             row.qualityDetail?.let { add("quality_detail=\"${escapeFieldString(it)}\"") }
         }.joinToString(",")
         val baseLine = "$measurement,$tags $fields"
-        return timestampNanos(row.observedAt)?.let { timestamp -> "$baseLine $timestamp" } ?: baseLine
+        val timestamp = checkNotNull(timestampNanos(row.observedAt)) { "Invalid Influx timestamp at history ${row.id}" }
+        val nanos = Math.addExact(timestamp, row.nanoOffset)
+        check(row.nanoOffset >= 0L && Math.floorDiv(nanos, 1_000_000L) == Math.floorDiv(timestamp, 1_000_000L)) {
+            "Influx timestamp capacity exceeded at history ${row.id}"
+        }
+        return "$baseLine $nanos"
     }
 
     fun escapeMeasurement(value: String): String = value
@@ -74,9 +80,11 @@ object InfluxLineProtocol {
         .replace("\"", "\\\"")
 
     fun timestampNanos(iso: String): Long? {
-        return runCatching {
-            val parsed = OffsetDateTime.parse(iso)
-            parsed.toInstant().epochSecond * 1_000_000_000L + parsed.nano
-        }.getOrNull()
+        return try {
+            val parsed = OffsetDateTime.parse(iso).toInstant()
+            Math.addExact(Math.multiplyExact(parsed.epochSecond, 1_000_000_000L), parsed.nano.toLong())
+        } catch (_: java.time.format.DateTimeParseException) {
+            null
+        }
     }
 }

@@ -179,7 +179,8 @@ class TripRuntimeCoordinator(
         energySnapshot: EnergySnapshot? = null,
         eventSourceStamp: NormalizedSourceStamp? = null,
         allowWhilePaused: Boolean = false,
-        continuousSources: Map<String, Long> = emptyMap()
+        continuousSources: Map<String, Long> = emptyMap(),
+        captureCompletion: Boolean = completionEnabled()
     ): CompletableFuture<TripBusinessResult> {
         val future = CompletableFuture<TripBusinessResult>()
         if (!running.get()) {
@@ -263,7 +264,8 @@ class TripRuntimeCoordinator(
                         timestamp = timestamp,
                         readings = readings,
                         snapshot = snapshot,
-                        finalGpsStopped = finalGpsStopped
+                        finalGpsStopped = finalGpsStopped,
+                        captureCompletion = captureCompletion
                     )
                     TripBusinessInputMutation(mutation, mutation.powerSessionId)
                 }
@@ -425,7 +427,8 @@ class TripRuntimeCoordinator(
         timestamp: String,
         readings: List<PollReading>,
         snapshot: TelemetrySnapshot,
-        finalGpsStopped: Boolean
+        finalGpsStopped: Boolean,
+        captureCompletion: Boolean
     ): BusinessMutation {
         val decodedPower = readings.firstOrNull { it.rawKey == POWER_FIELD_KEY }
             ?.descValue?.trim()?.toIntOrNull()
@@ -443,7 +446,8 @@ class TripRuntimeCoordinator(
                         snapshot = snapshot,
                         diagnosticPowerSession = null,
                         finalGpsStopped = finalGpsStopped,
-                        notifyCompletion = false
+                        notifyCompletion = false,
+                        captureCompletion = captureCompletion
                     )
                 }
                 else -> Unit
@@ -564,7 +568,8 @@ class TripRuntimeCoordinator(
         snapshot: TelemetrySnapshot,
         diagnosticPowerSession: CompletableFuture<String?>?,
         finalGpsStopped: Boolean = false,
-        notifyCompletion: Boolean = true
+        notifyCompletion: Boolean = true,
+        captureCompletion: Boolean = completionEnabled()
     ): String? {
         if (!finalGpsStopped) stopGps(markFinal = true)
         updateOpenSession(timestamp, snapshot)
@@ -586,7 +591,7 @@ class TripRuntimeCoordinator(
                 segmentId = segmentId
             )
         }
-        val completion = if (completionEnabled()) TripCompletionIntent(
+        val completion = if (captureCompletion) TripCompletionIntent(
             identity = "power_off:${closed?.tripId ?: snapshot.energy?.powerSessionId ?: "${snapshot.eventBootId}:${snapshot.eventElapsedMs}"}",
             observedAt = timestamp,
             session = closed,
@@ -638,7 +643,9 @@ class TripRuntimeCoordinator(
         if (!running.get()) return
         lastLocation = sample
         trustAnchor = sample
-        persistOrBufferLocation(LocationNormalizer.observations(sample, sample.receiveWallTimeMs))
+        persistOrBufferLocation(LocationNormalizer.observations(sample, sample.receiveWallTimeMs).map {
+            it.copy(acquisitionBoot = sample.bootId, acquisitionElapsedMs = sample.receiveElapsedRealtimeNanos / 1_000_000L)
+        })
         val current = session ?: return
         lastLocationTripId = current.tripId
         val power = if (sample.bootId == bootId) routePower.powerAt(sample.bootId,
@@ -672,7 +679,10 @@ class TripRuntimeCoordinator(
     }
 
     private fun handleGap(reason: String, observedAt: String) {
-        persistOrBufferLocation(LocationNormalizer.gap(observedAt, reason))
+        val receipt = elapsedRealtimeMs()
+        persistOrBufferLocation(LocationNormalizer.gap(observedAt, reason).map {
+            it.copy(acquisitionBoot = bootId, acquisitionElapsedMs = receipt)
+        })
         val current = session ?: return
         tripStore.upsertRoutePoint(
             TripMetrics.gapPoint(current.tripId, nextRouteSequence++, observedAt, bootId, segmentId, reason)

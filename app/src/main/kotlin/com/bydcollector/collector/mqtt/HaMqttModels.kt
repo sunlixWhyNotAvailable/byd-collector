@@ -4,7 +4,9 @@ data class HaMqttMessage(
     val topic: String,
     val payload: String,
     val retained: Boolean,
-    val qos: Int = 1
+    val qos: Int = 1,
+    val category: String? = null,
+    val permissionRevision: Long = 0L
 )
 
 data class HaMqttStatus(

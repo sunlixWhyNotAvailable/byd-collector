@@ -225,9 +225,12 @@ object TelegramBuiltInTemplates {
     fun defaultTemplate(type: TelegramEventType, language: TelegramTemplateLanguage): String =
         current.getValue(type).getValue(language)
 
-    fun tripSummaryTemplate(language: TelegramTemplateLanguage, includeCurrent: Boolean): String {
+    fun tripSummaryTemplate(
+        language: TelegramTemplateLanguage,
+        includeCurrent: Boolean,
+        variables: Map<String, String> = emptyMap()
+    ): String {
         val full = defaultTemplate(TelegramEventType.TRIP_SUMMARY, language)
-        if (includeCurrent) return full
         val currentHeading = if (language == TelegramTemplateLanguage.UK) {
             "\n\n📊 Поточна статистика."
         } else {
@@ -238,7 +241,17 @@ object TelegramBuiltInTemplates {
         } else {
             "\n\n📈 Total statistics."
         }
-        return full.substringBefore(currentHeading) + totalHeading + full.substringAfter(totalHeading)
+        var result = if (includeCurrent) full else full.substringBefore(currentHeading) + totalHeading + full.substringAfter(totalHeading)
+        val uk = language == TelegramTemplateLanguage.UK
+        val warning = if (uk) "⚠️ Неповні дані" else "⚠️ Partial data"
+        val unit = if (uk) "кВт·год/100 км" else "kWh/100 km"
+        for ((prefix, heading) in listOf("trip" to currentHeading, "total" to totalHeading)) {
+            if (variables["${prefix}_partial"] == "true") {
+                result = result.replace(heading, "$heading\n$warning")
+                    .replace(" ({${prefix}_net_kwh_per_100km} $unit)", "")
+            }
+        }
+        return result
     }
 
     fun classify(type: TelegramEventType, template: String): TelegramBuiltInTemplateMatch? {
@@ -392,11 +405,13 @@ object TelegramTemplateCatalog {
         event: TelegramEventType,
         template: String,
         language: TelegramTemplateLanguage,
-        omitCurrent: Boolean
+        omitCurrent: Boolean,
+        variables: Map<String, String> = emptyMap()
     ): String {
-        if (event != TelegramEventType.TRIP_SUMMARY || !omitCurrent) return template
+        if (event != TelegramEventType.TRIP_SUMMARY) return template
+        if (!omitCurrent && variables["trip_partial"] != "true" && variables["total_partial"] != "true") return template
         val match = TelegramBuiltInTemplates.classify(event, template) ?: return template
-        return TelegramBuiltInTemplates.tripSummaryTemplate(match.language, includeCurrent = false)
+        return TelegramBuiltInTemplates.tripSummaryTemplate(match.language, !omitCurrent, variables)
     }
 
     fun defaultTemplate(event: TelegramEventType): String = spec(event).defaultTemplate

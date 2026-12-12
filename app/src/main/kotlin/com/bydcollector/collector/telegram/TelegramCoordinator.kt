@@ -49,7 +49,8 @@ class TelegramCoordinator internal constructor(
     private val deliveryLaneAvailable: () -> Boolean = { true },
     private val onConnectionTestSettled: (TelegramSendResult) -> Unit = {},
     private val ecMeanKwhPer100Km: () -> Double? = { null },
-    private val retainedEnergyAtBoundary: (String, String, Long, Long) -> EnergySnapshot? = { _, _, _, _ -> null }
+    private val retainedEnergyAtBoundary: (String, String, Long, Long) -> EnergySnapshot? = { _, _, _, _ -> null },
+    private val measuredEnergyEdge: (String, String, Long, Long, Boolean) -> EnergySnapshot? = { _, _, _, _, _ -> null }
 ) {
     private var engine = createEngine(loadDetectorState())
     @Volatile var detectorDeadlineAtMs: Long? = engine.nextDetectorDeadlineAtMs()
@@ -130,9 +131,20 @@ class TelegramCoordinator internal constructor(
             val timing = engine.state.detectorTiming
             val boot = timing.bootId ?: energy?.takeIf { it.active }?.sourceBootId
             val through = if (timing.bootId == boot) timing.evaluatedElapsedMs else energy?.sourceElapsedMs ?: 0L
+            val inputs = eventStore.loadBusinessInputInitialCheckpoint()
+            val continuity = eventStore.initialBusinessContinuity()
+            val prefix = inputs.filterKeys { it in com.bydcollector.collector.service.TelegramOrderedInput.rawSourceKeys }
+                .mapValues { (_, input) ->
+                    com.bydcollector.collector.service.TelegramRawSourceCursor(input.reading.rawValue,
+                        input.reading.descValue, input.stamp, valid = input.reading.rawValue != null)
+                }
+            val seed = continuity.values.firstOrNull()?.let {
+                com.bydcollector.collector.service.TelegramOrderedInput.merge(prefix, emptyList(), it.stamp, 0L,
+                    boot, continuity).cursors
+            } ?: prefix
             val result = com.bydcollector.collector.service.TelegramHistoryRepair.recover(
                 engine.state, eventConfig(), normalizer, activeGroup,
-                boot?.let { history(it, through) } ?: emptySequence(), energy)
+                boot?.let { history(it, through) } ?: emptySequence(), energy, seed)
             // State and the revision marker are one durable value; delivery rows are untouched.
             telegramStore.saveTelegramRuntimeState(result.state.toJson(), nowMs())
             engine = createEngine(result.state)
@@ -161,20 +173,25 @@ class TelegramCoordinator internal constructor(
     internal fun hasBusinessPageReceipt(key: String): Boolean = telegramStore.hasBusinessPageReceipt(key)
 
     /** Runs on the Telegram owner; no network work or cross-owner waits occur in the commit. */
-    internal fun processBusinessPage(key: String, process: () -> Unit): Long? {
+    internal fun processBusinessPage(key: String, process: () -> Unit): Long? =
+        processBusinessPage(key, null, process)
+
+    internal fun processBusinessPage(key: String, activation: String?, process: () -> Unit): Long? {
         check(businessBatch == null) { "Nested Telegram business page" }
         if (telegramStore.hasBusinessPageReceipt(key)) return nextWakeAt(futureDetectorDeadline(), pendingQueueDeadline())
         val batch = BusinessBatch()
         val previousStartup = startupRecoveryPending
         businessBatch = batch
         try {
+            if (activation != null && telegramStore.automaticEpoch()?.let { it != activation } == true) engine.reset()
             process()
+            if (activation != null) check(settings.isTelegramEnabled()) { "Telegram disabled during detector batch" }
             val at = nowMs()
             val outcomes = telegramStore.commitTelegramEvents(
                 batch.messages, engine.state.toJson(), at,
                 protectedTelegramIds = protectedTelegramIds(), businessPageKey = key,
                 pageCompletions = batch.completions.map { it.key to it.value },
-                tripReportEvidence = batch.events.tripReportEvidence()
+                tripReportEvidence = batch.events.tripReportEvidence(), activation = activation
             )
             telegramStore.ensureDeliveryDurable()
             businessBatch = null
@@ -548,7 +565,9 @@ class TelegramCoordinator internal constructor(
     fun integrationDisabled() {
         flushSourceDiagnostics(nowMs())
         delivery.resetSession()
-        telegramStore.saveTelegramRuntimeState(engine.reset().toJson(), nowMs())
+        // Delayed pages still own the detector baseline. The first page of a new epoch resets it.
+        if (!eventStore.businessTelegram.hasPending() && eventStore.pendingBusinessInputs(1).isEmpty())
+            telegramStore.saveTelegramRuntimeState(engine.reset().toJson(), nowMs())
         detectorDeadlineAtMs = engine.nextDetectorDeadlineAtMs()
         enabledRuntimeStartedAtMs = null
         startupRecoveryPending = true
@@ -746,7 +765,7 @@ class TelegramCoordinator internal constructor(
         return enabledRuntimeStartedAtMs ?: nowMs().also { enabledRuntimeStartedAtMs = it }
     }
 
-    private fun createEngine(state: TelegramEventState) = TelegramEventEngine(state, ecMeanKwhPer100Km, retainedEnergyAtBoundary)
+    private fun createEngine(state: TelegramEventState) = TelegramEventEngine(state, ecMeanKwhPer100Km, retainedEnergyAtBoundary, measuredEnergyEdge)
 
     private fun loadDetectorState(): TelegramEventState = telegramStore.loadTelegramRuntimeState { error, evidence ->
         val detail = "evidence=$evidence ${error.diagnosticDetail()}"
@@ -1055,7 +1074,7 @@ internal fun renderTelegramPayload(
 
     fun render(template: String): TelegramTemplateRenderResult = TelegramTemplateRenderer.render(
         event.type,
-        TelegramTemplateCatalog.templateForRendering(event.type, template, language, event.omitCurrent),
+        TelegramTemplateCatalog.templateForRendering(event.type, template, language, event.omitCurrent, event.variables),
         event.variables
     )
 

@@ -20,6 +20,9 @@ class MqttPublishCoordinator(
     private val retryPolicy: MqttRetryPolicy = MqttRetryPolicy(),
     private val clock: Clock = SystemClockAdapter(),
     private val publicationJournal: MqttPublicationJournalStore = NoopMqttPublicationJournalStore,
+    private val permissionProvider: () -> Pair<Set<String>, Map<String, Long>> = {
+        configProvider().let { it.enabledCategories to it.categoryRevisions }
+    },
     private val storageDiagnostic: (String, String) -> Unit = { _, _ -> }
 ) {
     private var sessionConnection: HaMqttConfig? = null
@@ -265,16 +268,13 @@ class MqttPublishCoordinator(
         }
         val destinationKey = MqttDestinationIdentity.destinationKey(config, publicationJournal)
         val pending = snapshot.filter { message ->
-            val current = MqttPublicationGate.withLock {
-                outbox.isCurrent(message.targetKey, message.payloadHash, message.destinationKey) &&
-                    message.destinationKey == destinationKey
-            }
-            if (!current) {
                 MqttPublicationGate.withLock {
-                    outbox.discardPending(message.targetKey, message.payloadHash, message.destinationKey)
+                    if (!outbox.isCurrent(message.targetKey, message.payloadHash, message.destinationKey)) false
+                    else if (message.destinationKey != destinationKey) {
+                        outbox.discardPending(message.targetKey, message.payloadHash, message.destinationKey)
+                        false
+                    } else permitted(message, config)
                 }
-            }
-            current
         }
         if (pending.isEmpty()) return MqttActionResult.ok("nothing pending")
 
@@ -346,6 +346,32 @@ class MqttPublishCoordinator(
 
     private data class PublishAttempt(val result: MqttActionResult?, val discarded: Boolean)
 
+    private fun category(message: HaMqttMessage, config: HaMqttConfig): String? {
+        val topic = message.topic
+        val prefix = "${config.normalizedTopicPrefix()}/state/"
+        if (topic.startsWith(prefix)) return topic.removePrefix(prefix)
+            .takeIf { it in com.bydcollector.collector.ha.HaIntegrationCategories.visible }
+        val fieldKey = topic.substringBeforeLast('/').substringAfterLast('/')
+        val field = com.bydcollector.collector.data.normalized.NormalizedFieldCatalog.fields
+            .singleOrNull { it.fieldKey == fieldKey } ?: return null
+        val expected = "${config.normalizedDiscoveryPrefix()}/${field.entityPlatform}/${config.normalizedDeviceId()}/${field.fieldKey}/config"
+        return field.category.mqttKey.takeIf { field.mqttDefaultEnabled && topic == expected }
+    }
+
+    private fun permitted(pending: PendingMqttMessage, config: HaMqttConfig): Boolean {
+        val message = pending.message
+        if (message.topic == "${config.normalizedTopicPrefix()}/status" || isLegacySunroofTombstone(message, config)) return true
+        val key = category(message, config)
+        if (key == null || (message.category != null && key != message.category)) {
+            if (outbox.holdUnclassified(pending)) storageDiagnostic("mqtt_category_unknown", "Held unclassified ${pending.targetType} message")
+            return false
+        }
+        val (enabled, revisions) = permissionProvider()
+        if (key in enabled && message.permissionRevision == (revisions[key] ?: 0L)) return true
+        outbox.discardPending(pending.targetKey, pending.payloadHash, pending.destinationKey)
+        return false
+    }
+
     private fun publishIfCurrent(pending: PendingMqttMessage, config: HaMqttConfig): PublishAttempt {
         return MqttPublicationGate.withLock {
             val currentDestinationKey = MqttDestinationIdentity.destinationKey(config, publicationJournal)
@@ -354,6 +380,7 @@ class MqttPublishCoordinator(
                 outbox.discardPending(pending.targetKey, pending.payloadHash, pending.destinationKey)
                 return@withLock PublishAttempt(null, discarded = true)
             }
+            if (!permitted(pending, config)) return@withLock PublishAttempt(null, discarded = true)
             if (!outbox.markAttempt(pending.targetKey, pending.payloadHash, clock.nowIso(), pending.destinationKey)) {
                 return@withLock PublishAttempt(null, discarded = true)
             }
@@ -433,8 +460,9 @@ class MqttPublishCoordinator(
                         val destinationKey = MqttDestinationIdentity.destinationKey(config, publicationJournal)
                         //Upsert each topic atomically with the exact destination generation.
                         buildResult.messages.forEach { message ->
+                            val category = category(message, config)
                             outbox.upsertPending(
-                                message = message,
+                                message = message.copy(category = category, permissionRevision = config.categoryRevisions[category] ?: 0L),
                                 targetType = targetType(message),
                                 priority = priorityFor(message, fallbackPriority, config),
                                 destinationKey = destinationKey
@@ -473,7 +501,8 @@ class MqttPublishCoordinator(
             frozen.copy(
                 enabled = live.enabled,
                 discoveryEnabled = frozen.discoveryEnabled,
-                enabledCategories = live.enabledCategories.toSet()
+                enabledCategories = live.enabledCategories.toSet(),
+                categoryRevisions = live.categoryRevisions
             )
         }
     }

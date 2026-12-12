@@ -64,11 +64,17 @@ class BydCollectorApplication : Application() {
 
     internal fun businessStore(): TelemetryStore {
         independentBusinessStore?.let { telemetryStore?.useExternalBusinessOwner(); return it }
-        val source = store()
         return synchronized(businessStoreLock) {
-            independentBusinessStore ?: withDatabaseRead {
-                com.bydcollector.collector.data.local.BusinessRuntimeStorage.open(this, source, operationalEventJournal)
-            }.also { independentBusinessStore = it; source.useExternalBusinessOwner() }
+            independentBusinessStore ?: com.bydcollector.collector.data.local.BusinessRuntimeStorage.open(
+                this, operationalEventJournal
+            ) { target ->
+                // Acquire Main only for the initial copy. Never ATTACH a missing/unopened file.
+                withTelemetryStoreRead { source ->
+                    source.businessDatabase()
+                    com.bydcollector.collector.data.local.BusinessRuntimeStorage.migrate(
+                        target, source.databaseFile().absolutePath)
+                }
+            }.also { independentBusinessStore = it; telemetryStore?.useExternalBusinessOwner() }
         }
     }
     internal fun <T> withBusinessDatabaseRead(action: () -> T): T = businessDatabaseGate.withRead(action)
@@ -305,18 +311,17 @@ class BydCollectorApplication : Application() {
     private fun runHistoricalEnergyBackfillTrip(generation: Long): Boolean {
         if (!historicalEnergyCanContinue(generation)) return false
         val trips = tripsStoreOrNull() ?: return false
-        val businessSource = tryDatabaseRead {
-            StoreReadResult(independentBusinessStore?.historicalBusinessInputSource())
-        }?.value
-        if (businessSource != null) {
-            when (val search = findHistoricalBusinessEnergyCandidate(trips, generation, businessSource)) {
-                is HistoricalBusinessCandidateSearch.Found -> return runHistoricalBusinessEnergyTrip(
-                    trips, generation, businessSource, search
-                )
-                is HistoricalBusinessCandidateSearch.Retry -> return historicalEnergyRetry(search.reason)
-                HistoricalBusinessCandidateSearch.None -> Unit
-            }
-        }
+        val businessResult = businessDatabaseGate.tryRead {
+            val businessSource = independentBusinessStore?.historicalBusinessInputSource()
+            if (businessSource == null) StoreReadResult<Boolean?>(null)
+            else StoreReadResult<Boolean?>(when (val search = findHistoricalBusinessEnergyCandidate(trips, generation, businessSource)) {
+                is HistoricalBusinessCandidateSearch.Found ->
+                    runHistoricalBusinessEnergyTrip(trips, generation, businessSource, search)
+                is HistoricalBusinessCandidateSearch.Retry -> historicalEnergyRetry(search.reason)
+                HistoricalBusinessCandidateSearch.None -> null
+            })
+        } ?: return historicalEnergyRetry("business_maintenance_busy")
+        businessResult.value?.let { return it }
         if (!tripsFileOperationLock.tryLock()) return historicalEnergyRetry("trips_maintenance_busy")
         val candidate = try {
             trips.nextHistoricalEnergyCandidate()
@@ -448,11 +453,11 @@ class BydCollectorApplication : Application() {
                 val bootId = candidate.startBootId ?: continue
                 val startElapsed = candidate.startElapsedMs ?: continue
                 val endElapsed = candidate.endElapsedMs ?: continue
-                val coverage = tryDatabaseRead {
+                val coverage = businessDatabaseGate.tryRead {
                     StoreReadResult(independentBusinessStore?.historicalBusinessInputCoverage(bootId, startElapsed, endElapsed))
-                }?.value ?: return HistoricalBusinessCandidateSearch.Retry("main_maintenance_busy")
+                }?.value ?: return HistoricalBusinessCandidateSearch.Retry("business_maintenance_busy")
                 if (coverage.source != source) {
-                    return HistoricalBusinessCandidateSearch.Retry("active_main_replaced")
+                    return HistoricalBusinessCandidateSearch.Retry("business_generation_replaced")
                 }
                 if (candidate.energyPartial == false || coverage.startCovered && coverage.endCovered) {
                     return HistoricalBusinessCandidateSearch.Found(candidate, scanKey, scanState.epoch)
@@ -482,6 +487,12 @@ class BydCollectorApplication : Application() {
         true
     }
 
+    internal fun businessHistoryReviewed(source: HistoricalBusinessInputSource): Boolean =
+        synchronized(historicalBusinessScanLock) {
+            historicalBusinessScanExhausted &&
+                historicalBusinessScanKey == "${source.sourceIdentity.stableKey}|${source.businessGeneration}"
+        }
+
     private fun markHistoricalBusinessScanExhausted(scanKey: String, epoch: Long) {
         synchronized(historicalBusinessScanLock) {
             if (historicalBusinessScanKey == scanKey && historicalBusinessScanEpoch == epoch) {
@@ -500,40 +511,41 @@ class BydCollectorApplication : Application() {
         val tripBoot = candidate.startBootId ?: return historicalEnergyRetry("missing_trip_boot")
         val tripStart = candidate.startElapsedMs ?: return historicalEnergyRetry("missing_trip_start_elapsed")
         val tripEnd = candidate.endElapsedMs ?: return historicalEnergyRetry("missing_trip_end_elapsed")
-        val seedRead = tryDatabaseRead {
-            val store = telemetryStore
+        val seedRead = businessDatabaseGate.tryRead {
+            val store = independentBusinessStore
             StoreReadResult(store?.let {
                 val before = it.historicalBusinessInputSource()
                 val seed = it.loadBusinessInputInitialCheckpoint()
                 val after = it.historicalBusinessInputSource()
-                HistoricalBusinessSeedRead(before, after, seed)
+                HistoricalBusinessSeedRead(before, after, seed, it.initialBusinessContinuity())
             })
-        }?.value ?: return historicalEnergyRetry("main_maintenance_busy")
+        }?.value ?: return historicalEnergyRetry("business_maintenance_busy")
         if (seedRead.before != source || seedRead.after != source) {
-            return historicalEnergyRetry("active_main_replaced")
+            return historicalEnergyRetry("business_generation_replaced")
         }
-        val accumulator = HistoricalBusinessEnergyAccumulator(candidate, source.businessGeneration, seedRead.seed)
+        val accumulator = HistoricalBusinessEnergyAccumulator(candidate, source.businessGeneration,
+            seedRead.seed, initialContinuity = seedRead.continuity)
         var afterInputId = 0L
         while (true) {
             if (!historicalEnergyCanContinue(generation)) return false
-            val page = tryDatabaseRead {
+            val page = businessDatabaseGate.tryRead {
                 StoreReadResult(
                     independentBusinessStore?.historicalBusinessInputPage(
                         tripBoot, 0L, tripEnd, afterInputId, HISTORICAL_BUSINESS_PAGE_SIZE
                     )
                 )
-            }?.value ?: return historicalEnergyRetry("main_maintenance_busy")
+            }?.value ?: return historicalEnergyRetry("business_maintenance_busy")
             if (page.sourceIdentity != source.sourceIdentity || page.businessGeneration != source.businessGeneration) {
-                return historicalEnergyRetry("active_main_replaced")
+                return historicalEnergyRetry("business_generation_replaced")
             }
             if (page.inputs.isEmpty()) break
             for (ref in page.inputs) {
                 if (!historicalEnergyCanContinue(generation)) return false
                 // Callback/boundary keys live in the payload, not necessarily in readingKeys.
                 if (checkNotNull(ref.acquiredElapsedMs) < tripStart && ref.kind == BusinessInputKind.TIMER) continue
-                val delta = tryDatabaseRead {
+                val delta = businessDatabaseGate.tryRead {
                     StoreReadResult(independentBusinessStore?.loadBusinessInputDelta(ref))
-                }?.value ?: return historicalEnergyRetry("main_maintenance_busy")
+                }?.value ?: return historicalEnergyRetry("business_maintenance_busy")
                 accumulator.accept(ref, delta)
             }
             val next = page.inputs.last().id
@@ -541,10 +553,10 @@ class BydCollectorApplication : Application() {
             afterInputId = next
             if (page.inputs.size < HISTORICAL_BUSINESS_PAGE_SIZE) break
         }
-        val finalSource = tryDatabaseRead {
+        val finalSource = businessDatabaseGate.tryRead {
             StoreReadResult(independentBusinessStore?.historicalBusinessInputSource())
-        }?.value ?: return historicalEnergyRetry("main_maintenance_busy")
-        if (finalSource != source) return historicalEnergyRetry("active_main_replaced")
+        }?.value ?: return historicalEnergyRetry("business_maintenance_busy")
+        if (finalSource != source) return historicalEnergyRetry("business_generation_replaced")
 
         val result = accumulator.finish()
         val review = candidate.energyPartial == false
@@ -844,6 +856,7 @@ class BydCollectorApplication : Application() {
                     operationalEventJournal = operationalEventJournal
                 ).also {
                     telemetryStore = it
+                    if (independentBusinessStore != null) it.useExternalBusinessOwner()
                     initializeTelegramStorage(it)
                 }
             }
@@ -857,7 +870,8 @@ class BydCollectorApplication : Application() {
     private data class HistoricalBusinessSeedRead(
         val before: HistoricalBusinessInputSource,
         val after: HistoricalBusinessInputSource,
-        val seed: Map<String, com.bydcollector.collector.data.normalized.NormalizedSourceInput>
+        val seed: Map<String, com.bydcollector.collector.data.normalized.NormalizedSourceInput>,
+        val continuity: Map<String, com.bydcollector.collector.data.input.BusinessInputContinuity>
     )
 
     private sealed class HistoricalBusinessCandidateSearch {
@@ -977,6 +991,14 @@ class BydCollectorApplication : Application() {
             return
         }
         val sidecarStateValid = try {
+            // Recover detector timing only after import has committed and before strict validation.
+            sidecar.loadTelegramRuntimeState { cause, evidence ->
+                operationalEventJournal.tryAppend(
+                    java.time.Instant.now().toString(), android.os.SystemClock.elapsedRealtime(),
+                    "telegram_state_recovered", "Telegram detector state recovered",
+                    cause.diagnosticDetail("stage=startup evidence=$evidence")
+                )
+            }
             sidecar.verifyRuntimeState()
         } catch (error: Exception) {
             if (error is InterruptedException) throw error
@@ -1042,9 +1064,14 @@ class BydCollectorApplication : Application() {
             try {
                 it.close()
             } catch (closeError: Exception) {
-                if (closeError is InterruptedException) throw closeError
+                error.addSuppressed(closeError)
+                if (closeError is InterruptedException) Thread.currentThread().interrupt()
             }
         }
+        operationalEventJournal.tryAppend(
+            java.time.Instant.now().toString(), android.os.SystemClock.elapsedRealtime(),
+            TELEGRAM_STORAGE_ERROR, "Telegram storage unavailable", error.diagnosticDetail()
+        )
         telegramStore = null
         telegramStorageError = detail
         CollectorSettings(applicationContext, mainStore)

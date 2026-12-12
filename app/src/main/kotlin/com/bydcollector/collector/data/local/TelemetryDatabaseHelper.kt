@@ -10,16 +10,19 @@ import com.bydcollector.collector.data.input.BusinessInputSchema
 //creates and upgrades the app-private sqlite database without dropping user telemetry on normal upgrades
 class TelemetryDatabaseHelper(
     private val appContext: Context,
-    databaseName: String = DATABASE_NAME
+    databaseName: String = DATABASE_NAME,
+    private val unavailable: Throwable? = null
 ) : SQLiteOpenHelper(appContext, databaseName, null, DATABASE_VERSION) {
 
     override fun getWritableDatabase(): SQLiteDatabase {
         check(!BuildConfig.RUNTIME_CLIENT) { "UI cannot own telemetry SQLite" }
+        unavailable?.let { throw IllegalStateException("Storage unavailable: $databaseName", it) }
         return super.getWritableDatabase()
     }
 
     override fun getReadableDatabase(): SQLiteDatabase {
         check(!BuildConfig.RUNTIME_CLIENT) { "UI cannot own telemetry SQLite" }
+        unavailable?.let { throw IllegalStateException("Storage unavailable: $databaseName", it) }
         return super.getReadableDatabase()
     }
 
@@ -34,6 +37,7 @@ class TelemetryDatabaseHelper(
         BusinessInputSchema.create(db)
         createCollectorEvents(db)
         createDeferredEnergyReceipts(db)
+        ensurePublicationPermissions(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -51,11 +55,17 @@ class TelemetryDatabaseHelper(
         //The compact schema asset is CREATE IF NOT EXISTS, so it cannot add this
         //column to an existing compact database. Keep the additive migration shared.
         ensureColumns(db, "mqtt_outbox", mapOf("destination_key" to "TEXT"))
+        ensurePublicationPermissions(db)
         ensureColumns(db, "normalized_source_inputs", mapOf("source_epoch" to "INTEGER"))
         ensureColumns(db, "poll_callback_sources", mapOf("source_epoch" to "INTEGER"))
         ensureNormalizedQualityDetails(db)
         ensureColumns(db, "influx_export_state", mapOf("transport_wait_generation" to "TEXT"))
         if (oldVersion < 17) BusinessInputSchema.seedExistingSourceCheckpoint(db)
+    }
+
+    private fun ensurePublicationPermissions(db: SQLiteDatabase) {
+        ensureColumns(db, "mqtt_outbox", mapOf("category_key" to "TEXT",
+            "permission_revision" to "INTEGER NOT NULL DEFAULT 0", "hold_reason" to "TEXT"))
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -509,7 +519,7 @@ class TelemetryDatabaseHelper(
 
     companion object {
         val DATABASE_NAME: String = BuildConfig.COLLECTOR_DATABASE_NAME
-        const val DATABASE_VERSION = 21
+        const val DATABASE_VERSION = 22
         const val LEGACY_SCHEMA_ASSET = "schema.sql"
         const val COMPACT_SCHEMA_ASSET = "schema_v2.sql"
         const val LEGACY_STORAGE_FORMAT = 1

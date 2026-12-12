@@ -17,7 +17,25 @@ class CallbackNormalizationWorker(
     private val running = AtomicBoolean(false)
     @Volatile private var worker: Thread? = null
     private var signaled = false
-    private var waitingForRepair = false
+    @Volatile private var waitingForRepair = false
+    @Volatile private var processing = false
+
+    fun isWaitingForRepair() = running.get() && waitingForRepair
+    fun phase(): String = when {
+        !running.get() -> "stopped"
+        waitingForRepair -> "waiting_for_repair"
+        processing -> "processing"
+        else -> "idle"
+    }
+
+    /** Only the storage supervisor may resume this exact worker, after repair evidence. */
+    fun resumeAfterRepair(): Boolean = synchronized(lock) {
+        if (!isWaitingForRepair()) return@synchronized false
+        signaled = true
+        waitingForRepair = false
+        lock.notifyAll()
+        true
+    }
     private var lastFaultReportNanos: Long? = null
     private var lastFaultSignature: String? = null
 
@@ -83,7 +101,8 @@ class CallbackNormalizationWorker(
                 if (!awaitSignal()) break
                 while (running.get()) {
                     try {
-                        val hasMore = drainPage()
+                        processing = true
+                        val hasMore = try { drainPage() } finally { processing = false }
                         if (Thread.currentThread().isInterrupted) throw InterruptedException()
                         lastFaultReportNanos = null
                         lastFaultSignature = null
@@ -97,12 +116,12 @@ class CallbackNormalizationWorker(
                         if (!running.get() || Thread.currentThread().isInterrupted) {
                             throw InterruptedException("callback normalization stopped")
                         }
+                        val blocked = requiresRepair(error)
+                        if (blocked) waitingForRepair = true
                         reportFault(error)
-                        if (requiresRepair(error)) {
-                            // New receipts cannot repair a schema/constraint; keep them pending until reopen/restart.
+                        if (blocked) {
                             synchronized(lock) {
-                                waitingForRepair = true
-                                while (running.get()) lock.wait()
+                                while (running.get() && waitingForRepair) lock.wait()
                             }
                             break
                         }

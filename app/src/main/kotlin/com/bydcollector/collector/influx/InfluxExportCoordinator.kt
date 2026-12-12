@@ -396,8 +396,7 @@ class InfluxExportCoordinator(
                     }
                 }
             }
-            val acknowledgedAt = if (batch.exportedRows > 0) clock.nowIso() else state.lastSuccessAt
-            if (batch.exportedRows > 0) successNotBeforeElapsedMs = clock.elapsedRealtimeMs() + 1_000L
+            val acknowledgedAt = pass.lastAck ?: state.lastSuccessAt
             val pendingAfter = pendingAfterBatch(fieldKeys)
             batch.failure?.let { failure ->
                 val pendingAfterFailure = pendingAfter
@@ -431,7 +430,7 @@ class InfluxExportCoordinator(
                     lastSuccessAt = acknowledgedAt,
                     lastErrorAt = null,
                     lastError = null,
-                    exportedRowsDelta = batch.exportedRows.toLong()
+                    exportedRowsDelta = 0
                 )
                 return InfluxActionResult.ok(
                     if (batch.cancelled) "influx export stopped between requests"
@@ -467,7 +466,7 @@ class InfluxExportCoordinator(
                 lastSuccessAt = acknowledgedAt,
                 lastErrorAt = null,
                 lastError = null,
-                exportedRowsDelta = batch.exportedRows.toLong()
+                exportedRowsDelta = 0
             )
             if (batch.exportedRows > 0) {
                 store.recordInfluxEvent(
@@ -624,25 +623,19 @@ class InfluxExportCoordinator(
                     "completed_fields" to "0"
                 )
             )
-            var completedFields = 0
-            var failedField: String? = null
-            var failedHistoryId: Long? = null
             try {
-                cursorGroups.forEach { (fieldKey, fieldRows) ->
-                    val historyId = fieldRows.maxOf { it.id }
-                    failedField = fieldKey
-                    failedHistoryId = historyId
-                    store.updateInfluxCursorSuccess(fieldKey, historyId, exportedAt)
-                    completedFields += 1
-                }
+                val confirmed = clock.nowIso()
+                store.confirmInfluxPart(rows, confirmed)
+                pass.lastAck = confirmed
+                successNotBeforeElapsedMs = clock.elapsedRealtimeMs() + 1_000L
             } catch (error: RuntimeException) {
                 diagnostic(
                     "influx_cursor_persistence_failure",
                     mapOf(
                         "request_id" to writeAttempt.requestId,
-                        "failed_field" to (failedField ?: "unknown"),
-                        "failed_history_id" to (failedHistoryId ?: -1L).toString(),
-                        "completed_fields" to completedFields.toString(),
+                        "history_id_min" to firstHistoryId.toString(),
+                        "history_id_max" to lastHistoryId.toString(),
+                        "completed_fields" to "0",
                         "cursor_fields" to cursorGroups.size.toString(),
                         "error_class" to error::class.java.simpleName
                     )
@@ -657,7 +650,7 @@ class InfluxExportCoordinator(
                     "cursor_rows" to rows.size.toString(),
                     "history_id_min" to firstHistoryId.toString(),
                     "history_id_max" to lastHistoryId.toString(),
-                    "completed_fields" to completedFields.toString()
+                    "completed_fields" to cursorGroups.size.toString()
                 )
             )
             return BatchExportResult(exportedRows = rows.size)
@@ -814,6 +807,7 @@ class InfluxExportCoordinator(
     )
 
     private inner class ExportPass(private val generation: Long, private val isCurrent: () -> Boolean) {
+        var lastAck: String? = null
         private var writes = 0
         var poisonRows = 0
             private set
