@@ -39,17 +39,17 @@ BYD Collector shows vehicle status, records telemetry and trips, and can send da
 
 ## Installation and first start
 
-You need Android 8.0 or newer, a compatible DiLink system, permission to install APK files, and local ADB access. ADB is the Android connection the app uses to read vehicle data.
+The APK requires **Android 8.0 or newer with ARM64 support (`arm64-v8a`)**. You also need a compatible DiLink system, permission to install APKs and local ADB access. Collector uses ADB to read vehicle data.
 
 1. Download the APK from the release page and compare its SHA-256 checksum with the published value when available.
 2. Install and open **BYD Collector** while parked.
 3. Follow the background-work prompt: set `Disable background Apps -> BYD Collector` to `OFF` for the main app in DiLink settings. This setting is optional for the separate `BYD Collector UI` component. Check the main app's setting after each install or update.
 4. Accept Android's ADB authorization prompt when it appears. Use `Grant ADB` in the app to check access.
 5. Allow Android location access if you want GPS routes. If you declined it, you can grant it later in Android settings.
-6. Start collection on `Main` and check its status and readings. Enable automatic start if wanted.
+6. If you want to record telemetry history, start collection on `Main` and check its status. Enable automatic start if needed. **Trips, Telegram and the vehicle status cards (KPIs) work with both collectors stopped.**
 7. Configure only the integrations you need and test each connection before using it.
 
-The first launch uses local ADB to install the matching bundled interface component. There is still one launcher icon. The interface runs separately from collection and integrations; removing its Recents card does not stop accepted background work. Databases, credentials, and services remain in the original app. Use Stop or Shutdown to stop work deliberately.
+On first launch, Collector installs its bundled interface over local ADB. There is one launcher icon. The main app keeps your databases, credentials and background services. Swiping the interface away from Recents closes the window. `Stop` on a collection tab stops that recording. To stop all background work until you reopen Collector, use `Options` → `Shutdown`.
 
 After the interface is installed, stored data and settings remain accessible without ADB authorization, but fresh telemetry cannot be collected. Authorization and background permissions may need restoring after a tablet reset or firmware update. Uninstalling the original app deletes its data; uninstalling only the interface does not.
 
@@ -73,7 +73,7 @@ Use `Main` for regular collection. Its Start/Stop controls and automatic-start s
 - Vehicle-state cards on `All data` show battery charge and health, remaining energy, range, average consumption, temperatures, battery power/current/voltage, cell voltages, 12 V voltage, compressor power, and fragrance levels.
 - These cards can update while the vehicle is on even when both collectors are stopped.
 - Collection status shows recent success and errors. Missing or unknown values are not treated as valid zeroes.
-- Telemetry is saved locally. Monitor storage: active history is not automatically deleted.
+- Main telemetry history has no automatic expiry. Check available storage regularly.
 - Range in the cards and Telegram is an estimate based on consumption when available and may differ from the vehicle's range exported to MQTT/InfluxDB.
 
 <p align="center"><img src="docs/screenshots/en/main.png" alt="BYD Collector Main tab" width="100%"></p>
@@ -88,7 +88,7 @@ Start and stop it independently. It can use substantial storage, so stop it when
 
 ### Trips and routes
 
-`Trips` shows sessions from vehicle power-on to power-off, with distance, time, battery information, and GPS routes. Sessions without movement are hidden from the ordinary list.
+With trip history enabled, `Trips` records sessions from vehicle power-on to power-off, even when both collectors are stopped. Each entry shows distance, time, battery information and the available GPS route. Sessions without movement are hidden from the ordinary list.
 
 - Routes use OpenStreetMap and can be coloured by speed or consumption; colour thresholds are configurable. Gray consumption sections mean missing data, not zero.
 - Energy used, recovered energy, and battery net are shown separately. Average consumption uses the net balance and can be negative.
@@ -166,10 +166,12 @@ Despite the switch's name, this is an outgoing connection: it does not publish a
 
 Telegram is optional and off by default. It sends text notifications and can answer report commands through your own bot.
 
-1. Enter your bot token and chat ID on `Telegram`.
-2. Use `Test`.
-3. Enable the events you want: charging start/progress/full/stop, cable connection changes, low 12 V battery voltage, missing telemetry, or trip summaries.
-4. Adjust delays, thresholds, and message templates if needed. Custom templates are preserved.
+1. Enter your bot token and Chat ID on `Telegram`. Collector saves valid entries when you finish editing a field or press `Test`.
+2. Press `Test` and check that the test message arrives in the intended chat.
+3. Turn on `Enable Telegram` and select the events you want, such as charging, cable changes, low 12 V battery voltage, missing telemetry or trip summaries.
+4. Adjust delays, thresholds and message templates if needed. Collector keeps your custom templates.
+
+**Before changing the bot or Chat ID**, check the queue size with `/collector` if you have enabled that command. Starting with v3.7.1, Collector uses the current bot and Chat ID when it retries queued automatic notifications. A new recipient can receive earlier reports, including any location links already in them. Replies to commands stay tied to the original token and chat.
 
 #### Bot commands
 
@@ -198,13 +200,17 @@ When Android reports that the network has returned or changed, Collector resumes
 
 #### Automatic notifications
 
-Trip summaries can be sent after the configured parking delay in `P`. When the vehicle switches off, the app attempts delivery immediately; network availability still determines whether it arrives then. A charging report covers only the part observed while collection was running.
+Automatic notifications work with both collectors stopped. Charging reports cover the part of the session Collector observed while Telegram was enabled.
+
+Collector can send a trip summary after the configured delay in `P`. At power-off it tries to send immediately, subject to network availability. The first standard summary since power-on shows totals only. After another drive, the next summary can show both the latest leg and the totals.
+
+From v3.7.1, the standard trip summary and `/trip` mark incomplete energy figures with **⚠️ Partial data**. The affected section shows the measured kWh and omits average consumption. A gap in readings can affect one section without affecting the other.
 
 `Send location` is off by default. Enable it and select Google, Waze, Apple, and/or OSM links to receive a location at vehicle power-off. If a trip summary was already sent, the location can arrive separately.
 
 **When GPS is unavailable, the link uses the last trusted point, which may not be the final parking spot.** Without a trusted point, no location link is sent.
 
-Pending messages survive app restarts and telemetry database archiving, and failed deliveries retry automatically. Undelivered messages do not expire by date; the queue is limited to 1,000 messages, so older messages may be removed when it fills. Clearing diagnostic logs does not cancel pending messages.
+Pending messages survive app restarts, telemetry database archiving and `Clear logs`. Failed deliveries retry automatically. Pending messages have no age limit. The outgoing queue has a 1,000-message limit. At capacity, some work waits for space and older messages may be removed.
 
 <p align="center"><img src="docs/screenshots/en/telegram.png" alt="BYD Collector Telegram notification settings" width="100%"></p>
 
@@ -227,7 +233,9 @@ Location and navigator settings. Enable the navigators whose links you want to r
 
 ## Storage and archives
 
-Telemetry and trips are stored locally. `Storage` shows database sizes, existing archives, and the archive-size limit.
+Telemetry and trips are stored locally. `Storage` shows database sizes, existing archives and the archive-size limit.
+
+Trips and Telegram use a separate local database even when both collectors are stopped. From v3.7.1, Collector can clear temporary records **at least 48 hours after successful processing**, once pending work no longer needs them. This leaves trip history, recorded telemetry and pending messages intact. The database can reuse space without immediately shrinking on disk.
 
 - **Archive Main:** use `Archive database` on Main.
 - **Archive secondary collection:** use `Archive secondary database` on All data.
@@ -317,7 +325,8 @@ The actual on-screen hint, cropped from an emulator capture (demonstration versi
 | Storage grows quickly | Stop secondary collection when not needed, archive the relevant database, and compress routes. Deleting old archives does not shrink active databases. |
 | MQTT/HA or InfluxDB cannot connect | Check the selected host/port, credentials, categories, and network/VPN, then test that profile. An alternative address does not fix wrong credentials. |
 | InfluxDB is behind | Compare export progress over time. A successful test only proves connectivity, not completion of the export. |
-| Telegram messages are missing | Test the bot token/chat ID, check the event switch and network. Location also requires an enabled navigator and a trusted GPS point. |
+| Telegram messages are missing | Check `Enable Telegram`, the event switch and the network. Use `Test` to confirm the destination. Automatic location links also require `Send location`, a navigator and a trusted GPS point. |
+| The bot does not reply | Check `Bot commands` and the individual command. Send it from the configured private chat. Check whether another receiver or a webhook is using the bot. |
 | Archiving is delayed or fails | Read the displayed stage/error and warnings, check free space, and allow pending processing/export to finish when possible. Do not interrupt an active archive. |
 
 ### Report a problem
@@ -346,7 +355,7 @@ An authorized ADB connection can collect a diagnostic ZIP and separately clear l
 
 The ZIP includes the last 10 closed trips, newest first, with start and end times, discharged, regenerated and net battery energy, covered and uncovered time, and quality flags. Missing readings appear as `null`. These rows contain no coordinates.
 
-It also includes available diagnostic summaries for trip-report boundaries and energy readings, reasons for unavailable energy, pending Telegram work, recovery, and bot-command reception. These summaries are bounded and omit message contents and raw coordinates; telemetry databases are not included. Review the full archive before sharing, as described above.
+Available summaries cover trip boundaries, energy readings, reasons for missing values, pending Telegram work, recovery and bot commands. The ZIP can also include `business_runtime.txt` with recent readings, processing errors, queue sizes and database growth. It excludes database files. Review the full archive before sharing, as described above.
 
 ```powershell
 adb shell content call --uri content://com.bydcollector.collector.diagnostics --method collect
