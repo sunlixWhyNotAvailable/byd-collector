@@ -247,8 +247,10 @@ object TelegramBuiltInTemplates {
         val unit = if (uk) "кВт·год/100 км" else "kWh/100 km"
         for ((prefix, heading) in listOf("trip" to currentHeading, "total" to totalHeading)) {
             if (variables["${prefix}_partial"] == "true") {
+                val estimate = variables["${prefix}_partial_average"].orEmpty()
                 result = result.replace(heading, "$heading\n$warning")
-                    .replace(" ({${prefix}_net_kwh_per_100km} $unit)", "")
+                    .replace(" ({${prefix}_net_kwh_per_100km} $unit)",
+                        if (estimate.isEmpty()) "" else " (≈ $estimate $unit)")
             }
         }
         return result

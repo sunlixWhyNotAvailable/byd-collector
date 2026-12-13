@@ -806,8 +806,10 @@ private fun MainStatusCard(
             )
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            StatusRow("MQTT", compactChannelStatusText(state?.mqttStatus, strings, state?.mqttRuntimeStatus), channelStatusKind(state?.mqttStatus, state?.mqttEnabled == true, state?.mqttRuntimeStatus), modifier = Modifier.weight(1f))
-            StatusRow("InfluxDB", compactChannelStatusText(state?.influxStatus, strings, state?.influxRuntimeStatus), channelStatusKind(state?.influxStatus, state?.influxEnabled == true, state?.influxRuntimeStatus), modifier = Modifier.weight(1f))
+            val mqtt = ChannelStatusFormatter.display(state?.mqttRuntimeStatus, state?.mqttTransfer, strings)
+            StatusRow("MQTT", mqtt.text, mqtt.kind, modifier = Modifier.weight(1f))
+            val influx = ChannelStatusFormatter.display(state?.influxRuntimeStatus, state?.influxTransfer, strings)
+            StatusRow("InfluxDB", influx.text, influx.kind, modifier = Modifier.weight(1f))
         }
         ActionButton(
             if (actionUiState.mainArchivePreflight) strings.loading else strings.archiveDatabase,
@@ -2016,11 +2018,12 @@ private fun MqttCard(
     onCredentialHeight: (Int) -> Unit
 ) {
     val connection by CollectorService.mqttConnection.state.collectAsStateWithLifecycle()
+    val status = ChannelStatusFormatter.display(state?.mqttRuntimeStatus, state?.mqttTransfer, strings)
     val controls = ChannelStatusFormatter.controls(state?.mqttRuntimeStatus ?: RuntimeActionStatus.STOPPED,
         connection.owned, connection.stopping, actionUiState.mqttTest)
     SectionCard(
         title = "MQTT",
-        trailing = { StatusPill(compactChannelStatusText(state?.mqttStatus, strings, state?.mqttRuntimeStatus), channelStatusKind(state?.mqttStatus, state?.mqttEnabled == true, state?.mqttRuntimeStatus), compact = true) },
+        trailing = { StatusPill(status.text, status.kind, compact = true) },
         modifier = modifier
     ) {
         ChannelButtons(
@@ -2068,11 +2071,12 @@ private fun InfluxCard(
     credentialMinHeight: Dp
 ) {
     val connection by CollectorService.influxConnection.state.collectAsStateWithLifecycle()
+    val status = ChannelStatusFormatter.display(state?.influxRuntimeStatus, state?.influxTransfer, strings)
     val controls = ChannelStatusFormatter.controls(state?.influxRuntimeStatus ?: RuntimeActionStatus.STOPPED,
         connection.owned, connection.stopping, actionUiState.influxTest)
     SectionCard(
         title = "InfluxDB",
-        trailing = { StatusPill(compactChannelStatusText(state?.influxStatus, strings, state?.influxRuntimeStatus), channelStatusKind(state?.influxStatus, state?.influxEnabled == true, state?.influxRuntimeStatus), compact = true) },
+        trailing = { StatusPill(status.text, status.kind, compact = true) },
         modifier = modifier
     ) {
         ChannelButtons(
@@ -4387,22 +4391,6 @@ internal fun formatCount(value: Long): String {
 
 private fun errorCount(state: DashboardState?): String {
     return if (state?.lastErrorAt != null || state?.lastError != null) "1" else "0"
-}
-
-private fun compactChannelStatusText(
-    status: String?,
-    strings: UiStrings,
-    runtimeStatus: RuntimeActionStatus? = null
-): String {
-    return ChannelStatusFormatter.compactText(status, strings, runtimeStatus)
-}
-
-private fun channelStatusKind(
-    status: String?,
-    enabled: Boolean,
-    runtimeStatus: RuntimeActionStatus? = null
-): StatusKind {
-    return ChannelStatusFormatter.kind(status, enabled, runtimeStatus)
 }
 
 @Composable

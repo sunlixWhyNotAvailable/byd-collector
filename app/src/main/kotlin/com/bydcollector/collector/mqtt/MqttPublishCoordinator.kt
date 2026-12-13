@@ -1,5 +1,7 @@
 package com.bydcollector.collector.mqtt
 
+import com.bydcollector.collector.ha.HaTransferEvent
+
 import android.database.sqlite.SQLiteDatabaseLockedException
 import android.database.sqlite.SQLiteTableLockedException
 import com.bydcollector.collector.data.local.Clock
@@ -54,6 +56,7 @@ class MqttPublishCoordinator(
     fun runWithStorageRecovery(
         stage: String,
         isCurrent: () -> Boolean = { true },
+        transfer: (HaTransferEvent) -> Unit = {},
         action: () -> MqttActionResult
     ): MqttActionResult {
         val pass = synchronized(storageRetryLock) { storageGeneration }
@@ -72,7 +75,7 @@ class MqttPublishCoordinator(
             // Rebuild latest retained state as inputs may change while storage is blocked.
             // This also completes discovery/full-state enqueue interrupted during Start.
             val recovering = synchronized(storageRetryLock) { storageRecoveryRequired }
-            val result = if (recovering) startLiveExport() else action()
+            val result = if (recovering) startLiveExport(transfer) else action()
             synchronized(storageRetryLock) {
                 if (pass == storageGeneration && isCurrent()) {
                     credentialRetryAt = null
@@ -164,14 +167,14 @@ class MqttPublishCoordinator(
         return if (connect.ok) MqttActionResult.ok("connected") else connect
     }
 
-    fun startLiveExport(): MqttActionResult {
+    fun startLiveExport(transfer: (HaTransferEvent) -> Unit = {}): MqttActionResult {
         val config = runtimeConfig(capture = true)
         validateEnabled(config)?.let { return it }
 
         //queues discovery before state so a failed initial connection retains complete restart work
         enqueueBuildResult(messageFactory.discoveryMessages(config), DISCOVERY_PRIORITY, config)?.let { return it }
         enqueueBuildResult(messageFactory.fullResyncMessages(config, synchronized(storageRetryLock) { latestStatus }), STATE_PRIORITY, config)?.let { return it }
-        return flushPendingInternal(force = true, allowFullResyncAfterSuccess = false)
+        return flushPendingInternal(force = true, allowFullResyncAfterSuccess = false, transfer)
     }
 
     fun retryDelayMs(isCurrent: () -> Boolean = { true }): Long? {
@@ -213,24 +216,28 @@ class MqttPublishCoordinator(
             ?: flushPending(force)
     }
 
-    fun queueStatusAndFlush(status: HaMqttStatus, force: Boolean = false): MqttActionResult {
+    fun queueStatusAndFlush(
+        status: HaMqttStatus, force: Boolean = false, transfer: (HaTransferEvent) -> Unit = {}
+    ): MqttActionResult {
         // A failed enqueue must not turn the next retained-state resync into generic "online".
         synchronized(storageRetryLock) { latestStatus = status }
         val config = runtimeConfig(capture = true)
         validateEnabled(config)?.let { return it }
         return enqueueBuildResult(messageFactory.statusMessage(config, status), STATUS_PRIORITY, config)
-            ?: flushPending(force)
+            ?: flushPending(force, transfer)
     }
 
-    fun queueChangedCategoriesAndFlush(categories: Set<String>, force: Boolean = false): MqttActionResult {
+    fun queueChangedCategoriesAndFlush(
+        categories: Set<String>, force: Boolean = false, transfer: (HaTransferEvent) -> Unit = {}
+    ): MqttActionResult {
         val config = runtimeConfig(capture = true)
         validateEnabled(config)?.let { return it }
         return enqueueBuildResult(messageFactory.changedCategoryMessages(config, categories), STATE_PRIORITY, config)
-            ?: flushPending(force)
+            ?: flushPending(force, transfer)
     }
 
-    fun flushPending(force: Boolean = false): MqttActionResult {
-        return flushPendingInternal(force = force, allowFullResyncAfterSuccess = true)
+    fun flushPending(force: Boolean = false, transfer: (HaTransferEvent) -> Unit = {}): MqttActionResult {
+        return flushPendingInternal(force = force, allowFullResyncAfterSuccess = true, transfer)
     }
 
     fun disconnectOffline(): MqttActionResult {
@@ -249,7 +256,8 @@ class MqttPublishCoordinator(
 
     private fun flushPendingInternal(
         force: Boolean,
-        allowFullResyncAfterSuccess: Boolean
+        allowFullResyncAfterSuccess: Boolean,
+        transfer: (HaTransferEvent) -> Unit
     ): MqttActionResult {
         val config = runtimeConfig(capture = true)
         if (!config.enabled) return MqttActionResult.ok("mqtt disabled")
@@ -258,6 +266,7 @@ class MqttPublishCoordinator(
         val startingRetryState = retryStateStore.retryState()
         //honors persisted backoff unless the user explicitly tests/starts the channel
         if (!retryPolicy.canAttempt(startingRetryState, clock.nowIso(), force)) {
+            transfer(HaTransferEvent.BACKOFF)
             return MqttActionResult.ok("mqtt backoff active")
         }
 
@@ -276,7 +285,10 @@ class MqttPublishCoordinator(
                     } else permitted(message, config)
                 }
         }
-        if (pending.isEmpty()) return MqttActionResult.ok("nothing pending")
+        if (pending.isEmpty()) {
+            if (startingRetryState.failureCount == 0) transfer(HaTransferEvent.EMPTY)
+            return MqttActionResult.ok("nothing pending")
+        }
 
         val attemptedRoutes = mutableSetOf<HaEndpointProfile>()
         val connect = connectRuntime(config, attemptedRoutes = attemptedRoutes)
@@ -291,7 +303,7 @@ class MqttPublishCoordinator(
         }
 
         for (pendingMessage in pending) {
-            var attempt = publishIfCurrent(pendingMessage, config)
+            var attempt = publishIfCurrent(pendingMessage, config, transfer)
             if (attempt.discarded) continue
             var publish = attempt.result ?: MqttActionResult.fail("mqtt_error", "MQTT publish did not run", MqttFailureKind.OTHER)
             if (!publish.ok && publish.failureKind == MqttFailureKind.TRANSPORT) {
@@ -307,12 +319,13 @@ class MqttPublishCoordinator(
                     )
                 }
                 publish = if (reconnect?.ok == true) {
-                    attempt = publishIfCurrent(pendingMessage, config)
+                    attempt = publishIfCurrent(pendingMessage, config, transfer)
                     if (attempt.discarded) continue
                     attempt.result ?: publish
                 } else reconnect ?: publish
             }
             if (!publish.ok) {
+                transfer(HaTransferEvent.BACKOFF)
                 if (publish.failureKind == MqttFailureKind.TRANSPORT) {
                     client.disconnect(null)
                     currentRoute = null
@@ -339,7 +352,7 @@ class MqttPublishCoordinator(
         if (hadPreviousFailure && allowFullResyncAfterSuccess) {
             //after reconnect, resync everything because retained topics may have gone stale during outage
             return enqueueBuildResult(messageFactory.fullResyncMessages(runtimeConfig(), synchronized(storageRetryLock) { latestStatus }), STATE_PRIORITY, config)
-                ?: flushPendingInternal(force = true, allowFullResyncAfterSuccess = false)
+                ?: flushPendingInternal(force = true, allowFullResyncAfterSuccess = false, transfer)
         }
         return MqttActionResult.ok()
     }
@@ -372,7 +385,9 @@ class MqttPublishCoordinator(
         return false
     }
 
-    private fun publishIfCurrent(pending: PendingMqttMessage, config: HaMqttConfig): PublishAttempt {
+    private fun publishIfCurrent(
+        pending: PendingMqttMessage, config: HaMqttConfig, transfer: (HaTransferEvent) -> Unit
+    ): PublishAttempt {
         return MqttPublicationGate.withLock {
             val currentDestinationKey = MqttDestinationIdentity.destinationKey(config, publicationJournal)
             if (pending.destinationKey != currentDestinationKey ||
@@ -409,6 +424,7 @@ class MqttPublishCoordinator(
                 )
             }
 
+            transfer(HaTransferEvent.SENDING)
             val publish = client.publish(pending.message)
             val now = clock.nowIso()
             if (publish.ok) {
@@ -427,6 +443,7 @@ class MqttPublishCoordinator(
                 }
                 //Conditional deletion prevents a stale due-message snapshot from deleting newer work.
                 outbox.markPublished(pending.targetKey, pending.payloadHash, now, pending.destinationKey)
+                transfer(HaTransferEvent.CONFIRMED)
             } else if (isDiscovery && !isTombstone && scope != null) {
                 publicationJournal.recordDiscoveryFailure(
                     scopeKey = scope.key,

@@ -1,5 +1,7 @@
 package com.bydcollector.collector.ui
 
+import com.bydcollector.collector.ha.HaTransferPhase
+
 import com.bydcollector.collector.data.local.CollectorEvent
 import com.bydcollector.collector.data.local.HealthReadAvailability
 import com.bydcollector.collector.data.local.HealthReadError
@@ -143,6 +145,8 @@ data class DashboardState(
         if (mqttEnabled) RuntimeActionStatus.RUNNING else RuntimeActionStatus.STOPPED,
     val influxRuntimeStatus: RuntimeActionStatus =
         if (influxEnabled) RuntimeActionStatus.RUNNING else RuntimeActionStatus.STOPPED,
+    val mqttTransfer: HaTransferPhase = HaTransferPhase.IDLE,
+    val influxTransfer: HaTransferPhase = HaTransferPhase.IDLE,
     val mainCallbackQueue: CallbackQueueState? = null,
     val secondaryCallbackQueue: CallbackQueueState? = null,
     val freshness: DashboardSnapshotFreshness = DashboardSnapshotFreshness(),

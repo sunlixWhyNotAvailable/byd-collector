@@ -126,6 +126,8 @@ Route compression confirmation:
 
 Configure these independent channels on `HA integration`. Connection failures do not stop local collection.
 
+On `Main` and `HA integration`, each channel shows **exporting** during transmission and for two seconds after the last acknowledgement. An idle channel shows **waiting**, even when enabled. Stopping a channel or encountering an error ends the two-second hold immediately.
+
 | Channel | Purpose | Settings |
 | --- | --- | --- |
 | MQTT / Home Assistant | Current vehicle state and automatic Home Assistant entity discovery | Broker host/port, credentials if required, client ID, topic and discovery prefixes, categories |
@@ -204,7 +206,7 @@ Automatic notifications work with both collectors stopped. Charging reports cove
 
 Collector can send a trip summary after the configured delay in `P`. At power-off it tries to send immediately, subject to network availability. The first standard summary since power-on shows totals only. After another drive, the next summary can show both the latest leg and the totals.
 
-From v3.7.1, the standard trip summary and `/trip` mark incomplete energy figures with **⚠️ Partial data**. The affected section shows the measured kWh and omits average consumption. A gap in readings can affect one section without affecting the other.
+From v3.7.1, the standard trip summary and `/trip` mark gaps in energy readings with **⚠️ Partial data**. When some energy was measured and the full distance is known and greater than zero, **≈** marks an estimated average consumption. It uses the measured net energy over the full distance, without estimating energy for the missing intervals. Otherwise the average is omitted. Current and total statistics are evaluated separately.
 
 `Send location` is off by default. Enable it and select Google, Waze, Apple, and/or OSM links to receive a location at vehicle power-off. If a trip summary was already sent, the location can arrive separately.
 

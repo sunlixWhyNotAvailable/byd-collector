@@ -1285,7 +1285,8 @@ class TelegramEventEngine(
                     stored.counterCoverage?.socEndKnown == null && session?.endSoc != null && session.endSoc == value) }
         val totalMetrics = if (snapshot.energySnapshot != null || stored == null)
             energyTotalMetrics(finalEnergyPoint ?: state.powerEnergyPoint, sessionId, session)
-        else TelegramEnergyMetrics(stored.dischargedKwh, stored.regeneratedKwh, stored.netKwh, stored.energyPartial == true)
+        else TelegramEnergyMetrics(stored.dischargedKwh, stored.regeneratedKwh, stored.netKwh,
+            stored.energyPartial == true, coveredMs = stored.energyCoveredMs)
         val totalEnergy = if (session != null || stored != null) totalMetrics.netKwh
             else (state.bootTotalEnergyKwh + (currentTripEnergy() ?: 0.0)).takeIf {
                 state.bootTotalEnergyComplete && (tripId == null || currentTripEnergy() != null)
@@ -2002,7 +2003,8 @@ class TelegramEventEngine(
         val power = state.tripEndPowerSession ?: state.powerSession
         val distance = state.tripDistance.completeKm
         val variables = tripSummaryVariables(distance, leg.netKwh, (end - started).coerceAtLeast(0),
-            power?.distance?.completeKm ?: distance?.takeIf { state.bootTotalDistanceComplete }?.plus(state.bootTotalDistanceKm),
+            if (power != null) power.distance.completeKm
+            else distance?.takeIf { state.bootTotalDistanceComplete }?.plus(state.bootTotalDistanceKm),
             total.netKwh, (end - (power?.startedAtMs ?: state.bootTotalStartedAtMs ?: started)).coerceAtLeast(0),
             state.tripStartSoc, state.tripEndSoc, power?.startSoc ?: state.bootStartSoc,
             power?.endSoc ?: state.bootEndSoc, started, end,
@@ -2681,13 +2683,15 @@ internal fun completedCommandTripReport(session: com.bydcollector.collector.data
     val coverage = session.counterCoverage
     val distance = session.distanceKm.takeIf { coverage?.odometerStartKnown == true &&
         coverage.odometerEndKnown != false && "odometer_end_missing" !in session.quality && "odometer_reset" !in session.quality }
-    val metrics = TelegramEnergyMetrics(session.dischargedKwh, session.regeneratedKwh, session.netKwh, session.energyPartial == true)
+    val metrics = TelegramEnergyMetrics(session.dischargedKwh, session.regeneratedKwh, session.netKwh,
+        session.energyPartial == true, coveredMs = session.energyCoveredMs)
     val startSoc = session.startSoc.takeIf { coverage?.socStartKnown == true }
     val endSoc = session.endSoc.takeIf { coverage?.socEndKnown != false && "soc_end_missing" !in session.quality }
     val duration = session.durationMs ?: if (start != null && end != null) (end - start).coerceAtLeast(0) else 0
     return JSONObject().put("variables", JSONObject(tripSummaryVariables(distance, session.netKwh, duration,
         distance, session.netKwh, duration, startSoc, endSoc, startSoc, endSoc,
-        start, end, start, end, metrics, metrics, language, end ?: start ?: 0)))
+        start, end, start, end, metrics, metrics, language, end ?: start ?: 0,
+        distanceBoundsKnown = coverage?.odometerEndKnown == true)))
         .put("completed", true).put("omit_current", true)
 }
 
@@ -2709,10 +2713,14 @@ private fun tripSummaryVariables(
     tripEnergyMetrics: TelegramEnergyMetrics,
     totalEnergyMetrics: TelegramEnergyMetrics,
     language: TelegramTemplateLanguage,
-    nowMs: Long
+    nowMs: Long,
+    distanceBoundsKnown: Boolean = true
 ): Map<String, String> = mapOf(
-        "trip_partial" to tripEnergyMetrics.incomplete.toString(),
-        "total_partial" to totalEnergyMetrics.incomplete.toString(),
+    "trip_partial" to tripEnergyMetrics.incomplete.toString(),
+    "total_partial" to totalEnergyMetrics.incomplete.toString(),
+    // Built-in presentation only. Keep the exact-only placeholders in custom templates unchanged.
+    "trip_partial_average" to tripEnergyMetrics.partialAverage(distance.takeIf { distanceBoundsKnown }),
+    "total_partial_average" to totalEnergyMetrics.partialAverage(totalDistance.takeIf { distanceBoundsKnown }),
     "trip_distance_km" to formatNumber(distance),
     "trip_energy_kwh" to formatNumber(energy),
     "trip_avg_kwh_per_100km" to formatConsumption(energy.takeUnless { tripEnergyMetrics.incomplete }, distance),
@@ -2748,10 +2756,16 @@ private data class TelegramEnergyMetrics(
     val regeneratedKwh: Double? = null,
     val netKwh: Double? = null,
     val partial: Boolean = false,
-    val unavailableReason: String? = null
-    ) {
-        val incomplete get() = partial || unavailableReason != null || netKwh == null
+    val unavailableReason: String? = null,
+    val coveredMs: Long? = null
+) {
+    val incomplete get() = partial || unavailableReason != null || netKwh == null
+
+    fun partialAverage(completeKm: Double?): String {
+        if (!partial || unavailableReason != null || (coveredMs ?: 0L) <= 0L) return ""
+        return TripMetrics.averageConsumptionKwhPer100Km(netKwh, completeKm)?.let(::formatNumber).orEmpty()
     }
+}
 
 private fun energyTotalMetrics(
     point: TelegramEnergyPoint?,
@@ -2773,7 +2787,8 @@ private fun energyTotalMetrics(
         dischargedKwh = discharged,
         regeneratedKwh = regenerated,
         netKwh = discharged - regenerated,
-        partial = point.energyPartial || point.energyUncoveredMs > 0L || missing
+        partial = point.energyPartial || point.energyUncoveredMs > 0L || missing,
+        coveredMs = point.energyCoveredMs
     )
 }
 
@@ -2805,7 +2820,8 @@ private fun energyLegMetrics(
         dischargedKwh = discharged,
         regeneratedKwh = regenerated,
         netKwh = discharged - regenerated,
-        partial = !complete
+        partial = !complete,
+        coveredMs = coveredDelta
     )
 }
 

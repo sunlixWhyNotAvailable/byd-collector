@@ -110,6 +110,9 @@ import com.bydcollector.collector.influx.InfluxRuntimeDiagnosticsProcess
 import com.bydcollector.collector.influx.safeInfluxDiagnosticHost
 import com.bydcollector.collector.ha.HaEndpoint
 import com.bydcollector.collector.ha.HaConnectionOwnership
+import com.bydcollector.collector.ha.HaTransferActivity
+import com.bydcollector.collector.ha.HaTransferEvent
+import com.bydcollector.collector.ha.HaExportChannel
 import com.bydcollector.collector.ha.SocketHaEndpointProbe
 import com.bydcollector.collector.ha.TailscaleActivator
 import com.bydcollector.collector.ha.TailscaleActivationGate
@@ -326,6 +329,12 @@ class CollectorService : Service() {
     private var telegramNetworkCallbackRegistered = false
     private val mqttWorkGeneration = AtomicLong(0L)
     private val influxWorkGeneration = AtomicLong(0L)
+    private val mqttTransfer = HaTransferActivity(mqttWorkGeneration, mainHandler) { phase ->
+        if (::dashboardUiStateStore.isInitialized) dashboardUiStateStore.publishTransfer(HaExportChannel.MQTT, phase)
+    }
+    private val influxTransfer = HaTransferActivity(influxWorkGeneration, mainHandler) { phase ->
+        if (::dashboardUiStateStore.isInitialized) dashboardUiStateStore.publishTransfer(HaExportChannel.INFLUX, phase)
+    }
     private val telegramWorkGeneration = AtomicLong(0L)
     private val debugWorkGeneration = AtomicLong(0L)
     private val debugStartInProgress = AtomicBoolean(false)
@@ -990,6 +999,8 @@ class CollectorService : Service() {
     override fun onDestroy() {
         requireRuntimeOwner()
         serviceDestroyed.set(true)
+        mqttTransfer.advance()
+        influxTransfer.advance()
         if (::businessWorker.isInitialized && monitoredBusinessWorker === businessWorker) monitoredBusinessWorker = null
         HaTailscaleRuntime.current()?.removeReadyListener(influxTransportReadyListener)
         (applicationContext as BydCollectorApplication).updateRuntime.onVehiclePowerChanged(null, "collector_destroyed")
@@ -3170,7 +3181,7 @@ class CollectorService : Service() {
         cancelTelegramTick()
         telegramRecoveryCoalescer.invalidate()
         telegramWorkGeneration.incrementAndGet()
-        mqttWorkGeneration.incrementAndGet()
+        mqttTransfer.advance()
         advanceInfluxGeneration()
         unregisterTelegramNetworkCallback()
         runCatching { (applicationContext as BydCollectorApplication).updateRuntime.shutdown() }
@@ -3639,9 +3650,9 @@ class CollectorService : Service() {
             errorCategory = "influx_cycle_error",
             expectedGeneration = request.generation,
             afterSettled = { settleInfluxCycle(request, represented.get()) }
-        ) {
+        ) { transfer ->
             represented.set(true)
-            coordinator.runOneCycle(force = false, isCurrent = isCurrentRequest)
+            coordinator.runOneCycle(force = false, transfer = transfer, isCurrent = isCurrentRequest)
         }
         if (!accepted) {
             recordInfluxGate(
@@ -3852,6 +3863,10 @@ class CollectorService : Service() {
 
     private fun setMqttRuntime(status: RuntimeActionStatus) {
         val changed = mqttRuntimeStatus != status
+        if (!changed && status == RuntimeActionStatus.RUNNING) {
+            mqttConnection.publishRoute(mqttCoordinator.activeRoute)
+            return
+        }
         mqttRuntimeStatus = status
         mqttRuntimeStatusRef.set(status)
         publishDashboardRuntimeFlags()
@@ -3860,6 +3875,10 @@ class CollectorService : Service() {
 
     private fun setInfluxRuntime(status: RuntimeActionStatus) {
         val changed = influxRuntimeStatus != status
+        if (!changed && status == RuntimeActionStatus.RUNNING) {
+            influxConnection.publishRoute(influxCoordinator.activeRoute)
+            return
+        }
         influxRuntimeStatus = status
         influxRuntimeStatusRef.set(status)
         publishDashboardRuntimeFlags()
@@ -4952,7 +4971,7 @@ class CollectorService : Service() {
         mqttRuntimeActive.set(true)
         //queues latest state for mqtt so transient broker outages do not lose the newest ha value
         executeMqtt("mqtt_changed_publish_error") {
-            mqttCoordinator.queueChangedCategoriesAndFlush(categories)
+            mqttCoordinator.queueChangedCategoriesAndFlush(categories, transfer = it)
         }
     }
 
@@ -4969,7 +4988,7 @@ class CollectorService : Service() {
         com.bydcollector.collector.ha.HaRunSession.process.start(com.bydcollector.collector.ha.HaExportChannel.MQTT)
         mqttConnection.reserve()
         mqttTerminalError = false
-        mqttWorkGeneration.incrementAndGet()
+        mqttTransfer.advance()
         mqttCoordinator.resetStorageRecovery()
         if (clearManualStop) settings.setMqttManuallyStopped(false)
         settings.setMqttEnabled(true)
@@ -4978,7 +4997,7 @@ class CollectorService : Service() {
         ensureForegroundForChannel("MQTT export running")
         mqttRuntimeActive.set(true)
         executeMqtt("mqtt_start_error") {
-            mqttCoordinator.startLiveExport()
+            mqttCoordinator.startLiveExport(it)
         }
     }
 
@@ -4987,7 +5006,7 @@ class CollectorService : Service() {
         if (manualStop && settings.isMqttEnabled() && !settings.isMqttManuallyStopped()) return
         com.bydcollector.collector.ha.HaRunSession.process.stop(com.bydcollector.collector.ha.HaExportChannel.MQTT)
         mqttConnection.beginStop()
-        mqttWorkGeneration.incrementAndGet()
+        mqttTransfer.advance()
         mqttCoordinator.resetStorageRecovery()
         setMqttRuntime(RuntimeActionStatus.STOPPING)
         if (manualStop) settings.setMqttManuallyStopped(true)
@@ -5060,12 +5079,12 @@ class CollectorService : Service() {
                     postInfluxRetrySchedule(submittedGeneration, requestRevision)
                 }
             }
-        ) {
+        ) { transfer ->
             represented.set(true)
             if (clearManualStop) {
-                coordinator.startExport(isCurrent = isCurrentRequest)
+                coordinator.startExport(transfer, isCurrentRequest)
             } else {
-                coordinator.resumeExport(isCurrent = isCurrentRequest)
+                coordinator.resumeExport(transfer, isCurrentRequest)
             }
         }
         if (!accepted) stopIfNoActiveRuntime()
@@ -5661,7 +5680,7 @@ class CollectorService : Service() {
         if (settings.isUserShutdownRequested() || !settings.isMqttEnabled()) return
         mqttRuntimeActive.set(true)
         executeMqtt("mqtt_flush_error") {
-            mqttCoordinator.flushPending(force = force)
+            mqttCoordinator.flushPending(force = force, transfer = it)
         }
     }
 
@@ -5676,7 +5695,7 @@ class CollectorService : Service() {
         lastStatusHeartbeatAtMs = now
         mqttRuntimeActive.set(true)
         executeMqtt("mqtt_status_publish_error") {
-            mqttCoordinator.queueStatusAndFlush(statusHeartbeat(result), force = force)
+            mqttCoordinator.queueStatusAndFlush(statusHeartbeat(result), force = force, transfer = it)
         }
     }
 
@@ -5778,9 +5797,10 @@ class CollectorService : Service() {
     private fun executeMqtt(
         errorCategory: String,
         activateTailscaleOnFailure: Boolean = true,
-        action: () -> MqttActionResult
+        action: ((HaTransferEvent) -> Unit) -> MqttActionResult
     ): Boolean {
         val submitted = mqttWorkGeneration.get()
+        val transfer = mqttTransfer.observer(submitted)
         val terminal = java.util.concurrent.atomic.AtomicReference<String?>(null)
         val localStorageFailure = AtomicBoolean(false)
         if (settings.isMqttEnabled() && !maintenanceBlocksRuntimeStart()) mqttConnection.reserve()
@@ -5800,8 +5820,9 @@ class CollectorService : Service() {
                 }
                 mqttCoordinator.runWithStorageRecovery(
                     errorCategory,
-                    isCurrent = { submitted == mqttWorkGeneration.get() && !settings.isUserShutdownRequested() }
-                ) { action() }.also {
+                    isCurrent = { submitted == mqttWorkGeneration.get() && !settings.isUserShutdownRequested() },
+                    transfer = transfer
+                ) { action(transfer) }.also {
                     localStorageFailure.set(it.category in setOf("mqtt_sqlite_busy", "mqtt_storage_error", "mqtt_credentials_unavailable"))
                 }
             } },
@@ -5817,10 +5838,14 @@ class CollectorService : Service() {
                 if (terminal.get() == null) postMqttRetrySchedule(submittedGeneration)
             },
             onException = { terminal.set("exception:${it::class.java.simpleName}") },
-            onSettled = { terminal.get()?.let { reason -> mainHandler.post { finishMqttFailure(submitted, reason) } } },
+            onSettled = {
+                transfer(HaTransferEvent.SETTLED)
+                terminal.get()?.let { reason -> mainHandler.post { finishMqttFailure(submitted, reason) } }
+            },
             onComplete = ::requestIntegrationQueueRefresh,
             onFailedAction = {
-                if (settings.isMqttEnabled() && !mqttConnection.stopping) {
+                if (submitted == mqttWorkGeneration.get() && settings.isMqttEnabled() && !mqttConnection.stopping) {
+                    transfer(HaTransferEvent.BACKOFF)
                     setMqttRuntime(RuntimeActionStatus.ERROR)
                     if (activateTailscaleOnFailure && !localStorageFailure.get()) maybeActivateTailscaleAfterHaFailure("mqtt")
                 }
@@ -5831,7 +5856,7 @@ class CollectorService : Service() {
     }
 
     private fun resetMqttExecutorForOffline(action: (ExecutorService) -> Unit) {
-        mqttWorkGeneration.incrementAndGet()
+        mqttTransfer.advance()
         synchronized(mqttExecutorLock) {
             val previous = mqttExecutor.also { it.shutdownNow() }
             val replacement = namedSingleThreadExecutor("byd-mqtt")
@@ -5850,7 +5875,7 @@ class CollectorService : Service() {
     private fun resetMqttExecutorForMaintenance() {
         val previous = runOnRuntimeOwnerBlocking {
             requireRuntimeOwner()
-            mqttWorkGeneration.incrementAndGet()
+            mqttTransfer.advance()
             synchronized(mqttExecutorLock) {
                 mqttExecutor.also {
                     if (mqttOfflineQueued.get()) it.shutdown() else it.shutdownNow()
@@ -5902,9 +5927,10 @@ class CollectorService : Service() {
         afterComplete: (() -> Unit)? = null,
         afterSettled: (() -> Unit)? = null,
         expectedGeneration: Long? = null,
-        action: () -> InfluxActionResult
+        action: ((HaTransferEvent) -> Unit) -> InfluxActionResult
     ): Boolean {
         val submitted = expectedGeneration ?: influxWorkGeneration.get()
+        val transfer = influxTransfer.observer(submitted)
         val terminal = java.util.concurrent.atomic.AtomicReference<String?>(null)
         if (!isStop && settings.isInfluxEnabled() && !maintenanceBlocksRuntimeStart()) influxConnection.reserve()
         val localStorageFailure = AtomicBoolean(false)
@@ -5927,7 +5953,7 @@ class CollectorService : Service() {
                     (!isStop && !settings.isInfluxEnabled())) {
                     return@operation InfluxActionResult.ok("Influx work superseded during transport handover")
                 }
-                action().also { result ->
+                action(transfer).also { result ->
                     localStorageFailure.set(result.category == "influx_sqlite_busy" || result.category == "influx_export_exception")
                 }
             } },
@@ -5949,6 +5975,7 @@ class CollectorService : Service() {
                 afterComplete?.invoke()
             },
             onSettled = {
+                transfer(HaTransferEvent.SETTLED)
                 try {
                     settleInfluxWork()
                 } finally {
@@ -5959,9 +5986,10 @@ class CollectorService : Service() {
             },
             onException = { if (!isStop) terminal.set("exception:${it::class.java.simpleName}") },
             onFailedAction = {
-                if (isInfluxSubmissionCurrent(expectedGeneration, influxWorkGeneration.get()) &&
+                if (submitted == influxWorkGeneration.get() &&
                     (isStop || (settings.isInfluxEnabled() && !influxConnection.stopping))
                 ) {
+                    transfer(HaTransferEvent.BACKOFF)
                     setInfluxRuntime(RuntimeActionStatus.ERROR)
                     if (activateTailscaleOnFailure && !localStorageFailure.get()) maybeActivateTailscaleAfterHaFailure("influx")
                 }
@@ -6004,7 +6032,7 @@ class CollectorService : Service() {
             influxWorkQueuedAtElapsedMs = null
             influxCycleDemand.invalidate()
             influxRequestRevision += 1
-            influxWorkGeneration.incrementAndGet()
+            influxTransfer.advance()
         }
         if (::influxCoordinator.isInitialized) influxCoordinator.cancelInFlight()
         return generation

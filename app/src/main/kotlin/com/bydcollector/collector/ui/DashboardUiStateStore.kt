@@ -1,5 +1,8 @@
 package com.bydcollector.collector.ui
 
+import com.bydcollector.collector.ha.HaTransferPhase
+import com.bydcollector.collector.ha.HaExportChannel
+
 import android.os.SystemClock
 import com.bydcollector.collector.data.callback.CallbackQueueState
 import com.bydcollector.collector.maintenance.ArchiveStorageJobStatus
@@ -112,6 +115,8 @@ class DashboardUiStateStore(
     private var mainPollState: DashboardMainPollState? = null
     private var debugPollState: DashboardDebugPollState? = null
     private var integrationRuntimeState: DashboardState? = null
+    private var mqttTransfer = HaTransferPhase.IDLE
+    private var influxTransfer = HaTransferPhase.IDLE
     private var mainDatabaseSizeBytes: Long? = null
     private var debugDatabaseSizeBytes: Long? = null
     private var tripsDatabaseSizeBytes: Long? = null
@@ -310,6 +315,15 @@ class DashboardUiStateStore(
             touchOwnerLocked(queueMetricsMeasuredAtElapsedMs)
             updateAllLocked(::applyRuntimeOverlays)
         }
+    }
+
+    fun publishTransfer(channel: HaExportChannel, phase: HaTransferPhase) = synchronized(lock) {
+        when (channel) {
+            HaExportChannel.MQTT -> mqttTransfer = phase
+            HaExportChannel.INFLUX -> influxTransfer = phase
+        }
+        touchOwnerLocked()
+        updateTargetsLocked(setOf(AppTab.MAIN, AppTab.HA), includeChrome = true)
     }
 
     fun publishRuntimeFlags(flags: DashboardRuntimeFlags) {
@@ -520,7 +534,11 @@ class DashboardUiStateStore(
 
     private fun applyRuntimeOverlays(source: DashboardState): DashboardState {
         if (com.bydcollector.collector.BuildConfig.RUNTIME_CLIENT) return source
-        var state = source.copy(vehicleKpis = localizedVehicleKpis.getValue(selectedKpiLanguage))
+        var state = source.copy(
+            vehicleKpis = localizedVehicleKpis.getValue(selectedKpiLanguage),
+            mqttTransfer = mqttTransfer,
+            influxTransfer = influxTransfer
+        )
         rowCounts.let { counts ->
             state = state.copy(
                 pollCount = counts.pollCount,
@@ -698,6 +716,15 @@ internal fun mergeDashboardFreshQueueOverlay(current: DashboardState, incoming: 
         }
     )
     var merged = incoming.copy(freshness = mergedFreshness)
+    if (currentOwnerSnapshotIsNewer || (sameOwner && generationOrder == 0 &&
+            currentFreshness.ownerRevision > incomingFreshness.ownerRevision)) {
+        merged = merged.copy(
+            mqttTransfer = current.mqttTransfer,
+            mqttRuntimeStatus = current.mqttRuntimeStatus,
+            influxTransfer = current.influxTransfer,
+            influxRuntimeStatus = current.influxRuntimeStatus
+        )
+    }
     if (isFreshGroupNewer(
             currentFreshness, incomingFreshness,
             currentFreshness.rowCountStorageGeneration, incomingFreshness.rowCountStorageGeneration,

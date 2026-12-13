@@ -1,5 +1,7 @@
 package com.bydcollector.collector.influx
 
+import com.bydcollector.collector.ha.HaTransferEvent
+
 import android.database.sqlite.SQLiteDatabaseLockedException
 import android.database.sqlite.SQLiteTableLockedException
 import com.bydcollector.collector.data.local.Clock
@@ -99,20 +101,20 @@ class InfluxExportCoordinator(
         sqliteRetryAt = null
     }
 
-    fun startExport(isCurrent: () -> Boolean = { true }): InfluxActionResult {
+    fun startExport(transfer: (HaTransferEvent) -> Unit = {}, isCurrent: () -> Boolean = { true }): InfluxActionResult {
         terminalFailure = false
         sqliteLockRetries = 0
         sqliteRetryAt = null
         //a real batch write is the only start success signal; a separate HTTP test caused a false-success flicker
-        return runOneCycle(force = true, isCurrent = isCurrent)
+        return runOneCycle(force = true, transfer = transfer, isCurrent = isCurrent)
     }
 
-    fun resumeExport(isCurrent: () -> Boolean = { true }): InfluxActionResult {
-        return guardCycle(isCurrent) { resumeCycle(isCurrent) }
+    fun resumeExport(transfer: (HaTransferEvent) -> Unit = {}, isCurrent: () -> Boolean = { true }): InfluxActionResult {
+        return guardCycle(isCurrent) { resumeCycle(isCurrent, transfer) }
     }
 
-    private fun resumeCycle(isCurrent: () -> Boolean): InfluxActionResult {
-        val pass = ExportPass(cancellationGeneration.get(), isCurrent)
+    private fun resumeCycle(isCurrent: () -> Boolean, transfer: (HaTransferEvent) -> Unit): InfluxActionResult {
+        val pass = ExportPass(cancellationGeneration.get(), isCurrent, transfer)
         if (!isCurrent()) return InfluxActionResult.ok("influx work superseded")
         val liveConfig = if (sessionConnection == null) configProvider() else liveConfigProvider()
         if (sessionConnection == null) {
@@ -154,6 +156,7 @@ class InfluxExportCoordinator(
             transportWaitGeneration = state.transportWaitGeneration.takeIf { preservesFailure },
             exportedRowsDelta = 0
         )
+        if (preservesFailure) transfer(HaTransferEvent.BACKOFF)
         return InfluxActionResult.ok("resumed")
     }
 
@@ -211,8 +214,12 @@ class InfluxExportCoordinator(
         }
     }
 
-    fun runOneCycle(force: Boolean = false, isCurrent: () -> Boolean = { true }): InfluxActionResult {
-        return guardCycle(isCurrent) { runCycle(force, isCurrent) }
+    fun runOneCycle(
+        force: Boolean = false,
+        transfer: (HaTransferEvent) -> Unit = {},
+        isCurrent: () -> Boolean = { true }
+    ): InfluxActionResult {
+        return guardCycle(isCurrent) { runCycle(force, isCurrent, transfer) }
     }
 
     private fun guardCycle(isCurrent: () -> Boolean, action: () -> InfluxActionResult): InfluxActionResult {
@@ -263,9 +270,9 @@ class InfluxExportCoordinator(
         return result
     }
 
-    private fun runCycle(force: Boolean, isCurrent: () -> Boolean): InfluxActionResult {
+    private fun runCycle(force: Boolean, isCurrent: () -> Boolean, transfer: (HaTransferEvent) -> Unit): InfluxActionResult {
         // Capture before config/SQL; old work must not adopt a cancellation generation advanced during preparation.
-        val pass = ExportPass(cancellationGeneration.get(), isCurrent)
+        val pass = ExportPass(cancellationGeneration.get(), isCurrent, transfer)
         if (!isCurrent()) return InfluxActionResult.ok("influx work superseded")
         val liveConfig = if (sessionConnection == null) configProvider() else liveConfigProvider()
         if (sessionConnection == null) {
@@ -295,6 +302,7 @@ class InfluxExportCoordinator(
                 lastError = null,
                 exportedRowsDelta = 0
             )
+            transfer(HaTransferEvent.EMPTY)
             return InfluxActionResult.ok("no fields enabled")
         }
         val successDelay = successDelayMs(state.lastSuccessAt)
@@ -308,6 +316,7 @@ class InfluxExportCoordinator(
         if (!force && !transportRetryReady(state) && !state.nextRetryAt.isNullOrBlank() && !retryDue(state.nextRetryAt, clock.nowIso())) {
             diagnosticGate("backoff", mapOf("retry_deadline" to state.nextRetryAt))
             // Keep the last calculated snapshot/error, rather than rewriting it as a fresh count.
+            if (state.status == STATUS_BACKOFF) transfer(HaTransferEvent.BACKOFF)
             return InfluxActionResult.ok("influx next attempt pending")
         }
         val waitingFor = state.transportWaitGeneration
@@ -317,6 +326,7 @@ class InfluxExportCoordinator(
             store.updateInfluxExportState(state.status, state.mode, state.pendingRows, state.oldestPendingAt,
                 plusSeconds(clock.nowIso(), FAILURE_RETRY_INTERVAL_SECONDS), state.lastSuccessAt,
                 state.lastErrorAt, state.lastError, 0, waitingFor)
+            transfer(HaTransferEvent.BACKOFF)
             return InfluxActionResult.ok("influx transport start pending")
         }
         store.ensureInfluxCursors(fieldKeys)
@@ -363,6 +373,7 @@ class InfluxExportCoordinator(
                 lastError = null,
                 exportedRowsDelta = 0
             )
+            transfer(HaTransferEvent.EMPTY)
             return InfluxActionResult.ok("nothing pending")
         }
 
@@ -396,6 +407,7 @@ class InfluxExportCoordinator(
                     }
                 }
             }
+            if (batch.failure != null) transfer(HaTransferEvent.BACKOFF)
             val acknowledgedAt = pass.lastAck ?: state.lastSuccessAt
             val pendingAfter = pendingAfterBatch(fieldKeys)
             batch.failure?.let { failure ->
@@ -642,6 +654,7 @@ class InfluxExportCoordinator(
                 )
                 throw error
             }
+            pass.transfer(HaTransferEvent.CONFIRMED)
             diagnostic(
                 "influx_cursor_persistence_end",
                 mapOf(
@@ -750,6 +763,7 @@ class InfluxExportCoordinator(
             )
         )
         var thrownErrorClass: String? = null
+        pass.transfer(HaTransferEvent.SENDING)
         val result = try {
             client.write(routeConfig, lines, requestId, route)
         } catch (error: InterruptedException) {
@@ -806,7 +820,11 @@ class InfluxExportCoordinator(
         val result: InfluxActionResult
     )
 
-    private inner class ExportPass(private val generation: Long, private val isCurrent: () -> Boolean) {
+    private inner class ExportPass(
+        private val generation: Long,
+        private val isCurrent: () -> Boolean,
+        val transfer: (HaTransferEvent) -> Unit
+    ) {
         var lastAck: String? = null
         private var writes = 0
         var poisonRows = 0
