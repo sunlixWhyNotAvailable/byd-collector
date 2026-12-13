@@ -98,12 +98,12 @@ class TelegramCommandReportsTest {
         val trip = JSONObject().put("variables", JSONObject(values)).put("omit_current", true).put("completed", true)
         val report = TelegramCommandReports.render(TelegramCommand.TRIP, null, TelegramTemplateLanguage.EN,
             TelegramCommands.defaults(), emptyList(), trip, emptyMap(), emptyMap(), null, 0)
-        assertTrue(report.contains("Total statistics"))
-        assertFalse(report.contains("Current statistics"))
+        assertTrue(report.contains("Entire trip"))
+        assertFalse(report.contains("Current stop"))
         val custom = TelegramBuiltInTemplates.defaultTemplate(TelegramEventType.TRIP_SUMMARY, TelegramTemplateLanguage.EN) + " "
         val customReport = TelegramCommandReports.render(TelegramCommand.TRIP, custom, TelegramTemplateLanguage.EN,
             TelegramCommands.defaults(), emptyList(), trip, emptyMap(), emptyMap(), null, 0)
-        assertTrue(customReport.contains("Current statistics"))
+        assertTrue(customReport.contains("Current stop"))
         assertTrue(customReport.endsWith(" "))
         val commands = TelegramCommands.defaults() + (TelegramCommand.STATUS to TelegramCommandConfig(true, "car"))
         val help = TelegramCommandReports.render(TelegramCommand.HELP, null, TelegramTemplateLanguage.EN,

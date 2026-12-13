@@ -52,8 +52,33 @@ object TelegramBuiltInTemplates {
     const val LOW_12V_VOLTAGE_EN = "⚠️ Low 12V battery voltage\n🔋 Voltage: {battery_12v} V\n🕒 Time: {time}"
     const val TELEMETRY_UNAVAILABLE_UK = "⚠️ Телеметрія недоступна\n🕒 Останні дані: {last_data_time}\n❌ Помилка: {error}"
     const val TELEMETRY_UNAVAILABLE_EN = "⚠️ Telemetry unavailable\n🕒 Last data: {last_data_time}\n❌ Error: {error}"
-    const val TRIP_SUMMARY_UK = "🏁 Поїздку завершено\n\n📊 Поточна статистика.\n🚗 Поїздка: {trip_distance_km} км / {trip_duration} ({trip_start_time} → {trip_end_time})\n⚡ Витрачено: {trip_discharged_kwh} кВт·год\n♻️ Рекуперовано: {trip_regenerated_kwh} кВт·год\n🔋 Баланс АКБ: {trip_net_kwh} кВт·год ({trip_net_kwh_per_100km} кВт·год/100 км), SOC: {soc_start}% → {soc_end}%\n\n📈 Загальна статистика.\n🚗 Поїздка: {total_distance_km} км / {total_duration} ({total_start_time} → {total_end_time})\n⚡ Витрачено: {total_discharged_kwh} кВт·год\n♻️ Рекуперовано: {total_regenerated_kwh} кВт·год\n🔋 Баланс АКБ: {total_net_kwh} кВт·год ({total_net_kwh_per_100km} кВт·год/100 км), SOC: {total_soc_start}% → {total_soc_end}%"
-    const val TRIP_SUMMARY_EN = "🏁 Trip complete\n\n📊 Current statistics.\n🚗 Trip: {trip_distance_km} km / {trip_duration} ({trip_start_time} → {trip_end_time})\n⚡ Used: {trip_discharged_kwh} kWh\n♻️ Recovered: {trip_regenerated_kwh} kWh\n🔋 Battery net: {trip_net_kwh} kWh ({trip_net_kwh_per_100km} kWh/100 km), SOC: {soc_start}% → {soc_end}%\n\n📈 Total statistics.\n🚗 Trip: {total_distance_km} km / {total_duration} ({total_start_time} → {total_end_time})\n⚡ Used: {total_discharged_kwh} kWh\n♻️ Recovered: {total_regenerated_kwh} kWh\n🔋 Battery net: {total_net_kwh} kWh ({total_net_kwh_per_100km} kWh/100 km), SOC: {total_soc_start}% → {total_soc_end}%"
+    private const val STOP_HEADING_UK = "📊 Поточна зупинка."
+    private const val STOP_HEADING_EN = "📊 Current stop."
+    private const val TRIP_HEADING_UK = "📈 Вся поїздка."
+    private const val TRIP_HEADING_EN = "📈 Entire trip."
+    const val TRIP_SUMMARY_UK = "🏁 Поїздку завершено\n\n$STOP_HEADING_UK\n" +
+        "🚗 Поїздка: {trip_distance_km} км / {trip_duration} ({trip_start_time} → {trip_end_time})\n" +
+        "⚡ Витрачено: {trip_discharged_kwh} кВт·год\n" +
+        "♻️ Рекуперовано: {trip_regenerated_kwh} кВт·год\n" +
+        "🔋 Баланс АКБ: {trip_net_kwh} кВт·год ({trip_net_kwh_per_100km} кВт·год/100 км), SOC: {soc_start}% → {soc_end}%\n\n" +
+        "$TRIP_HEADING_UK\n" +
+        "🚗 Поїздка: {total_distance_km} км / {total_duration} ({total_start_time} → {total_end_time})\n" +
+        "⚡ Витрачено: {total_discharged_kwh} кВт·год\n" +
+        "♻️ Рекуперовано: {total_regenerated_kwh} кВт·год\n" +
+        "🔋 Баланс АКБ: {total_net_kwh} кВт·год ({total_net_kwh_per_100km} кВт·год/100 км), SOC: {total_soc_start}% → {total_soc_end}%"
+    const val TRIP_SUMMARY_EN = "🏁 Trip complete\n\n$STOP_HEADING_EN\n" +
+        "🚗 Trip: {trip_distance_km} km / {trip_duration} ({trip_start_time} → {trip_end_time})\n" +
+        "⚡ Used: {trip_discharged_kwh} kWh\n" +
+        "♻️ Recovered: {trip_regenerated_kwh} kWh\n" +
+        "🔋 Battery net: {trip_net_kwh} kWh ({trip_net_kwh_per_100km} kWh/100 km), SOC: {soc_start}% → {soc_end}%\n\n" +
+        "$TRIP_HEADING_EN\n" +
+        "🚗 Trip: {total_distance_km} km / {total_duration} ({total_start_time} → {total_end_time})\n" +
+        "⚡ Used: {total_discharged_kwh} kWh\n" +
+        "♻️ Recovered: {total_regenerated_kwh} kWh\n" +
+        "🔋 Battery net: {total_net_kwh} kWh ({total_net_kwh_per_100km} kWh/100 km), SOC: {total_soc_start}% → {total_soc_end}%"
+
+    internal const val PREVIOUS_TRIP_SUMMARY_UK = "🏁 Поїздку завершено\n\n📊 Поточна статистика.\n🚗 Поїздка: {trip_distance_km} км / {trip_duration} ({trip_start_time} → {trip_end_time})\n⚡ Витрачено: {trip_discharged_kwh} кВт·год\n♻️ Рекуперовано: {trip_regenerated_kwh} кВт·год\n🔋 Баланс АКБ: {trip_net_kwh} кВт·год ({trip_net_kwh_per_100km} кВт·год/100 км), SOC: {soc_start}% → {soc_end}%\n\n📈 Загальна статистика.\n🚗 Поїздка: {total_distance_km} км / {total_duration} ({total_start_time} → {total_end_time})\n⚡ Витрачено: {total_discharged_kwh} кВт·год\n♻️ Рекуперовано: {total_regenerated_kwh} кВт·год\n🔋 Баланс АКБ: {total_net_kwh} кВт·год ({total_net_kwh_per_100km} кВт·год/100 км), SOC: {total_soc_start}% → {total_soc_end}%"
+    internal const val PREVIOUS_TRIP_SUMMARY_EN = "🏁 Trip complete\n\n📊 Current statistics.\n🚗 Trip: {trip_distance_km} km / {trip_duration} ({trip_start_time} → {trip_end_time})\n⚡ Used: {trip_discharged_kwh} kWh\n♻️ Recovered: {trip_regenerated_kwh} kWh\n🔋 Battery net: {trip_net_kwh} kWh ({trip_net_kwh_per_100km} kWh/100 km), SOC: {soc_start}% → {soc_end}%\n\n📈 Total statistics.\n🚗 Trip: {total_distance_km} km / {total_duration} ({total_start_time} → {total_end_time})\n⚡ Used: {total_discharged_kwh} kWh\n♻️ Recovered: {total_regenerated_kwh} kWh\n🔋 Battery net: {total_net_kwh} kWh ({total_net_kwh_per_100km} kWh/100 km), SOC: {total_soc_start}% → {total_soc_end}%"
 
     private const val PRE_EMOJI_CHARGING_STARTED_UK = "Заряджання розпочато\nSOC: {soc}%\nЧас: {time}"
     private const val PRE_EMOJI_CHARGING_STARTED_EN = "Charging started\nSOC: {soc}%\nTime: {time}"
@@ -175,6 +200,7 @@ object TelegramBuiltInTemplates {
         ),
         TelegramEventType.TRIP_SUMMARY to mapOf(
             TelegramTemplateLanguage.UK to setOf(
+                PREVIOUS_TRIP_SUMMARY_UK,
                 HISTORIC_TRIP_SUMMARY_AVERAGE_UK,
                 HISTORIC_TRIP_SUMMARY_UK,
                 "Поїздку завершено\nВідстань: {trip_distance_km} км за {trip_duration}\nSOC: {soc_start}% -> {soc_end}%\nЕнергія: {trip_energy_kwh} кВт·год",
@@ -182,6 +208,7 @@ object TelegramBuiltInTemplates {
                 HISTORIC_TRIP_SUMMARY_SAME_SOC_UK
             ),
             TelegramTemplateLanguage.EN to setOf(
+                PREVIOUS_TRIP_SUMMARY_EN,
                 HISTORIC_TRIP_SUMMARY_AVERAGE_EN,
                 HISTORIC_TRIP_SUMMARY_EN,
                 "Trip complete\nDistance: {trip_distance_km} km in {trip_duration}\nSOC: {soc_start}% -> {soc_end}%\nEnergy: {trip_energy_kwh} kWh",
@@ -231,18 +258,10 @@ object TelegramBuiltInTemplates {
         variables: Map<String, String> = emptyMap()
     ): String {
         val full = defaultTemplate(TelegramEventType.TRIP_SUMMARY, language)
-        val currentHeading = if (language == TelegramTemplateLanguage.UK) {
-            "\n\n📊 Поточна статистика."
-        } else {
-            "\n\n📊 Current statistics."
-        }
-        val totalHeading = if (language == TelegramTemplateLanguage.UK) {
-            "\n\n📈 Загальна статистика."
-        } else {
-            "\n\n📈 Total statistics."
-        }
-        var result = if (includeCurrent) full else full.substringBefore(currentHeading) + totalHeading + full.substringAfter(totalHeading)
         val uk = language == TelegramTemplateLanguage.UK
+        val currentHeading = "\n\n" + if (uk) STOP_HEADING_UK else STOP_HEADING_EN
+        val totalHeading = "\n\n" + if (uk) TRIP_HEADING_UK else TRIP_HEADING_EN
+        var result = if (includeCurrent) full else full.substringBefore(currentHeading) + totalHeading + full.substringAfter(totalHeading)
         val warning = if (uk) "⚠️ Неповні дані" else "⚠️ Partial data"
         val unit = if (uk) "кВт·год/100 км" else "kWh/100 km"
         for ((prefix, heading) in listOf("trip" to currentHeading, "total" to totalHeading)) {
@@ -257,19 +276,16 @@ object TelegramBuiltInTemplates {
     }
 
     fun classify(type: TelegramEventType, template: String): TelegramBuiltInTemplateMatch? {
-        val normalized = normalizeForBuiltInMatch(template)
-        current[type]?.entries?.firstOrNull { normalizeForBuiltInMatch(it.value) == normalized }?.let {
+        // Whitespace and line endings can be deliberate user edits.
+        current[type]?.entries?.firstOrNull { it.value == template }?.let {
             return TelegramBuiltInTemplateMatch(it.key, historic = false)
         }
-        preEmoji[type]?.entries?.firstOrNull { normalizeForBuiltInMatch(it.value) == normalized }?.let {
+        preEmoji[type]?.entries?.firstOrNull { it.value == template }?.let {
             return TelegramBuiltInTemplateMatch(it.key, historic = true)
         }
-        historic[type]?.entries?.firstNotNullOfOrNull { (language, values) ->
-            values.firstOrNull { normalizeForBuiltInMatch(it) == normalized }?.let {
-                TelegramBuiltInTemplateMatch(language, historic = true)
-            }
-        }?.let { return it }
-        return null
+        return historic[type]?.entries?.firstOrNull { template in it.value }?.let {
+            TelegramBuiltInTemplateMatch(it.key, historic = true)
+        }
     }
 
     fun isKnownBuiltIn(eventKey: String, template: String): Boolean =
@@ -301,9 +317,6 @@ object TelegramBuiltInTemplates {
         val match = classify(type, template) ?: return template
         return if (match.historic) defaultTemplate(type, match.language) else template
     }
-
-    private fun normalizeForBuiltInMatch(template: String): String =
-        template.replace("\r\n", "\n").split('\n').joinToString("\n") { it.trimEnd() }.trimEnd()
 
 }
 

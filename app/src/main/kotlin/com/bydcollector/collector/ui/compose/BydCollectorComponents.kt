@@ -32,6 +32,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -50,6 +51,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -340,7 +342,8 @@ fun ActionButton(
     enabled: Boolean = true,
     listAction: Boolean = false,
     fontSize: TextUnit = 14.sp,
-    danger: Boolean = false
+    danger: Boolean = false,
+    icon: ImageVector? = null
 ) {
     val p = LocalBydPalette.current
     val interactionSource = remember { MutableInteractionSource() }
@@ -383,14 +386,16 @@ fun ActionButton(
             .padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center
     ) {
-        Text(
-            text = text,
-            color = fg,
-            fontSize = fontSize,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
+        val label = @Composable {
+            Text(text, color = fg, fontSize = fontSize, fontWeight = FontWeight.SemiBold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (icon == null) label() else {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(20.dp))
+                label()
+            }
+        }
     }
 }
 

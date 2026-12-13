@@ -198,8 +198,8 @@ class TelegramMidTripUpgradeReproductionTest {
             val migratedState = TelegramEventState.fromJson(legacyJson)
             assertTrue(migratedState.tripSummaryCreatedInPowerSession)
             val firstText = assertNotNull(renderTelegramPayload(summary, null, config.language).text)
-            assertFalse(firstText.contains("📊 Current statistics."))
-            assertTrue(firstText.contains("📈 Total statistics."))
+            assertFalse(firstText.contains("📊 Current stop."))
+            assertTrue(firstText.contains("📈 Entire trip."))
 
             val payload = assertNotNull(renderTelegramPayload(summary, null, config.language).text)
             val enqueued = store.commitTelegramEvents(
@@ -261,8 +261,8 @@ class TelegramMidTripUpgradeReproductionTest {
                 assertEquals(secondSummary.variables[current], secondSummary.variables[total], "$current == $total")
             }
             val secondText = assertNotNull(renderTelegramPayload(secondSummary, null, config.language).text)
-            assertTrue(secondText.contains("📊 Current statistics."))
-            assertTrue(secondText.contains("📈 Total statistics."))
+            assertTrue(secondText.contains("📊 Current stop."))
+            assertTrue(secondText.contains("📈 Entire trip."))
             assertTrue(secondResult.state.tripSummaryCreatedInPowerSession)
 
             val secondPayload = assertNotNull(renderTelegramPayload(secondSummary, null, config.language).text)
@@ -335,8 +335,8 @@ class TelegramMidTripUpgradeReproductionTest {
             assertTrue(newFirstSummary.omitCurrent)
             assertFalse(newPowerOff.state.tripSummaryCreatedInPowerSession)
             val newFirstText = assertNotNull(renderTelegramPayload(newFirstSummary, null, config.language).text)
-            assertFalse(newFirstText.contains("📊 Current statistics."))
-            assertTrue(newFirstText.contains("📈 Total statistics."))
+            assertFalse(newFirstText.contains("📊 Current stop."))
+            assertTrue(newFirstText.contains("📈 Entire trip."))
         } finally {
             store.close()
             context.deleteDatabase(name)
@@ -461,8 +461,8 @@ class TelegramMidTripUpgradeReproductionTest {
             val totalOnlyUk = assertNotNull(
                 renderTelegramPayload(summary, null, TelegramTemplateLanguage.UK).text
             )
-            assertFalse(totalOnlyUk.contains("📊 Поточна статистика."))
-            assertTrue(totalOnlyUk.contains("📈 Загальна статистика."))
+            assertFalse(totalOnlyUk.contains("📊 Поточна зупинка."))
+            assertTrue(totalOnlyUk.contains("📈 Вся поїздка."))
 
             val historic = renderTelegramPayload(
                 summary,
@@ -470,14 +470,14 @@ class TelegramMidTripUpgradeReproductionTest {
                 TelegramTemplateLanguage.EN
             )
             val historicText = assertNotNull(historic.text)
-            assertFalse(historicText.contains("📊 Current statistics."))
-            assertTrue(historicText.contains("📈 Total statistics."))
+            assertFalse(historicText.contains("📊 Current stop."))
+            assertTrue(historicText.contains("📈 Entire trip."))
 
             val fallback = renderTelegramPayload(summary, "{invalid", TelegramTemplateLanguage.EN)
             val fallbackText = assertNotNull(fallback.text)
             assertTrue(fallback.usedFallback)
-            assertFalse(fallbackText.contains("📊 Current statistics."))
-            assertTrue(fallbackText.contains("📈 Total statistics."))
+            assertFalse(fallbackText.contains("📊 Current stop."))
+            assertTrue(fallbackText.contains("📈 Entire trip."))
             assertEquals("Custom trip summary", renderTelegramPayload(
                 summary, "Custom trip summary", TelegramTemplateLanguage.EN
             ).text)
@@ -556,8 +556,8 @@ class TelegramMidTripUpgradeReproductionTest {
         val parkedText = assertNotNull(
             renderTelegramPayload(parkedSummary, null, TelegramTemplateLanguage.UK).text
         )
-        assertFalse(parkedText.contains("📊 Поточна статистика."))
-        assertTrue(parkedText.contains("📈 Загальна статистика."))
+        assertFalse(parkedText.contains("📊 Поточна зупинка."))
+        assertTrue(parkedText.contains("📈 Вся поїздка."))
 
         val englishConfig = telegramConfig.copy(language = TelegramTemplateLanguage.EN)
         engine.onSuccessfulPoll(
@@ -581,8 +581,8 @@ class TelegramMidTripUpgradeReproductionTest {
         assertMetric(summary, "trip_distance_km", 2.0)
         assertMetric(summary, "total_distance_km", 8.0)
         val rendered = assertNotNull(renderTelegramPayload(summary, null, TelegramTemplateLanguage.EN).text)
-        assertTrue(rendered.contains("📊 Current statistics."))
-        assertTrue(rendered.contains("📈 Total statistics."))
+        assertTrue(rendered.contains("📊 Current stop."))
+        assertTrue(rendered.contains("📈 Entire trip."))
     }
 
     @Test

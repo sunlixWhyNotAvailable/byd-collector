@@ -274,7 +274,7 @@ class EnergySessionCoordinatorReplayTest {
                         val persisted = org.json.JSONObject(line)
                         assertEquals("current_and_total", persisted.getString("blocks"))
                         assertEquals(9_200L, persisted.getJSONObject("end_checkpoint").getLong("source_elapsed_ms"))
-                        assertFalse(line.contains("Поточна статистика"))
+                        assertFalse(line.contains("Поточна зупинка"))
                     }
                 } finally { context.deleteDatabase(telegramName) }
                 assertTrue(feed(15_200).events.none { it.type == TelegramEventType.TRIP_SUMMARY })

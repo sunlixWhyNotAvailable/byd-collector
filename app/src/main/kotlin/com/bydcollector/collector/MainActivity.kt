@@ -63,6 +63,7 @@ import com.bydcollector.collector.service.DatabaseMaintenanceService
 import com.bydcollector.collector.service.TripCompressionService
 import com.bydcollector.collector.system.CollectorAutoStart
 import com.bydcollector.collector.telegram.TelegramPayloadLimitState
+import com.bydcollector.collector.telegram.TelegramTemplateCatalog
 import com.bydcollector.collector.ui.DashboardState
 import com.bydcollector.collector.ui.DashboardLoadProfile
 import com.bydcollector.collector.ui.DashboardStateProvider
@@ -3200,6 +3201,7 @@ class MainActivity : ComponentActivity() {
         val messages = TelegramMessageType.entries.associateWith { type ->
             val eventKey = type.eventKey()
             val savedTemplate = settings.telegramTemplate(eventKey)
+                ?.takeUnless { TelegramTemplateCatalog.isKnownBuiltIn(eventKey, it) }
             TelegramMessageConfig(
                 enabled = settings.isTelegramEventEnabled(eventKey),
                 template = savedTemplate ?: localizedMessages.getValue(type).defaultTemplate,

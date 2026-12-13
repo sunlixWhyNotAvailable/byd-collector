@@ -36,6 +36,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -2513,6 +2515,74 @@ private fun TelegramConnectionCard(
 }
 
 @Composable
+private fun TelegramTemplateActions(
+    strings: UiStrings,
+    title: String,
+    changed: Boolean,
+    onReset: () -> Unit,
+    onPick: (() -> Unit)?,
+    locationStatus: String? = null,
+    onLocation: () -> Unit = {}
+) {
+    val p = LocalBydPalette.current
+    val labels = strings.telegram
+    val focus = LocalFocusManager.current
+    var confirming by remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier.fillMaxWidth().height(42.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (locationStatus == null) {
+            Text(labels.messageTemplate, color = p.muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+        }
+        ActionButton(
+            text = labels.resetTemplate,
+            onClick = {
+                focus.clearFocus()
+                confirming = true
+            },
+            modifier = Modifier.width(128.dp).height(38.dp),
+            enabled = changed,
+            icon = Icons.Outlined.Refresh
+        )
+        if (locationStatus != null) {
+            ActionButton(strings.sendLocation, onLocation, Modifier.weight(1f))
+            NumericInput(value = locationStatus, modifier = Modifier.width(132.dp),
+                emphasized = true, textAlign = TextAlign.Center)
+        } else {
+            Spacer(Modifier.weight(1f))
+        }
+        if (onPick != null) {
+            ActionButton("{}", onPick, Modifier.width(48.dp).height(38.dp))
+        }
+    }
+    if (confirming) {
+        val dismiss = { confirming = false }
+        Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            Box {
+                Column(
+                    modifier = Modifier.width(480.dp).background(p.panel, Rounded8)
+                        .border(1.dp, p.borderStrong, Rounded8).padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Text(labels.resetTemplateTitle, color = p.text, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+                    Text(labels.resetTemplateMessage.format(title), color = p.text, fontSize = 14.sp, lineHeight = 19.sp)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        ActionButton(labels.resetTemplate, {
+                            dismiss()
+                            onReset()
+                        }, Modifier.weight(1f), danger = true)
+                        ActionButton(strings.cancel, dismiss, Modifier.weight(1f))
+                    }
+                }
+                RuntimeDialogRecoveryShield("telegram-reset")
+            }
+        }
+    }
+}
+
+@Composable
 private fun TelegramMessageCard(
     strings: UiStrings,
     definition: TelegramMessageDefinition,
@@ -2524,23 +2594,15 @@ private fun TelegramMessageCard(
     val localized = strings.telegram.messages.getValue(definition.type)
     val messageConfig = config.messages[definition.type]
         ?: TelegramMessageConfig(template = localized.defaultTemplate)
-    var template by remember(definition.type) {
-        mutableStateOf(
-            TextFieldValue(
-                text = messageConfig.template,
-                selection = TextRange(messageConfig.template.length)
-            )
-        )
-    }
+    val isTrip = definition.type == TelegramMessageType.TRIP_SUMMARY
+    fun editorValue(text: String) = TextFieldValue(text, TextRange(if (isTrip) 0 else text.length))
+    var template by remember(definition.type) { mutableStateOf(editorValue(messageConfig.template)) }
     var showVariablePicker by remember(definition.type) { mutableStateOf(false) }
     var showLocationSettings by remember(definition.type) { mutableStateOf(false) }
 
     LaunchedEffect(messageConfig.template) {
         if (template.text != messageConfig.template) {
-            template = TextFieldValue(
-                text = messageConfig.template,
-                selection = TextRange(messageConfig.template.length)
-            )
+            template = editorValue(messageConfig.template)
         }
     }
 
@@ -2589,39 +2651,22 @@ private fun TelegramMessageCard(
         } else {
             Spacer(Modifier.height(42.dp))
         }
-        Row(
-            modifier = Modifier.fillMaxWidth().height(42.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            if (definition.type == TelegramMessageType.TRIP_SUMMARY) {
-                ActionButton(
-                    text = strings.sendLocation,
-                    onClick = { showLocationSettings = true },
-                    modifier = Modifier.weight(1f)
-                )
-                NumericInput(
-                    value = if (!config.sendLocation) strings.telegram.locationStatusNo
-                    else String.format(strings.telegram.locationStatusYes, Integer.bitCount(config.navigatorMask and TelegramNavigatorMask.ALL)),
-                    modifier = Modifier.width(132.dp),
-                    emphasized = true,
-                    textAlign = TextAlign.Center
-                )
-            } else {
-                Text(
-                    strings.telegram.messageTemplate,
-                    color = LocalBydPalette.current.muted,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            ActionButton(
-                text = "{}",
-                onClick = { showVariablePicker = true },
-                modifier = Modifier.width(48.dp)
-            )
-        }
+        TelegramTemplateActions(
+            strings = strings,
+            title = localized.title,
+            changed = template.text != localized.defaultTemplate,
+            onReset = {
+                template = editorValue(localized.defaultTemplate)
+                updateMessage(messageConfig.copy(template = localized.defaultTemplate, usesDefaultTemplate = true))
+            },
+            onPick = { showVariablePicker = true },
+            locationStatus = when {
+                !isTrip -> null
+                !config.sendLocation -> strings.telegram.locationStatusNo
+                else -> strings.telegram.locationStatusYes.format(Integer.bitCount(config.navigatorMask and TelegramNavigatorMask.ALL))
+            },
+            onLocation = { showLocationSettings = true }
+        )
         TextValueInput(
             label = "",
             value = template,
@@ -4402,7 +4447,7 @@ private fun TelegramCommandCard(strings: UiStrings, language: UiLanguage, comman
     val spec = TelegramCommands.spec(command, lang)
     val default = if (command == TelegramCommand.HELP) config.commands.filterValues { it.enabled }.entries.joinToString("\n") {
         "/${it.value.name} — ${it.key.title(lang)}"
-    } else spec.defaultTemplate
+    }.ifBlank { if (uk) "Команди вимкнено" else "Commands disabled" } else spec.defaultTemplate
     val shown = TelegramCommands.templateOverride(command, saved.template) ?: default
     var name by rememberSaveable(command.name) { mutableStateOf("/" + saved.name) }
     var template by rememberSaveable(command.name, stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(shown)) }
@@ -4426,11 +4471,17 @@ private fun TelegramCommandCard(strings: UiStrings, language: UiLanguage, comman
         }, Modifier.fillMaxWidth())
         if (!validName) Text(if (uk) "1–32: a–z, 0–9, _. Назва має бути унікальною." else "1–32: a–z, 0–9, _. Names must be unique.",
             color = LocalBydPalette.current.red, fontSize = 12.sp)
-        Row(Modifier.fillMaxWidth().height(42.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(strings.telegram.messageTemplate, color = LocalBydPalette.current.muted, fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-            if (spec.allowedVariables.isNotEmpty()) ActionButton("{}", { picker = true }, modifier = Modifier.width(48.dp))
-        }
+        TelegramTemplateActions(
+            strings = strings,
+            title = command.title(lang),
+            changed = template.text != default,
+            onReset = {
+                template = TextFieldValue(default)
+                previousShown = default
+                update(saved.copy(template = null))
+            },
+            onPick = if (spec.allowedVariables.isEmpty()) null else ({ picker = true })
+        )
         TextValueInput("", template, { next ->
             template = next
             if (TelegramTemplateRenderer.validate(next.text, spec.allowedVariables).isEmpty()) update(saved.copy(template = next.text.takeUnless { it == default }))

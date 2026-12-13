@@ -124,6 +124,7 @@ object TelegramCommands {
             TelegramCommand.CHARGING -> if (uk)
                 "{charging_summary}\n🔗 Кабель: {cable_status}\n🔋 SOC: {soc}%\n\n{charge_step_summary}\n{charge_session_summary}\n{charge_forecast}\n🕒 Дані станом на: {last_data_time}"
                 else "{charging_summary}\n🔗 Cable: {cable_status}\n🔋 SOC: {soc}%\n\n{charge_step_summary}\n{charge_session_summary}\n{charge_forecast}\n🕒 Data as of: {last_data_time}"
+            TelegramCommand.TRIP -> tripCommandTemplate(TelegramBuiltInTemplates.defaultTemplate(TelegramEventType.TRIP_SUMMARY, language))
             else -> previous.defaultTemplate
         }
         // Previous variables remain valid in exact custom templates.
@@ -139,6 +140,8 @@ object TelegramCommands {
         }
     }
 
+    private fun tripCommandTemplate(summary: String) = "🚗 {trip_status}\n" + summary.substringAfter('\n')
+
     private fun previousSpec(command: TelegramCommand, language: TelegramTemplateLanguage): TelegramTemplateSpec {
         val uk = language == TelegramTemplateLanguage.UK
         val text = when (command) {
@@ -146,8 +149,9 @@ object TelegramCommands {
             TelegramCommand.BATTERY -> if (uk) "🔋 SOC: {soc}% / SOH: {soh}%\n⚡ ВВБ: {battery_voltage_v} В / {battery_current_a} А\n🌡️ Температура: {battery_temp_min_c}–{battery_temp_max_c} °C\n🔬 Комірки: {cell_voltage_min_v}–{cell_voltage_max_v} В\n↔️ Дельта: {cell_voltage_delta_v} В\n🔌 АКБ 12 В: {battery_12v} В\n🕒 Дані станом на: {last_data_time}" else "🔋 SOC: {soc}% / SOH: {soh}%\n⚡ HV battery: {battery_voltage_v} V / {battery_current_a} A\n🌡️ Temperature: {battery_temp_min_c}–{battery_temp_max_c} °C\n🔬 Cells: {cell_voltage_min_v}–{cell_voltage_max_v} V\n↔️ Delta: {cell_voltage_delta_v} V\n🔌 12 V battery: {battery_12v} V\n🕒 Data as of: {last_data_time}"
             TelegramCommand.CHARGING -> (if (uk) "🔌 Заряджання: {charging_status}; кабель: {cable_status}\n" else "🔌 Charging: {charging_status}; cable: {cable_status}\n") +
                 TelegramTemplateCatalog.defaultTemplate(TelegramEventType.CHARGING_PROGRESS, language).replace("{time}", "{last_data_time}")
-            TelegramCommand.TRIP -> (if (uk) "🚗 {trip_status}\n" else "🚗 {trip_status}\n") +
-                TelegramTemplateCatalog.defaultTemplate(TelegramEventType.TRIP_SUMMARY, language).substringAfter('\n')
+            TelegramCommand.TRIP -> tripCommandTemplate(
+                if (uk) TelegramBuiltInTemplates.PREVIOUS_TRIP_SUMMARY_UK else TelegramBuiltInTemplates.PREVIOUS_TRIP_SUMMARY_EN
+            )
             TelegramCommand.LOCATION -> if (uk) "📍 Останнє відоме місцезнаходження\n{location_links}\n🕒 Координати станом на: {last_location_time}" else "📍 Last known location\n{location_links}\n🕒 Coordinates as of: {last_location_time}"
             TelegramCommand.COLLECTOR -> if (uk) "📱 Collector: {app_version}\n📊 Основний збір: {main_status}\n📋 Вторинний збір: {secondary_status}\n📡 MQTT: {mqtt_status}\n📤 InfluxDB: {influx_status}\n✉️ Черга Telegram: {telegram_queue}\n🕒 Час: {time}" else "📱 Collector: {app_version}\n📊 Main collection: {main_status}\n📋 Secondary collection: {secondary_status}\n📡 MQTT: {mqtt_status}\n📤 InfluxDB: {influx_status}\n✉️ Telegram queue: {telegram_queue}\n🕒 Time: {time}"
             TelegramCommand.HELP -> ""

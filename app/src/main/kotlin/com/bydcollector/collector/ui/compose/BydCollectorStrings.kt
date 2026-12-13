@@ -55,6 +55,9 @@ data class TelegramStrings(
     val storageError: String,
     val failed: String,
     val messageTemplate: String,
+    val resetTemplate: String,
+    val resetTemplateTitle: String,
+    val resetTemplateMessage: String,
     val messagePlaceholder: String,
     val insertVariable: String,
     val clearBotToken: String,
@@ -423,6 +426,9 @@ private val telegramUk = TelegramStrings(
     storageError = "помилка сховища",
     failed = "помилка зв'язку",
     messageTemplate = "Шаблон повідомлення",
+    resetTemplate = "Скинути",
+    resetTemplateTitle = "Скинути шаблон?",
+    resetTemplateMessage = "Базовий текст замінить ваші зміни в шаблоні «%s». Решта налаштувань збережеться.",
     messagePlaceholder = "Текст повідомлення",
     insertVariable = "Вставити змінну",
     clearBotToken = "Очистити Bot token",
@@ -528,8 +534,8 @@ private val telegramUk = TelegramStrings(
         "total_net_kwh_per_100km" to "Витрата за балансом сесії, кВт·год/100 км",
         "total_avg_kwh_per_100km" to "Середня загальна витрата, кВт·год/100 км",
         "total_duration" to "Загальна тривалість поїздок",
-        "total_start_time" to "Початок першої поїздки сесії, HH:mm",
-        "total_end_time" to "Завершення останньої поїздки сесії, HH:mm"
+        "total_start_time" to "Початок усієї поїздки, HH:mm",
+        "total_end_time" to "Кінець усієї поїздки, HH:mm"
     )
 )
 
@@ -546,6 +552,9 @@ private val telegramEn = TelegramStrings(
     storageError = "storage error",
     failed = "connection failed",
     messageTemplate = "Message template",
+    resetTemplate = "Reset",
+    resetTemplateTitle = "Reset template?",
+    resetTemplateMessage = "The default text will replace your edits to “%s”. All other settings will stay the same.",
     messagePlaceholder = "Message text",
     insertVariable = "Insert variable",
     clearBotToken = "Clear Bot token",
@@ -651,8 +660,8 @@ private val telegramEn = TelegramStrings(
         "total_net_kwh_per_100km" to "Power-session net consumption, kWh/100 km",
         "total_avg_kwh_per_100km" to "Average total consumption, kWh/100 km",
         "total_duration" to "Total trip duration",
-        "total_start_time" to "First trip start in this session, HH:mm",
-        "total_end_time" to "Last trip end in this session, HH:mm"
+        "total_start_time" to "Full trip start time, HH:mm",
+        "total_end_time" to "Full trip end time, HH:mm"
     )
 )
 
