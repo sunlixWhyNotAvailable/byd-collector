@@ -25,8 +25,9 @@ try {
     $original=Join-Path $module 'tsnet/tsnet.go'
     if((Get-FileHash -LiteralPath $original -Algorithm SHA256).Hash -ne '56CE84F1361F7A0BE6330840B399944D72531F40181A61BC3D646F787E7F7002') { throw 'Upstream tsnet differs from reviewed v1.96.4.' }
     $patched=Join-Path $BuildRoot 'tailscale-source'
-    $stamp=Join-Path $patched '.collector-patch-v1'
-    if(!(Test-Path -LiteralPath $stamp)) {
+    $stamp=Join-Path $patched '.collector-patch-v2'
+    $patchId=(Get-FileHash -LiteralPath "$PSScriptRoot/patch-egress.ps1").Hash
+    if(!(Test-Path -LiteralPath $stamp) -or [IO.File]::ReadAllText($stamp) -ne $patchId) {
         New-Item -ItemType Directory -Force -Path $patched | Out-Null
         Get-ChildItem -LiteralPath $module -Force | Copy-Item -Destination $patched -Recurse -Force
         Get-ChildItem -LiteralPath $patched -File -Recurse | ForEach-Object {$_.IsReadOnly=$false}
@@ -41,7 +42,8 @@ try {
         if(!$source.Contains($anchor)){throw 'Network monitor patch anchor missing.'}
         $source=$source.Replace($anchor,"// NetworkChanged forwards Android connectivity changes without changing routing.`nfunc (s *Server) NetworkChanged() {`n`tif s.netMon != nil { s.netMon.InjectEvent() }`n}`n`n"+$anchor)
         [IO.File]::WriteAllText((Join-Path $patched 'tsnet/tsnet.go'),$source,[Text.UTF8Encoding]::new($false))
-        [IO.File]::WriteAllText($stamp,'private logging + explicit network notification v1')
+        & "$PSScriptRoot/patch-egress.ps1" -PatchedTailscale $patched
+        [IO.File]::WriteAllText($stamp,$patchId)
     }
     $mod=Join-Path $BuildRoot 'build.mod'
     Copy-Item -LiteralPath 'go.mod' -Destination $mod -Force
@@ -59,7 +61,7 @@ try {
     New-Item -ItemType Directory -Force -Path $notices | Out-Null
     $licenseText=[Text.StringBuilder]::new()
     [void]$licenseText.AppendLine('Collector embedded Tailscale dependency notices')
-    [void]$licenseText.AppendLine('Tailscale patches: disable automatic log upload; forward Android network changes.')
+    [void]$licenseText.AppendLine('Tailscale patches: disable automatic log upload; forward Android network changes; prepare physical APN3 destinations and DNS.')
     $goRoot=(& $go env GOROOT).Trim()
     [void]$licenseText.AppendLine([IO.File]::ReadAllText((Join-Path $goRoot 'LICENSE')))
     $modules=& $go list "-modfile=$mod" -m -f '{{.Path}}|{{.Version}}|{{.Dir}}' all

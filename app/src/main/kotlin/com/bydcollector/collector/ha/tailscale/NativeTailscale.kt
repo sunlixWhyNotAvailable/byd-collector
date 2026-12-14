@@ -35,6 +35,17 @@ internal object NativeTailscale {
         context = owner.applicationContext
         if (!loaded) { System.loadLibrary("collector_tailscale"); loaded = true }
     }
+    @Volatile var physicalSource: () -> String = { "" }
+    @Volatile var preparePhysical: (String) -> Unit = {}
+    @JvmStatic fun apnSource(): String = physicalSource()
+    @JvmStatic fun apnRoute(address: String): String = try {
+        preparePhysical(address)
+        ""
+    } catch (error: Exception) {
+        val detail = error.diagnosticDetail("physical_route")
+        android.util.Log.e("CollectorTailscale", detail)
+        detail
+    }
     @JvmStatic external fun call(operation: String, request: String): String
     // Android permits this API while denying Go's netlink interface enumeration.
     @JvmStatic fun interfaces(): String = try {
@@ -56,9 +67,19 @@ internal object NativeTailscale {
                 .put("mtu", network.mtu).put("flags", flags).put("addresses", addresses))
         }
         val manager = context.getSystemService(ConnectivityManager::class.java)
-        val route = manager.activeNetwork?.let(manager::getLinkProperties)?.interfaceName.orEmpty()
+        val route = interfacesForRoute(manager, entries)
         JSONObject().put("interfaces", entries).put("defaultInterface", route).toString()
     } catch (error: Throwable) { JSONObject().put("error", error.diagnosticDetail()).toString() }
+    private fun interfacesForRoute(manager: ConnectivityManager, entries: JSONArray): String {
+        val source = apnSource()
+        if (source.isEmpty()) return manager.activeNetwork?.let(manager::getLinkProperties)?.interfaceName.orEmpty()
+        for (i in 0 until entries.length()) {
+            val item = entries.getJSONObject(i)
+            val ips = item.getJSONArray("addresses")
+            if ((0 until ips.length()).any { ips.getString(it).substringBefore('/') == source }) return item.getString("name")
+        }
+        return ""
+    }
     @JvmStatic fun onEvent(json: String) {
         try { listener?.invoke(TailscaleNativeStatus.parse(JSONObject(json))) }
         catch (error: Throwable) { android.util.Log.e("CollectorTailscale", "Native event delivery failed", error) }
@@ -67,7 +88,12 @@ internal object NativeTailscale {
 
 /** Calls are owned/serialized by HaTailscaleRuntime; callbacks never execute UI work. */
 internal class TailscaleNativeSession(private val context: Context, val id: String = UUID.randomUUID().toString()) : Closeable {
+    private val physical = com.bydcollector.collector.apn3.Apn3Lease("ha")
+    fun matchesNetwork() = physical.network.token == com.bydcollector.collector.apn3.Apn3Client.current().token
+
     fun start(): TailscaleNativeStatus {
+        NativeTailscale.physicalSource = { physical.network.source }
+        NativeTailscale.preparePhysical = physical::prepare
         NativeTailscale.load(context)
         val key = TailscaleStateKey.readOrCreate(context)
         val prefs = context.getSharedPreferences("ha_tailscale_identity", Context.MODE_PRIVATE)
@@ -96,7 +122,10 @@ internal class TailscaleNativeSession(private val context: Context, val id: Stri
             startingGeneration = id.takeIf { result.optString("code") == "tailnet_starting" })
         return result
     }
-    override fun close() { request("close") }
+    override fun close() {
+        // Go tears down the owner before it reports individual socket close failures.
+        try { request("close") } finally { physical.close() }
+    }
 }
 
 internal class TailscaleBridgeLease(val port: Int, val token: String, private val release: (String) -> Unit) : Closeable {

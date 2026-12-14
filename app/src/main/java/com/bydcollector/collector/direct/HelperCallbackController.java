@@ -1162,6 +1162,7 @@ final class HelperCallbackController implements AutoCloseable {
     }
 
     private void publishPowerSignal(int power, long elapsed) {
+        com.bydcollector.collector.apn3.Apn3Manager.powerChanged(power);
         try {
             com.bydcollector.collector.keepalive.VehiclePowerSignal.publish(bootId, generation, power, elapsed);
         } catch (Exception error) {

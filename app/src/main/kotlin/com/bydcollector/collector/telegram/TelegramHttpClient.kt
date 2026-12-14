@@ -80,22 +80,28 @@ class TelegramHttpClient(
     private fun request(request: TelegramSendMessage, body: ByteArray): TelegramSendResult {
         var connection: HttpURLConnection? = null
         return try {
-            val activeConnection = connectionFactory(URL("https://api.telegram.org/bot${request.botToken}/sendMessage"))
-            connection = activeConnection
-            activeConnection.apply {
-                requestMethod = "POST"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                useCaches = false
-                doOutput = true
-                setFixedLengthStreamingMode(body.size)
-                setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-                setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "BYDCollector")
+            val url = URL("https://api.telegram.org/bot${request.botToken}/sendMessage")
+            val apn = com.bydcollector.collector.apn3.Apn3Telegram.open()
+            val (responseStatus, response) = if (apn != null) {
+                apn.post(url, body, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS, TELEGRAM_RESPONSE_MAX_CHARS)
+            } else {
+                val activeConnection = connectionFactory(url)
+                connection = activeConnection
+                activeConnection.apply {
+                    requestMethod = "POST"
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = READ_TIMEOUT_MS
+                    useCaches = false
+                    doOutput = true
+                    setFixedLengthStreamingMode(body.size)
+                    setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("User-Agent", "BYDCollector")
+                }
+                activeConnection.outputStream.use { it.write(body) }
+                val responseStatus = activeConnection.responseCode
+                responseStatus to responseBody(activeConnection, responseStatus)
             }
-            activeConnection.outputStream.use { it.write(body) }
-            val responseStatus = activeConnection.responseCode
-            val response = responseBody(activeConnection, responseStatus)
             if (response.truncated) {
                 if (responseStatus in 200..299 && TRUNCATED_SUCCESS_PREFIX.containsMatchIn(response.text)) {
                     TelegramSendResult.Success()

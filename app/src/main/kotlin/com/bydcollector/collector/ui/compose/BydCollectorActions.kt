@@ -300,6 +300,7 @@ interface BydCollectorActions {
     fun onInfluxDraftChanged(draft: InfluxDraft)
 
     fun onToggleConnectivityRecovery(enabled: Boolean)
+    fun onCellularRecovery(mode: Int)
     fun onToggleScreenOffAfterRecovery(enabled: Boolean)
     fun onToggleKeepBluetooth(enabled: Boolean)
     fun onToggleKeepCollector(enabled: Boolean)

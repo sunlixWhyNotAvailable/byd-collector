@@ -3009,37 +3009,67 @@ private fun ExtraTab(
                 Column(Modifier.fillMaxWidth().onGloballyPositioned { leftBodyHeight = it.size.height }) {
                     SwitchRow(
                         strings.restoreConnectivity,
-                        state?.keepWifiEnabled == true && state?.keepMobileDataEnabled == true,
+                        state?.keepWifiEnabled == true,
                         actions::onToggleConnectivityRecovery,
                         divider = false,
                         enabled = !actionUiState.isPending("connectivityRecovery")
                     )
                     Text(strings.restoreConnectivityDescription, color = LocalBydPalette.current.muted,
                         fontSize = 12.sp, lineHeight = 16.sp, modifier = Modifier.padding(bottom = 6.dp))
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(LocalBydPalette.current.border))
+                    val uk = language == UiLanguage.UK
+                    val mode = when {
+                        state?.keepApn3Enabled == true -> 2
+                        state?.keepMobileDataEnabled == true -> 1
+                        else -> 0
+                    }
+                    Row(Modifier.fillMaxWidth().heightIn(min = 42.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (uk) "Відновлювати стільниковий зв’язок" else "Restore cellular connection",
+                            color = LocalBydPalette.current.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                            maxLines = 2, modifier = Modifier.weight(1f).padding(end = 8.dp))
+                        CellularModeControl(if (uk) "Вимкнено" else "Off", mode, actions::onCellularRecovery)
+                    }
+                    Text(
+                        if (uk) {
+                            "APN2 пробуджує планшет і може збільшити споживання енергії.\n" +
+                                "APN3 передає дані без пробудження планшета. Підтримка залежить від прошивки авто."
+                        } else {
+                            "APN2 wakes the tablet and may increase power consumption.\n" +
+                                "APN3 transfers data without waking the tablet. Support depends on the vehicle firmware."
+                        }, color = LocalBydPalette.current.muted, fontSize = 12.sp, lineHeight = 16.sp
+                    )
                     val discovery = state?.wakeDiscoveryStatus.orEmpty()
                     Text(
-                        when (discovery) {
-                            "pending" -> strings.wakeDiscoveryPending
-                            "found" -> strings.wakeDiscoveryFound
-                            "failed" -> strings.wakeDiscoveryFailed
-                            else -> ""
+                        when (mode) {
+                            2 -> when (discovery) {
+                                "apn3_found" -> if (uk) "Інтерфейс APN3 виявлено" else "APN3 interface detected"
+                                "apn3_failed" -> if (uk) "APN3 недоступний" else "APN3 unavailable"
+                                "apn3_waiting" -> if (uk) "Очікування умов для APN3" else "Waiting for APN3 conditions"
+                                else -> if (uk) "Перевірка APN3…" else "Checking APN3…"
+                            }
+                            1 -> when (discovery) {
+                                "found" -> strings.wakeDiscoveryFound
+                                "failed" -> strings.wakeDiscoveryFailed
+                                else -> strings.wakeDiscoveryPending
+                            }
+                            else -> if (uk) "Відновлення вимкнено" else "Cellular recovery is off"
                         },
                         color = when (discovery) {
-                            "found" -> LocalBydPalette.current.green
-                            "failed" -> LocalBydPalette.current.red
+                            "found", "apn3_found" -> LocalBydPalette.current.green
+                            "failed", "apn3_failed" -> LocalBydPalette.current.red
                             else -> LocalBydPalette.current.muted
                         },
-                        fontSize = 12.sp, lineHeight = 16.sp, minLines = 2,
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
+                        fontSize = 12.sp, lineHeight = 16.sp,
+                        modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 6.dp)
                     )
                     Box(Modifier.fillMaxWidth().height(1.dp).background(LocalBydPalette.current.border))
-                    val screenOffEnabled = state?.keepWifiEnabled == true && state.keepMobileDataEnabled
+                    val screenOffEnabled = mode == 1
                     Box(Modifier.alpha(if (screenOffEnabled) 1f else 0.62f)) {
                         SwitchRow(
                             strings.screenOffAfterRecovery,
                             state?.screenOffAfterRecoveryEnabled ?: true,
                             { enabled ->
-                                if (!actionUiState.isPending("connectivityRecovery") &&
+                                if (!actionUiState.isPending("cellularRecovery") &&
                                     !actionUiState.isPending("screenOffAfterRecovery")) {
                                     actions.onToggleScreenOffAfterRecovery(enabled)
                                 }

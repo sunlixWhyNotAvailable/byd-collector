@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"com.bydcollector/ha-tailscale/egress"
 	"tailscale.com/envknob"
 	"tailscale.com/ipn"
 	"tailscale.com/tsnet"
@@ -123,6 +124,7 @@ func command(operation, raw string) (output string) {
 			}
 			return marshalResult(current.status())
 		}
+		egress.Reset()
 		key, err := base64.StdEncoding.DecodeString(input.Key)
 		if err != nil {
 			return failed(errors.New("invalid state key encoding"))
@@ -183,6 +185,7 @@ func command(operation, raw string) (output string) {
 	case "status":
 		return marshalResult(r.status())
 	case "network":
+		egress.Reset()
 		r.server.NetworkChanged()
 		return marshalResult(r.status())
 	case "lease":

@@ -1089,7 +1089,15 @@ class MainActivity : ComponentActivity() {
 
         override fun onToggleConnectivityRecovery(enabled: Boolean) {
             val source = settings
-            updateKeepAliveSetting("connectivityRecovery", enabled) { source.setConnectivityRecoveryEnabled(it) }
+            updateKeepAliveSetting("connectivityRecovery", enabled) { source.setWifiRecoveryEnabled(it) }
+        }
+
+        override fun onCellularRecovery(mode: Int) {
+            val source = settings
+            submitUiOwnerAction("cellularRecovery", allowDuplicate = true, work = {
+                source.setCellularRecoveryMode(mode)
+                CollectorServiceController.reconcileKeepAlive(applicationContext)
+            }, onSuccess = { refresh() })
         }
 
         override fun onToggleKeepBluetooth(enabled: Boolean) {

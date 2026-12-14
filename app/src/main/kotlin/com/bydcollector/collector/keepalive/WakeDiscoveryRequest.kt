@@ -7,8 +7,7 @@ import com.bydcollector.collector.service.CollectorSettings
 object WakeDiscoveryRequest {
     const val KEY = "wakeDiscoveryRequest"
     fun stage(prefs: SharedPreferences, editor: SharedPreferences.Editor, enabled: Boolean) {
-        val wasEnabled = prefs.getBoolean(CollectorSettings.KEY_KEEP_WIFI, false) ||
-            prefs.getBoolean(CollectorSettings.KEY_KEEP_MOBILE_DATA, false)
+        val wasEnabled = CollectorSettings.cellularMode(prefs) == CollectorSettings.CELLULAR_APN2
         if (enabled && !wasEnabled) editor.putLong(KEY, Math.addExact(prefs.getLong(KEY, 0L), 1L))
     }
 }

@@ -143,6 +143,10 @@ class PahoMqttClientFacade(
                     MqttFailureKind.TRANSPORT
                 )
             }
+            if (bridgeLease == null && com.bydcollector.collector.apn3.Apn3Client.current().token.isNotEmpty()) {
+                return@runMqttAction MqttActionResult.fail("mqtt_error",
+                    "Direct MQTT requires an ordinary network", MqttFailureKind.TRANSPORT)
+            }
             mqttClient.publish(message.topic, mqttMessage(message))
             MqttActionResult.ok()
         }

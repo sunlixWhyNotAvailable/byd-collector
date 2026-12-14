@@ -81,6 +81,7 @@ data class DashboardState(
     val debugLastSessionId: Long?,
     val keepWifiEnabled: Boolean,
     val keepMobileDataEnabled: Boolean,
+    val keepApn3Enabled: Boolean = false,
     val screenOffAfterRecoveryEnabled: Boolean = true,
     val wakeDiscoveryStatus: String = "",
     val keepBluetoothEnabled: Boolean,

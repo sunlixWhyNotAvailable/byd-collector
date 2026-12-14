@@ -421,6 +421,7 @@ class CollectorService : Service() {
         override fun onReceive(context: Context?, intent: Intent?) {
             kpiInteractive = (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
             kpiVisibilityListener()
+            if (intent?.action == Intent.ACTION_SCREEN_ON) com.bydcollector.collector.apn3.Apn3Client.wake()
         }
     }
     private val mqttRetryTask = object : Runnable {
@@ -833,6 +834,7 @@ class CollectorService : Service() {
         if (settings.hasActiveAccessWork()) {
             requestAccessSelfCheck("runtime_supervisor_start")
         }
+        if (!startupShutdownSuppressed) reconcileApn3()
         if (!startupShutdownSuppressed) openRuntimeStore("kpi_start") { startKpiWorker() }
     }
 
@@ -1001,6 +1003,7 @@ class CollectorService : Service() {
     override fun onDestroy() {
         requireRuntimeOwner()
         serviceDestroyed.set(true)
+        com.bydcollector.collector.apn3.Apn3Client.detach(this)
         mqttTransfer.advance()
         influxTransfer.advance()
         if (::businessWorker.isInitialized && monitoredBusinessWorker === businessWorker) monitoredBusinessWorker = null
@@ -2250,6 +2253,7 @@ class CollectorService : Service() {
         forceKeepAliveStatusCheck: Boolean = false,
         resetCollectionToAutoStartDemand: Boolean = false
     ) {
+        reconcileApn3()
         val demand = settings.runtimeDemand()
         // AutoStart plus same-boot work explicitly retained when the task was removed.
         if (resetCollectionToAutoStartDemand) {
@@ -2439,7 +2443,15 @@ class CollectorService : Service() {
         }
     }
 
+    private fun reconcileApn3() {
+        com.bydcollector.collector.apn3.Apn3Client.configure(this, applicationContext,
+            settings.isApn3Enabled() && !settings.isUserShutdownRequested()) {
+            postTelegramNetworkRecoveryHint(telegramWorkGeneration.get(), telegramNetworkRecoveryRevision.incrementAndGet())
+        }
+    }
+
     private fun reconcileKeepAliveOnly(forceKeepAliveStatusCheck: Boolean = false) {
+        reconcileApn3()
         try {
             val keepAliveConfig = settings.keepAliveConfig()
             val keepAliveEnabled = keepAliveConfig.anyEnabled
@@ -3185,6 +3197,7 @@ class CollectorService : Service() {
     }
 
     private fun stopRuntimeForUserShutdown() {
+        com.bydcollector.collector.apn3.Apn3Client.detach(this)
         HaTailscaleRuntime.current()?.shutdown()
         (applicationContext as BydCollectorApplication).stopDashboardMetrics()
         com.bydcollector.collector.runtime.RuntimeJobsService.cancelForShutdown(this)
@@ -4383,6 +4396,7 @@ class CollectorService : Service() {
                     if (!helperWasReady.get()) {
                         val launchFailure = launcher.ensureHelperReady()
                         if (launchFailure != null) error("${launchFailure.category}: ${launchFailure.message}")
+                        com.bydcollector.collector.apn3.Apn3Client.wake()
                         helperWasReady.set(true)
                         callbackWorker?.requestReconnect()
                     }

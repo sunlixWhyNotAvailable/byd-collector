@@ -8,14 +8,15 @@ extern void collector_free(char *);
 static JavaVM *vm;
 static jclass bridge;
 static jmethodID event;
-static jmethodID interfaces;
+static jmethodID interfaces, apn3_route, apn3_state;
 static pthread_mutex_t init_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *value, void *reserved) {
     (void)reserved; vm=value; return JNI_VERSION_1_6;
 }
 
-char *collector_interfaces(void) {
+static char *bridge_string(jmethodID method, const char *arg) {
+    if (vm==NULL || bridge==NULL || method==NULL) return NULL;
     JNIEnv *env=NULL;
     int attached=0;
     jint status=(*vm)->GetEnv(vm,(void **)&env,JNI_VERSION_1_6);
@@ -24,7 +25,10 @@ char *collector_interfaces(void) {
         attached=1;
     } else if(status!=JNI_OK) return NULL;
     char *output=NULL;
-    jstring json=(jstring)(*env)->CallStaticObjectMethod(env,bridge,interfaces);
+    jstring text=arg ? (*env)->NewStringUTF(env,arg) : NULL;
+    jstring json=arg ? (text ? (jstring)(*env)->CallStaticObjectMethod(env,bridge,method,text) : NULL)
+                     : (jstring)(*env)->CallStaticObjectMethod(env,bridge,method);
+    if(text) (*env)->DeleteLocalRef(env,text);
     if(json!=NULL && !(*env)->ExceptionCheck(env)) {
         const char *value=(*env)->GetStringUTFChars(env,json,NULL);
         if(value!=NULL) { output=strdup(value);(*env)->ReleaseStringUTFChars(env,json,value); }
@@ -34,6 +38,10 @@ char *collector_interfaces(void) {
     if(attached) (*vm)->DetachCurrentThread(vm);
     return output;
 }
+
+char *collector_interfaces(void) { return bridge_string(interfaces,NULL); }
+char *collector_apn3_state(void) { return bridge_string(apn3_state,NULL); }
+char *collector_apn3_route(const char *host) { return bridge_string(apn3_route,host); }
 
 void collector_event(const char *value) {
     JNIEnv *env=NULL;
@@ -59,7 +67,9 @@ JNIEXPORT jstring JNICALL Java_com_bydcollector_collector_ha_tailscale_NativeTai
     if(bridge==NULL) {
         jmethodID method=(*env)->GetStaticMethodID(env,clazz,"onEvent","(Ljava/lang/String;)V");
         jmethodID getter=method==NULL ? NULL : (*env)->GetStaticMethodID(env,clazz,"interfaces","()Ljava/lang/String;");
-        if(method!=NULL && getter!=NULL) { bridge=(*env)->NewGlobalRef(env,clazz);event=method;interfaces=getter; }
+        apn3_state=getter==NULL ? NULL : (*env)->GetStaticMethodID(env,clazz,"apnSource","()Ljava/lang/String;");
+        apn3_route=apn3_state==NULL ? NULL : (*env)->GetStaticMethodID(env,clazz,"apnRoute","(Ljava/lang/String;)Ljava/lang/String;");
+        if(apn3_route!=NULL) { bridge=(*env)->NewGlobalRef(env,clazz);event=method;interfaces=getter; }
     }
     pthread_mutex_unlock(&init_mutex);
     if(bridge==NULL || (*env)->ExceptionCheck(env)) return NULL;

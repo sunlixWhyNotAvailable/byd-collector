@@ -1396,10 +1396,10 @@ class CollectorSettings(
 
     fun keepAliveConfig(): KeepAliveConfig {
         //groups radio/service recovery toggles for foreground-service reconciliation
-        val recoverConnectivity = isKeepWifiEnabled() || isKeepMobileDataEnabled()
         return KeepAliveConfig(
-            keepWifi = recoverConnectivity,
-            keepMobileData = recoverConnectivity,
+            keepWifi = isKeepWifiEnabled(),
+            keepMobileData = isKeepMobileDataEnabled(),
+            keepApn3 = isApn3Enabled(),
             keepBluetooth = isKeepBluetoothEnabled(),
             recoverCollectorService = isRecoverCollectorServiceEnabled(),
             keepUsb = isKeepUsbEnabled(),
@@ -1408,9 +1408,11 @@ class CollectorSettings(
         )
     }
 
-    fun isKeepWifiEnabled(): Boolean = prefs.getBoolean(KEY_KEEP_WIFI, false)
+    fun isApn3Enabled(): Boolean = cellularMode(prefs) == CELLULAR_APN3
 
-    fun isKeepMobileDataEnabled(): Boolean = prefs.getBoolean(KEY_KEEP_MOBILE_DATA, false)
+    fun isKeepWifiEnabled(): Boolean = wifiEnabled(prefs)
+
+    fun isKeepMobileDataEnabled(): Boolean = cellularMode(prefs) == CELLULAR_APN2
 
     fun isScreenOffAfterRecoveryEnabled(): Boolean = prefs.getBoolean(KEY_SCREEN_OFF_AFTER_RECOVERY, true)
 
@@ -1421,27 +1423,33 @@ class CollectorSettings(
         recordEvent("screen_off_after_recovery_changed", "Screen-off after recovery enabled=$enabled")
     }
 
-    fun wakeDiscoveryStatus(): String = com.bydcollector.collector.keepalive.WakeDiscoveryStatus.cached(
-        prefs, isKeepWifiEnabled() || isKeepMobileDataEnabled())
+    fun wakeDiscoveryStatus(): String = if (isApn3Enabled()) {
+        "apn3_" + com.bydcollector.collector.apn3.Apn3Client.status
+    } else com.bydcollector.collector.keepalive.WakeDiscoveryStatus.cached(prefs, isKeepMobileDataEnabled())
 
     fun hasPendingWifiPolicy(): Boolean = !isUserShutdownRequested() &&
-        com.bydcollector.collector.keepalive.WifiPolicyState(prefs)
-            .needsWork(isKeepWifiEnabled() || isKeepMobileDataEnabled())
+        com.bydcollector.collector.keepalive.WifiPolicyState(prefs).needsWork(isKeepWifiEnabled())
 
-    fun setConnectivityRecoveryEnabled(enabled: Boolean) {
+    fun setWifiRecoveryEnabled(enabled: Boolean) = changeConnectivity(enabled, null)
+
+    fun setCellularRecoveryMode(mode: Int) = changeConnectivity(null, mode)
+
+    fun setConnectivityRecoveryEnabled(enabled: Boolean) =
+        changeConnectivity(enabled, if (enabled) CELLULAR_APN2 else CELLULAR_OFF)
+
+    private fun changeConnectivity(wifi: Boolean?, mode: Int?) {
         synchronized(com.bydcollector.collector.keepalive.WifiPolicyState.LOCK) {
-            val edit = prefs.edit().putBoolean(KEY_KEEP_WIFI, enabled).putBoolean(KEY_KEEP_MOBILE_DATA, enabled)
-            // The UI cache forwards the edit; only the owner may create the policy generation.
-            if (!com.bydcollector.collector.BuildConfig.RUNTIME_CLIENT) {
-                com.bydcollector.collector.keepalive.WifiPolicyState.stageToggle(prefs, edit, enabled)
-                com.bydcollector.collector.keepalive.WakeDiscoveryRequest.stage(prefs, edit, enabled)
+            val edit = prefs.edit()
+            if (wifi != null) edit.putBoolean(KEY_KEEP_WIFI, wifi)
+            if (mode != null) {
+                require(mode in CELLULAR_OFF..CELLULAR_APN3)
+                edit.putInt(KEY_CELLULAR_MODE, mode)
             }
+            // The owner resolves the untouched half against its latest snapshot, including old combined settings.
+            if (!com.bydcollector.collector.BuildConfig.RUNTIME_CLIENT) stageConnectivity(prefs, edit, wifi, mode)
             check(edit.commit()) { "Connectivity recovery setting was not persisted" }
         }
-        recordEvent(
-            category = if (enabled) "connectivity_recovery_enabled" else "connectivity_recovery_disabled",
-            message = "Wi-Fi and cellular recovery ${if (enabled) "enabled" else "disabled"}"
-        )
+        recordEvent("connectivity_recovery_changed", "wifi=$wifi cellularMode=$mode")
     }
 
     fun isKeepBluetoothEnabled(): Boolean = prefs.getBoolean(KEY_KEEP_BLUETOOTH, false)
@@ -1700,6 +1708,31 @@ class CollectorSettings(
         const val KEY_KEEP_ALIVE_LAUNCH_SOURCE_DIR = "keepAliveLaunchSourceDir"
         const val KEY_KEEP_ALIVE_LAUNCH_UPDATE_TIME_MS = "keepAliveLaunchUpdateTimeMs"
         const val KEY_DEBUG_AUTO_START = "debugAutoStart"
+        const val CELLULAR_OFF = 0
+        const val CELLULAR_APN2 = 1
+        const val CELLULAR_APN3 = 2
+
+        internal fun wifiEnabled(prefs: SharedPreferences): Boolean =
+            prefs.getBoolean(KEY_KEEP_WIFI, false) ||
+                (!prefs.contains(KEY_CELLULAR_MODE) && prefs.getBoolean(KEY_KEEP_MOBILE_DATA, false))
+
+        internal fun cellularMode(prefs: SharedPreferences): Int =
+            if (prefs.contains(KEY_CELLULAR_MODE)) prefs.getInt(KEY_CELLULAR_MODE, CELLULAR_OFF)
+            else if (wifiEnabled(prefs)) CELLULAR_APN2 else CELLULAR_OFF
+
+        internal fun stageConnectivity(prefs: SharedPreferences, edit: SharedPreferences.Editor,
+                                       wifi: Boolean?, mode: Int?) {
+            val useWifi = wifi ?: wifiEnabled(prefs)
+            val selected = mode ?: cellularMode(prefs)
+            require(selected in CELLULAR_OFF..CELLULAR_APN3)
+            val apn2 = selected == CELLULAR_APN2
+            edit.putBoolean(KEY_KEEP_WIFI, useWifi).putInt(KEY_CELLULAR_MODE, selected)
+                .putBoolean(KEY_KEEP_MOBILE_DATA, apn2)
+            com.bydcollector.collector.keepalive.WifiPolicyState.stageToggle(prefs, edit, useWifi)
+            com.bydcollector.collector.keepalive.WakeDiscoveryRequest.stage(prefs, edit, apn2)
+        }
+
+        const val KEY_CELLULAR_MODE = "cellularRecoveryMode"
         const val KEY_KEEP_WIFI = "keepWifi"
         const val KEY_KEEP_MOBILE_DATA = "keepMobileData"
         const val KEY_SCREEN_OFF_AFTER_RECOVERY = "screenOffAfterRecovery"

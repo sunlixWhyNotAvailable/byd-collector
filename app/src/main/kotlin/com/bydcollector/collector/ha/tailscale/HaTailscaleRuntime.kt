@@ -161,8 +161,48 @@ internal class HaTailscaleRuntime private constructor(private val context: Conte
         }
     }
 
+    // Release APN3 only after the last ACK and native socket teardown. Authentication
+    // stays with this application and no MQTT/Influx operation is retried here.
+    fun pinsChanged() {
+        worker.execute {
+            try { synchronized(nativeLock) { native?.networkChanged() } }
+            catch (error: Exception) { record("apn3_pins_changed_failed", error.diagnosticDetail()) }
+        }
+    }
+
+    fun physicalNetworkChanged() {
+        worker.execute {
+            try {
+                HaTransportGate.switch {
+                    val current = synchronized(nativeLock) { native }
+                    if (current?.matchesNetwork() == true) return@switch
+                    synchronized(mqttClients) { mqttClients.toList() }.forEach { client ->
+                        val result = client.disconnect(null)
+                        if (!result.ok) record("apn3_mqtt_disconnect_failed", "${result.category}: ${result.message}")
+                    }
+                    closeNativeReported("apn3_handover")
+                    val settings = CollectorSettings(context)
+                    if (!settings.isUserShutdownRequested() && (pending && requestedEnabled ||
+                        enabled && (settings.isMqttEnabled() || settings.isInfluxEnabled()))) {
+                        synchronized(nativeLock) { ensureNative() }
+                    }
+                }
+            } catch (error: Exception) {
+                record("apn3_switch_failed", error.diagnosticDetail())
+                if (!CollectorSettings(context).isUserShutdownRequested() &&
+                    synchronized(nativeLock) { native?.matchesNetwork() != true }) {
+                    android.os.Handler(context.mainLooper).postDelayed({ physicalNetworkChanged() }, 3000L)
+                }
+            }
+        }
+    }
+
     fun bridge(host: String, port: Int, requestId: String? = null, profile: String? = null): TailscaleBridgeLease? {
-        if (!enabled) return null
+        if (!enabled) {
+            if (com.bydcollector.collector.apn3.Apn3Client.current().token.isNotEmpty())
+                throw TailscaleTransportException("Direct HA requires an ordinary network")
+            return null
+        }
         return synchronized(nativeLock) { ensureNative().lease(host, port, requestId, profile) }
     }
 

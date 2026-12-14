@@ -11,8 +11,8 @@ android {
         applicationId = "com.bydcollector.collector.ui"
         minSdk = 26
         targetSdk = 29
-        versionCode = 347
-        versionName = "3.7.1"
+        versionCode = 348
+        versionName = "3.8.0"
         ndk { abiFilters += "arm64-v8a" }
         buildConfigField("String", "COLLECTOR_DISPLAY_NAME", "\"BYD Collector\"")
         buildConfigField("String", "COLLECTOR_DATABASE_NAME", "\"bydcollector_telemetry.db\"")
@@ -48,6 +48,7 @@ android {
 }
 
 dependencies {
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.zxing:core:3.5.3")
     implementation("com.android.tools.smali:smali-dexlib2:3.0.9")
     implementation("org.eclipse.paho:org.eclipse.paho.client.mqttv3:1.2.5")

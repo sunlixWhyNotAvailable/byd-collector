@@ -1059,6 +1059,25 @@ fun SegmentedControl(
 }
 
 @Composable
+internal fun CellularModeControl(off: String, mode: Int, onSelect: (Int) -> Unit) {
+    val p = LocalBydPalette.current
+    val widths = listOf(100.dp, 85.dp, 85.dp)
+    val offset by animateDpAsState(listOf(3.dp, 106.dp, 194.dp)[mode], tween(180))
+    val width by animateDpAsState(widths[mode], tween(180))
+    Box(Modifier.height(42.dp).width(282.dp).clip(PillShape).background(p.panel)
+        .border(1.dp, p.borderStrong, PillShape)) {
+        Box(Modifier.offset(x = offset, y = 3.dp).width(width).height(36.dp)
+            .clip(PillShape).background(p.accent))
+        Row(Modifier.padding(3.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            listOf(off, "APN2", "APN3").forEachIndexed { index, label ->
+                SegmentButton(label, index == mode, { if (index != mode) onSelect(index) },
+                    Modifier.width(widths[index]), 14.sp, drawSelection = false, directClick = true)
+            }
+        }
+    }
+}
+
+@Composable
 private fun SegmentButton(
     text: String,
     selected: Boolean,

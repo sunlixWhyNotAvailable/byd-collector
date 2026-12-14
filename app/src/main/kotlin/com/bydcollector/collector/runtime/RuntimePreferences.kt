@@ -186,16 +186,16 @@ class RuntimePreferences private constructor(private val context: Context) : Sha
                     check(credentialsStored) { "Credential update did not complete; settings retained" }
                     val wifiKey = CollectorSettings.KEY_KEEP_WIFI
                     val mobileKey = CollectorSettings.KEY_KEEP_MOBILE_DATA
-                    if (wifiKey in guardedKeys || mobileKey in guardedKeys) {
-                        fun nextEnabled(key: String): Boolean = when {
-                            changes.containsKey(key) -> changes.getBoolean(key)
-                            key in removals -> false
-                            else -> preferences.getBoolean(key, false)
+                    val modeKey = CollectorSettings.KEY_CELLULAR_MODE
+                    if (wifiKey in guardedKeys || mobileKey in guardedKeys || modeKey in guardedKeys) {
+                        val mode = when {
+                            modeKey in guardedKeys -> changes.getInt(modeKey, CollectorSettings.CELLULAR_OFF)
+                            mobileKey in guardedKeys -> if (changes.getBoolean(mobileKey))
+                                CollectorSettings.CELLULAR_APN2 else CollectorSettings.CELLULAR_OFF
+                            else -> null
                         }
-                        com.bydcollector.collector.keepalive.WifiPolicyState.stageToggle(
-                            preferences, editor, nextEnabled(wifiKey) || nextEnabled(mobileKey))
-                        com.bydcollector.collector.keepalive.WakeDiscoveryRequest.stage(
-                            preferences, editor, nextEnabled(wifiKey) || nextEnabled(mobileKey))
+                        CollectorSettings.stageConnectivity(preferences, editor,
+                            if (wifiKey in guardedKeys) changes.getBoolean(wifiKey) else null, mode)
                     }
                     editor.commit()
                 }

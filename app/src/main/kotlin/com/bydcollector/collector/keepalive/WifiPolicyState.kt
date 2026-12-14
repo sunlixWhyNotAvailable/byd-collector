@@ -89,8 +89,7 @@ internal class WifiPolicyState(private val prefs: SharedPreferences) {
 
         /** Called under LOCK, in the same owner transaction as the explicit toggle edit. */
         fun stageToggle(prefs: SharedPreferences, editor: SharedPreferences.Editor, enabled: Boolean) {
-            val previous = prefs.getBoolean(CollectorSettings.KEY_KEEP_WIFI, false) ||
-                prefs.getBoolean(CollectorSettings.KEY_KEEP_MOBILE_DATA, false)
+            val previous = CollectorSettings.wifiEnabled(prefs)
             if (previous != enabled) WifiPolicyState(prefs).stage(editor, enabled)
         }
     }

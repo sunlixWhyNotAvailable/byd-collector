@@ -135,6 +135,7 @@ internal object DashboardStateProfileMerger {
                 debugAutoStartEnabled = previous.debugAutoStartEnabled,
                 keepWifiEnabled = previous.keepWifiEnabled,
                 keepMobileDataEnabled = previous.keepMobileDataEnabled,
+                keepApn3Enabled = previous.keepApn3Enabled,
                 screenOffAfterRecoveryEnabled = previous.screenOffAfterRecoveryEnabled,
                 wakeDiscoveryStatus = previous.wakeDiscoveryStatus,
                 keepBluetoothEnabled = previous.keepBluetoothEnabled,

@@ -113,6 +113,9 @@ public final class CollectorHelperDaemon {
         HelperResources resources
     ) throws Exception {
         prepareMainLooper();
+        final com.bydcollector.collector.apn3.Apn3Manager apn = new com.bydcollector.collector.apn3.Apn3Manager(
+            appUid, (stage, detail) -> helperDiagnostics.context("apn3_" + stage, detail));
+        resources.apn = apn;
         final HelperTelegramLane telegramLane = new HelperTelegramLane();
         resources.telegramLane = telegramLane;
         final List<Address> mainRows = loadMainRows();
@@ -221,6 +224,7 @@ public final class CollectorHelperDaemon {
                 if (trackedTransaction && !requestGate.enter(
                     isStopDrainTransaction(code), isTelegramDrainTransaction(code))) return false;
                 try {
+                if (code == CollectorHelperProtocol.TX_APN3) return apn.transact(data, reply);
                 if (code == CollectorHelperProtocol.TX_TELEGRAM_SUBMIT ||
                     code == CollectorHelperProtocol.TX_TELEGRAM_QUERY ||
                     code == CollectorHelperProtocol.TX_TELEGRAM_ACK ||
@@ -1914,6 +1918,7 @@ public final class CollectorHelperDaemon {
         private SecondarySpoolBinder secondarySpoolBinder;
         private CallbackSpoolBinder callbackSpoolBinder;
         private HelperDualStreamRuntime runtime;
+        private com.bydcollector.collector.apn3.Apn3Manager apn;
         private HelperTelegramLane telegramLane;
         private AutoserviceConnection autoservice;
         private boolean closed;
@@ -1947,6 +1952,7 @@ public final class CollectorHelperDaemon {
                     return false;
                 }
             }
+            if (apn != null) apn.close();
             boolean callbackTransportSafeToClose = true;
             boolean runtimeWritersStopped = true;
             try {

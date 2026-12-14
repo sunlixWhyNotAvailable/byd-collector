@@ -76,8 +76,7 @@ internal class WifiPolicyRecovery(
         }
     }
 
-    private fun enabled() = prefs.getBoolean(CollectorSettings.KEY_KEEP_WIFI, false) ||
-        prefs.getBoolean(CollectorSettings.KEY_KEEP_MOBILE_DATA, false)
+    private fun enabled() = CollectorSettings.wifiEnabled(prefs)
 
     private fun stopped() = Thread.currentThread().isInterrupted ||
         prefs.getBoolean(CollectorSettings.KEY_USER_SHUTDOWN, false)

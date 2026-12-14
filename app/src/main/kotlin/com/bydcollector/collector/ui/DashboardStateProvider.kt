@@ -297,6 +297,7 @@ class DashboardStateProvider(
             debugLastSessionId = debugStatus.lastSessionId,
             keepWifiEnabled = keepAliveConfig?.keepWifi == true,
             keepMobileDataEnabled = keepAliveConfig?.keepMobileData == true,
+            keepApn3Enabled = keepAliveConfig?.keepApn3 == true,
             screenOffAfterRecoveryEnabled = keepAliveConfig?.screenOffAfterRecovery ?: true,
             wakeDiscoveryStatus = settings.wakeDiscoveryStatus(),
             keepBluetoothEnabled = keepAliveConfig?.keepBluetooth == true,

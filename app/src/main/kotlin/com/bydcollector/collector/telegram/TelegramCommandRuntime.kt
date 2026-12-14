@@ -33,7 +33,7 @@ internal class TelegramCommandRuntime(private val context: Context) {
     private var retryWait: TelegramReceiveRetryWait? = null
     private var connection: ReceiveConnection? = null
 
-    private class ReceiveConnection(val http: HttpURLConnection, val networkRevision: Long) {
+    private class ReceiveConnection(val disconnect: () -> Unit, val networkRevision: Long) {
         @Volatile var cancelledForNetworkRecovery = false
     }
 
@@ -117,7 +117,7 @@ internal class TelegramCommandRuntime(private val context: Context) {
         val previous = connection ?: return
         connection = null
         cancellation.execute {
-            try { previous.http.disconnect() }
+            try { previous.disconnect() }
             catch (error: RuntimeException) {
                 val safe = DiagnosticShareSanitizer().sanitizeText(error.diagnosticDetail(
                     "stage=telegram_receive_disconnect request_revision=${previous.networkRevision}" +
@@ -254,24 +254,32 @@ internal class TelegramCommandRuntime(private val context: Context) {
     }
 
     private fun request(expected: Long, wait: TelegramReceiveRetryWait, token: String, method: String, body: String): JSONObject {
-        val http = URL("https://api.telegram.org/bot$token/$method").openConnection() as HttpURLConnection
+        val url = URL("https://api.telegram.org/bot$token/$method")
+        val apn = com.bydcollector.collector.apn3.Apn3Telegram.open()
+        val http = if (apn == null) url.openConnection() as HttpURLConnection else null
         val active = synchronized(lock) {
             check(current(expected)) { "Telegram command receiver was cancelled" }
-            ReceiveConnection(http, wait.revision()).also { connection = it }
+            ReceiveConnection({ if (apn != null) apn.cancel() else http?.disconnect() }, wait.revision()).also { connection = it }
         }
         var originalFailure: Throwable? = null
         try {
-            http.connectTimeout = 10_000
-            http.readTimeout = 40_000
-            http.instanceFollowRedirects = false
-            http.requestMethod = "POST"
-            http.doOutput = true
-            http.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
-            http.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            val code = http.responseCode
-            val stream = if (code in 200..299) http.inputStream else http.errorStream
-            val text = checkNotNull(stream) { "Telegram $method returned HTTP $code without a response" }
-                .use { checkNotNull(readBoundedUtf8(it, 1_048_576)) }
+            val (code, text) = if (apn != null) {
+                apn.post(url, body.toByteArray(Charsets.UTF_8), 10_000, 40_000, 1_048_576)
+            } else {
+                checkNotNull(http)
+                http.connectTimeout = 10_000
+                http.readTimeout = 40_000
+                http.instanceFollowRedirects = false
+                http.requestMethod = "POST"
+                http.doOutput = true
+                http.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+                http.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                val code = http.responseCode
+                val stream = if (code in 200..299) http.inputStream else http.errorStream
+                val text = checkNotNull(stream) { "Telegram $method returned HTTP $code without a response" }
+                    .use { checkNotNull(readBoundedUtf8(it, 1_048_576)) }
+                code to text
+            }
             check(!text.truncated) { "Telegram $method response exceeds 1048576 characters [TRUNCATED]" }
             val json = JSONObject(text.text)
             if (code !in 200..299 || !json.optBoolean("ok")) throw TelegramReceiveFailure(
@@ -285,7 +293,7 @@ internal class TelegramCommandRuntime(private val context: Context) {
             throw error
         } finally {
             synchronized(lock) { if (connection === active) connection = null }
-            try { http.disconnect() }
+            try { http?.disconnect() }
             catch (cleanup: RuntimeException) {
                 if (originalFailure != null) originalFailure.addSuppressed(cleanup) else throw cleanup
             }

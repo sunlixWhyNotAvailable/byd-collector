@@ -1400,6 +1400,11 @@ class DirectVehicleHelperClient(private val retiredCallbackReplay: Boolean = fal
         else -> "rejected"
     }
 
+    internal fun apnBinder(): IBinder? = synchronized(lock) {
+        val target = ensureBinder(throwOnError = true) ?: return@synchronized null
+        target.takeIf { readOwnerMode(it, stopOnly = false, preserveFailure = true) != null }
+    }
+
     private fun ensureBinder(throwOnError: Boolean = false): IBinder? {
         //reuses the service-manager lookup until android tells us the binder died
         cached?.let {
