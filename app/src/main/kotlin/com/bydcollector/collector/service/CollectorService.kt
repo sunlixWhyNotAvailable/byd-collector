@@ -44,7 +44,6 @@ import com.bydcollector.collector.data.input.BusinessPageEntry
 import com.bydcollector.collector.data.energy.BufferedEnergyStorage
 import com.bydcollector.collector.data.input.BusinessInputOrigin
 import com.bydcollector.collector.data.input.BusinessInputCheckpointKeys
-import com.bydcollector.collector.data.input.BusinessSourceCatalog
 import com.bydcollector.collector.data.input.BusinessInputContinuity
 import com.bydcollector.collector.data.local.BusinessRetention
 import com.bydcollector.collector.data.input.BusinessInputProjection
@@ -242,7 +241,9 @@ class CollectorService : Service() {
     private val lastMainCallbackCommitWallMs = AtomicLong(0L)
     @Volatile private var mainNormalizationFault: String? = null
     private val businessDrainLock = Any()
-    private val pendingMainSourceLoss = java.util.concurrent.ConcurrentLinkedQueue<DirectCallbackSourceLoss>()
+    // Do not let an APP clock tick overtake the restored FIFO during initial attach or replacement.
+    private class BusinessSpoolOpening(val loss: DirectCallbackSourceLoss? = null)
+    private val businessSpoolOpening = AtomicReference<BusinessSpoolOpening?>(BusinessSpoolOpening())
     private val businessTimerHelper = DirectVehicleHelperClient()
     private var nextBusinessCleanupElapsedMs = 0L
     private var businessCleanupFailure: String? = null
@@ -1247,15 +1248,12 @@ class CollectorService : Service() {
             },
             drain = {
                 val ticket = telegramTelemetryHealth.beginObservation()
-                try {
+                val attached = try {
                     val retainedOwners = if (stream == CollectorHelperProtocol.STREAM_BUSINESS && !retainedOwnerChecked)
                         (applicationContext as BydCollectorApplication).withBusinessDatabaseRead {
-                            businessStore.loadBusinessInputContinuityCheckpoint().values.mapNotNull {
-                                it.helperGeneration?.let { generation -> it.stamp.bootId to generation }
-                            }.toSet()
+                            setOfNotNull(businessStore.lastBusinessCallbackOwner())
                         } else emptySet()
                     helper.observeCallbackSource(stream, retainedOwners) { loss -> onConfirmedCallbackSourceLoss(stream, loss) }
-                    retainedOwnerChecked = true
                 } catch (error: Exception) {
                     if (stream == CollectorHelperProtocol.STREAM_BUSINESS && error !is InterruptedException) {
                         telegramTelemetryHealth.observe(TelegramTelemetryHealth.Channel.CALLBACK, ticket,
@@ -1263,7 +1261,13 @@ class CollectorService : Service() {
                     }
                     throw error
                 }
-                drain.drain(maxBatches = 1)
+                retainedOwnerChecked = true
+                val opening = if (stream == CollectorHelperProtocol.STREAM_BUSINESS) businessSpoolOpening.get() else null
+                drain.drain(maxBatches = 1).also { result ->
+                    if (opening != null && result.drained) {
+                        finishBusinessSpoolOpening(opening, attached)
+                    }
+                }
             },
             armBatchReady = { wake ->
                 val ticket = telegramTelemetryHealth.beginObservation()
@@ -1298,6 +1302,22 @@ class CollectorService : Service() {
         )
     }
 
+    /** If the successor has not produced a batch, the empty FIFO is the first safe
+     * point at which to close the previous source. A failed read never counts as empty. */
+    private fun finishBusinessSpoolOpening(opening: BusinessSpoolOpening, attached: Pair<String, String>) {
+        synchronized(businessDrainLock) {
+            checkBusinessOwner()
+            // A stale empty reply cannot release the timer for a newer death notification.
+            if (businessSpoolOpening.get() !== opening) return
+            if (opening.loss?.let { it.helperBootId == attached.first && it.helperGeneration == attached.second } == true) return
+            (applicationContext as BydCollectorApplication).withBusinessDatabaseRead {
+                businessStore.closeReplacedBusinessOwnerOnEmpty(attached, System.currentTimeMillis(), SystemClock.elapsedRealtime())
+            }
+            if (!businessSpoolOpening.compareAndSet(opening, null)) return
+        }
+        businessWorker.signal()
+    }
+
     private fun onConfirmedCallbackSourceLoss(stream: Int, loss: DirectCallbackSourceLoss) {
         val identity = "${loss.helperBootId}:${loss.helperGeneration}"
         synchronized(observedCallbackLoss) {
@@ -1305,10 +1325,11 @@ class CollectorService : Service() {
             observedCallbackLoss[stream - 1] = identity
         }
         if (stream == CollectorHelperProtocol.STREAM_BUSINESS) {
+            // A Binder death can precede the replacement notice. Stop live timer proofs
+            // immediately, but let the FIFO order the durable loss after all saved inputs.
+            businessSpoolOpening.set(BusinessSpoolOpening(loss))
             telegramTelemetryHealth.observe(TelegramTelemetryHealth.Channel.CALLBACK,
                 telegramTelemetryHealth.beginObservation(), "${loss.reason}: ${loss.diagnostic}", loss.observedWallMs)
-            // The existing business worker retries persistence failures; Binder callbacks never write SQLite.
-            pendingMainSourceLoss.add(loss)
             businessWorker.signal()
         }
         try {
@@ -1606,15 +1627,6 @@ class CollectorService : Service() {
         checkBusinessOwner()
         val application = applicationContext as BydCollectorApplication
         val selectedStore = businessStore
-        repeat(4) {
-            val loss = pendingMainSourceLoss.peek() ?: return@repeat
-            application.withBusinessDatabaseRead {
-                selectedStore.recordAppObservedSourceLoss(loss.helperGeneration, CollectorHelperProtocol.STREAM_BUSINESS,
-                    BusinessSourceCatalog.keys, loss.reason, loss.diagnostic, LivePollSource.liveBootId,
-                    loss.observedWallMs, loss.observedElapsedMs)
-            }
-            pendingMainSourceLoss.remove(loss)
-        }
         val generation = application.withBusinessDatabaseRead { selectedStore.businessInputGeneration() }
         val trips = BydCollectorApplication.trips(applicationContext)
         val pendingPage = trips.pendingBusinessPage()
@@ -1657,6 +1669,7 @@ class CollectorService : Service() {
                 }
             }
             val active = synchronized(energyCoordinator) { energyCoordinator.runtimeStatus().active }
+            if (!maintenanceDrain && businessSpoolOpening.get() != null) return@synchronized false
             val telegramDue = settings.isTelegramEnabled() && !selectedStore.businessTelegram.hasPending() &&
                 telegramCoordinator?.detectorDeadlineAtMs?.let { it <= System.currentTimeMillis() } == true
             if (!maintenanceDrain && (telegramDue || (active && businessWorker.isRunning() &&
@@ -2583,6 +2596,7 @@ class CollectorService : Service() {
         configureDesiredStreams()
         if (settings.runtimeDemand().business) {
             ensureForegroundForChannel("Vehicle information active")
+            if (!businessIntake.isRunning()) businessSpoolOpening.compareAndSet(null, BusinessSpoolOpening())
             if (::tripRuntime.isInitialized) tripRuntime.resume()
             if (!businessNormalizer.isRunning()) check(businessNormalizer.start()) { "Business normalizer is stopping" }
             // Saved inputs can drain offline; only the retired producer's ordering barrier gates them.

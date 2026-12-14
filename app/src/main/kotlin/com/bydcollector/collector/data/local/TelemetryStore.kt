@@ -562,6 +562,11 @@ class TelemetryStore(
     fun loadBusinessInputContinuityCheckpoint(): Map<String, BusinessInputContinuity> =
         businessInputStore.loadBusinessInputContinuityCheckpoint()
 
+    internal fun lastBusinessCallbackOwner() = businessInputStore.lastBusinessCallbackOwner()
+
+    internal fun closeReplacedBusinessOwnerOnEmpty(attached: Pair<String, String>, wallMs: Long, elapsedMs: Long) =
+        businessInputStore.closeReplacedBusinessOwnerOnEmpty(attached, wallMs, elapsedMs)
+
     fun completeBusinessInput(
         ref: BusinessInputRef,
         acceptedCheckpointUpdates: Map<String, NormalizedSourceInput>

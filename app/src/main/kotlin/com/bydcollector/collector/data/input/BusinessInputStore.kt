@@ -25,6 +25,7 @@ import com.bydcollector.collector.data.normalized.usableNormalizedCallbackQualit
 import com.bydcollector.collector.data.polling.PollOrigin
 import com.bydcollector.collector.data.polling.PollSampleSource
 import com.bydcollector.collector.direct.CallbackValueSource
+import com.bydcollector.collector.direct.CollectorHelperProtocol
 import com.bydcollector.collector.direct.TelemetryCallbackBatch
 import org.json.JSONArray
 import java.time.Instant
@@ -95,6 +96,19 @@ class BusinessInputStore(
         if (!acceptsStream(batch.stream)) return
         require(eventIds.size == batch.events.size) { "callback journal references do not match batch" }
         require(boundaryIds.size == batch.boundaries.size) { "continuity journal references do not match batch" }
+        if (sourceStream == CollectorHelperProtocol.STREAM_BUSINESS && batch.stream == sourceStream) {
+            // The disk FIFO can span several helper generations. Only a committed, non-duplicate
+            // batch moves this boundary. The old tail, loss and new seed must have that journal order.
+            val previous = lastCallbackOwner(db)
+            if (previous != null && (previous.first != batch.bootId || previous.second != batch.helperGeneration)) {
+                // This is an upper bound, not evidence of power through the gap. The energy
+                // reducer treats an APP loss as unproven. Never advance past the next acquisition.
+                insertSourceLoss(db, previous.second, sourceStream, businessInputKeys, "helper_replaced",
+                    "BUSINESS owner changed at first successor batch; previous_boot=${previous.first} " +
+                        "next_generation=${batch.helperGeneration} batch_id=$batchId",
+                    batch.bootId, batch.firstCaptureWallMs, batch.firstCaptureElapsedMs, delivery.storageValue)
+            }
+        }
         val sessionId = if (sourceStream == 4) null else activeSessionId(db)
         val ordered = buildList {
             batch.events.zip(eventIds).forEach { (event, id) -> add(OrderedCallbackRecord(event.sequence, id, event, null)) }
@@ -260,10 +274,39 @@ class BusinessInputStore(
         return id
     }
 
-    /**
-     * Records an APP-observed helper death as scoped continuity loss. The supplied clocks and boot ID
-     * belong to the APP observation; this row deliberately has no fabricated helper sequence/epoch.
-     */
+    // Include unprocessed inputs: the reducer checkpoint can be several pages behind after restart.
+    // An APP loss already closed the owner. A legacy Main import never owns the BUSINESS stream.
+    private fun lastCallbackOwner(db: SQLiteDatabase): Pair<String, String>? = db.rawQuery(
+        """SELECT source_boot_id, source_generation,
+                  CASE WHEN raw_ref_id < 0 THEN NULL
+                       WHEN input_kind = 'callback' THEN (SELECT stream FROM raw_callback_events WHERE id = j.raw_ref_id)
+                       ELSE (SELECT stream FROM raw_callback_boundaries WHERE id = j.raw_ref_id) END
+           FROM $JOURNAL j WHERE input_kind IN ('callback','continuity') ORDER BY j.id DESC LIMIT 1""", null
+    ).use { row ->
+        if (!row.moveToFirst() || row.isNull(2) || row.getInt(2) != sourceStream) null
+        else row.getString(0) to row.getString(1)
+    }
+
+    internal fun lastBusinessCallbackOwner(): Pair<String, String>? = lastCallbackOwner(database())
+
+    internal fun closeReplacedBusinessOwnerOnEmpty(attached: Pair<String, String>, wallMs: Long, elapsedMs: Long) {
+        check(sourceStream == CollectorHelperProtocol.STREAM_BUSINESS)
+        val db = database()
+        db.beginTransaction()
+        try {
+            val last = lastCallbackOwner(db)
+            if (last != null && last != attached) {
+                insertSourceLoss(db, last.second, sourceStream, businessInputKeys, "helper_replaced",
+                    "BUSINESS FIFO empty after replacement; previous_boot=${last.first} next_generation=${attached.second}",
+                    attached.first, wallMs, elapsedMs)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** Records a scoped APP loss without fabricating a helper sequence or epoch. */
     fun recordAppObservedSourceLoss(
         lostHelperGeneration: String,
         stream: Int,
@@ -288,48 +331,57 @@ class BusinessInputStore(
         }
 
         val db = database()
-        var journalId = -1L
         db.beginTransaction()
         try {
-            val localSequence = db.rawQuery(
-                "SELECT COALESCE(MAX(-raw_ref_id), 0) + 1 FROM $JOURNAL " +
-                    "WHERE input_kind = ? AND raw_ref_id < 0 AND source_boot_id = ?",
-                arrayOf(BusinessInputKind.CONTINUITY.storageValue, appBootId)
-            ).use { cursor ->
-                check(cursor.moveToFirst()) { "APP source-loss sequence query returned no row" }
-                cursor.getLong(0)
-            }
-            val identity = "app-source-loss:${appBootId.length}:$appBootId:$localSequence"
-            journalId = db.insertOrThrow(
-                JOURNAL,
-                null,
-                ContentValues().apply {
-                    put("input_kind", BusinessInputKind.CONTINUITY.storageValue)
-                    put("raw_ref_id", -localSequence)
-                    put("reading_keys_json", JSONArray().apply {
-                        affectedReadingKeys.sorted().forEach(::put)
-                    }.toString())
-                    put("source_identity", identity)
-                    put("source_boot_id", appBootId)
-                    put("source_generation", lostHelperGeneration)
-                    put("source_sequence", localSequence)
-                    putNull("source_epoch")
-                    put("acquired_wall_ms", observedWallMs)
-                    put("acquired_elapsed_ms", observedElapsedMs)
-                    putNullable("session_id", activeSessionId(db))
-                    put("origin", BusinessInputOrigin.LIVE.storageValue)
-                    put("ok", 0)
-                    put("quality", "$APP_SOURCE_LOSS_QUALITY_PREFIX$stream")
-                    put("error_category", reason)
-                    putNullable("error_message", diagnostic)
-                    put("created_at_ms", nowMs())
-                }
-            )
-            check(journalId > 0L) { "failed to enqueue APP-observed source loss" }
+            val id = insertSourceLoss(db, lostHelperGeneration, stream, affectedReadingKeys, reason,
+                diagnostic, appBootId, observedWallMs, observedElapsedMs)
             db.setTransactionSuccessful()
+            return id
         } finally {
             db.endTransaction()
         }
+    }
+
+    private fun insertSourceLoss(
+        db: SQLiteDatabase, lostHelperGeneration: String, stream: Int, affectedReadingKeys: Collection<String>,
+        reason: String, diagnostic: String?, appBootId: String, observedWallMs: Long, observedElapsedMs: Long,
+        origin: String = BusinessInputOrigin.LIVE.storageValue
+    ): Long {
+        val localSequence = db.rawQuery(
+            "SELECT COALESCE(MAX(-raw_ref_id), 0) + 1 FROM $JOURNAL " +
+                "WHERE input_kind = ? AND raw_ref_id < 0 AND source_boot_id = ?",
+            arrayOf(BusinessInputKind.CONTINUITY.storageValue, appBootId)
+        ).use { cursor ->
+            check(cursor.moveToFirst()) { "APP source-loss sequence query returned no row" }
+            cursor.getLong(0)
+        }
+        val identity = "app-source-loss:${appBootId.length}:$appBootId:$localSequence"
+        val journalId = db.insertOrThrow(
+            JOURNAL,
+            null,
+            ContentValues().apply {
+                put("input_kind", BusinessInputKind.CONTINUITY.storageValue)
+                put("raw_ref_id", -localSequence)
+                put("reading_keys_json", JSONArray().apply {
+                    affectedReadingKeys.sorted().forEach(::put)
+                }.toString())
+                put("source_identity", identity)
+                put("source_boot_id", appBootId)
+                put("source_generation", lostHelperGeneration)
+                put("source_sequence", localSequence)
+                putNull("source_epoch")
+                put("acquired_wall_ms", observedWallMs)
+                put("acquired_elapsed_ms", observedElapsedMs)
+                putNullable("session_id", if (sourceStream == CollectorHelperProtocol.STREAM_BUSINESS) null else activeSessionId(db))
+                put("origin", origin)
+                put("ok", 0)
+                put("quality", "$APP_SOURCE_LOSS_QUALITY_PREFIX$stream")
+                put("error_category", reason)
+                putNullable("error_message", diagnostic)
+                put("created_at_ms", nowMs())
+            }
+        )
+        check(journalId > 0L) { "failed to enqueue APP-observed source loss" }
         return journalId
     }
 

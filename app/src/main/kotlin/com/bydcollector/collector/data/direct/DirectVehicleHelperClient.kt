@@ -700,12 +700,13 @@ class DirectVehicleHelperClient(private val retiredCallbackReplay: Boolean = fal
         callbackLossObserver = onConfirmedDeath
         val binder = checkNotNull(ensureBinder()) { "helper binder unavailable" }
         if (callbackOwner?.binder !== binder) awaitCallbackBatch(stream, {}, onConfirmedDeath).close()
-        callbackOwner?.let { owner ->
+        checkNotNull(callbackOwner) { "callback registration has no source owner" }.let { owner ->
             retainedOwners.filter { it.first != owner.bootId || it.second != owner.generation }.forEach { previous ->
                 onConfirmedDeath(DirectCallbackSourceLoss(previous.first, previous.second, "helper_replaced",
                     "Persisted source owner differs from the attached helper", System.currentTimeMillis(),
                     android.os.SystemClock.elapsedRealtime()))
             }
+            owner.bootId to owner.generation
         }
     }
 
