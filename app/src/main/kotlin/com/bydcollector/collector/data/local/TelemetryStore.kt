@@ -912,7 +912,7 @@ class TelemetryStore(
             ),
             stamp = normalizedCallbackSourceStamp(
                 event.bootId, event.helperGeneration, event.stream, event.epoch,
-                event.eventSequence, event.receivedWallMs, event.receivedElapsedMs
+                event.eventSequence, event.receivedWallMs, event.receivedElapsedMs, event.sourceEpoch
             ),
             sourcePollId = null
         )

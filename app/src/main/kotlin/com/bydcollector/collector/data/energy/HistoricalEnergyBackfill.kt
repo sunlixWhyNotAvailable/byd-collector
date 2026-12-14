@@ -217,10 +217,10 @@ internal class HistoricalBusinessEnergyAccumulator(
         val previousContinuity = continuity
         if (sourceElapsed >= tripStart && EnergyTelemetryProjection.REQUIRED_KEYS.any { key ->
                 val before = previousInputs[key]?.stamp
-                val after = delta.sourceInputs[key]?.stamp
+                val after = merged.updates[key]?.stamp
                 before?.sourceEpoch != null && after?.sourceEpoch != null &&
                     (before.generatorId != after.generatorId || before.sourceEpoch != after.sourceEpoch) ||
-                    delta.continuityUpdates[key]?.let { it.state == com.bydcollector.collector.data.input.BusinessContinuityState.LOST } == true
+                    mergedContinuity.updates[key]?.let { it.state == com.bydcollector.collector.data.input.BusinessContinuityState.LOST } == true
             }) observedOwnerBreak = true
         val energyUpdated = merged.updates.keys.any { it in BusinessInputProjection.energyKeys }
         inputs = merged.inputs
@@ -247,7 +247,8 @@ internal class HistoricalBusinessEnergyAccumulator(
         val sourceIdentity = EnergyReceipt.businessIdentity(businessGeneration, ref.id)
         val receipt = EnergyTelemetryProjection.receipt(
             source.copy(identity = sourceIdentity), observedAt, readings, observations,
-            EnergyTelemetryProjection.intervalContinuity(previousInputs, previousContinuity, delta)
+            EnergyTelemetryProjection.intervalContinuity(previousInputs, previousContinuity, delta,
+                merged.updates, mergedContinuity.updates)
         ).copy(
             businessGeneration = businessGeneration,
             businessInputId = ref.id,

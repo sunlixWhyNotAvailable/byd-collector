@@ -12,6 +12,7 @@ import com.bydcollector.collector.data.normalized.NormalizedSourceKind
 import com.bydcollector.collector.data.normalized.NormalizedSourceOrder
 import com.bydcollector.collector.data.normalized.NormalizedSourceOrdering
 import com.bydcollector.collector.data.normalized.NormalizedSourceStamp
+import com.bydcollector.collector.data.normalized.compatibleContributor
 import com.bydcollector.collector.data.normalized.VehicleStateNormalizer
 import com.bydcollector.collector.data.normalized.normalizedPollSourceStamp
 import com.bydcollector.collector.data.polling.PollOrigin
@@ -113,6 +114,7 @@ data class TelegramEventState(
     val chargingCandidate: String? = null,
     val chargingCandidateCount: Int = 0,
     val chargingActive: Boolean? = null,
+    val chargingEvidenceKnown: Boolean = false,
     val chargingActiveCandidate: Boolean? = null,
     val chargingActiveCandidateCount: Int = 0,
     val chargingActiveCandidateSource: String? = null,
@@ -128,6 +130,7 @@ data class TelegramEventState(
     val awaitingInitialTripGear: Boolean = false,
     val chargingSessionId: String? = null,
     val chargingStartedAtMs: Long? = null,
+    val chargingStartBoundary: NormalizedSourceStamp? = null,
     val chargingStartSoc: Double? = null,
     val chargingStartEnergyKwh: Double? = null,
     val chargingProgressBaselineSoc: Double? = null,
@@ -179,7 +182,7 @@ data class TelegramEventState(
     val rawSourceInputs: Map<String, TelegramRawSourceCursor> = emptyMap(),
     val detectorTiming: TelegramDetectorTiming = TelegramDetectorTiming(),
     val recoveryBaselines: Set<String> = emptySet(),
-    val initialSeedRecoveryVersion: Int = 2
+    val initialSeedRecoveryVersion: Int = 3
 ) {
     val tripStartOdometerKm: Double? get() = tripDistance.start?.km
     val tripEndOdometerKm: Double? get() = tripDistance.end?.km
@@ -225,6 +228,7 @@ data class TelegramEventState(
         putNullable("chargingCandidate", chargingCandidate)
         put("chargingCandidateCount", chargingCandidateCount)
         putNullable("chargingActive", chargingActive)
+        put("chargingEvidenceKnown", chargingEvidenceKnown)
         putNullable("chargingActiveCandidate", chargingActiveCandidate)
         put("chargingActiveCandidateCount", chargingActiveCandidateCount)
         putNullable("chargingActiveCandidateSource", chargingActiveCandidateSource)
@@ -240,6 +244,7 @@ data class TelegramEventState(
         put("awaitingInitialTripGear", awaitingInitialTripGear)
         putNullable("chargingSessionId", chargingSessionId)
         putNullable("chargingStartedAtMs", chargingStartedAtMs)
+        chargingStartBoundary?.let { put("chargingStartBoundary", it.toJson()) }
         putNullable("chargingStartSoc", chargingStartSoc)
         putNullable("chargingStartEnergyKwh", chargingStartEnergyKwh)
         putNullable("chargingProgressBaselineSoc", chargingProgressBaselineSoc)
@@ -343,6 +348,7 @@ data class TelegramEventState(
                     chargingCandidate = null,
                     chargingCandidateCount = 0,
                     chargingActive = json.optBooleanOrNull("chargingActive"),
+                    chargingEvidenceKnown = json.optBoolean("chargingEvidenceKnown", false),
                     chargingActiveCandidate = json.optBooleanOrNull("chargingActiveCandidate"),
                     chargingActiveCandidateCount = json.optInt("chargingActiveCandidateCount"),
                     chargingActiveCandidateSource = json.optStringOrNull("chargingActiveCandidateSource"),
@@ -359,6 +365,7 @@ data class TelegramEventState(
                     awaitingInitialTripGear = json.optBoolean("awaitingInitialTripGear", false),
                     chargingSessionId = json.optStringOrNull("chargingSessionId"),
                     chargingStartedAtMs = json.optLongOrNull("chargingStartedAtMs"),
+                    chargingStartBoundary = json.optJSONObject("chargingStartBoundary")?.let(TelegramRawSourceCursor::stampFromJson),
                     chargingStartSoc = json.optDoubleOrNull("chargingStartSoc"),
                     chargingStartEnergyKwh = json.optDoubleOrNull("chargingStartEnergyKwh"),
                     chargingProgressBaselineSoc = json.optDoubleOrNull("chargingProgressBaselineSoc"),
@@ -654,7 +661,7 @@ class TelegramEventEngine(
         // Reconstruct the current bounded telemetry view from accepted and cached cursors.
         // Freshness is gated separately below; this keeps evidence selection coherent on sparse polls.
         val observations = normalizer.normalizeSparse(ordered.inputs, ordered.inputs.keys)
-            .filter { it.field.fieldKey != "battery_charge_power_kw" || ordered.hasSingleBoot("battery_charge_power_kw") }
+            .filter { it.field.fieldKey != "battery_charge_power_kw" || ordered.hasCompatibleSources("battery_charge_power_kw") }
         state = state.copy(rawSourceInputs = ordered.cursors)
         val result = processSuccessfulPoll(
             observations = observations,
@@ -727,6 +734,7 @@ class TelegramEventEngine(
         val old = state.detectorTiming
         if (old.bootId != bootId) {
             state = state.copy(
+                chargingEvidenceKnown = false,
                 chargeGunCandidate = null, chargeGunCandidateCount = 0,
                 chargingActiveCandidate = null, chargingActiveCandidateCount = 0,
                 chargingActiveCandidateSource = null, chargingLowPowerSinceMs = null,
@@ -862,14 +870,14 @@ class TelegramEventEngine(
         val values = observations.asSequence()
             .filter { it.quality == NormalizedQuality.OK }
             .associateBy { it.field.fieldKey }
-        val soc = values.number("soc")
-        val remainingEnergy = values.number("battery_remaining_energy_kwh")
-        val batteryChargePower = values.number("battery_charge_power_kw")
-        val auxVoltage = values.number("aux_voltage_v")
-        val odometer = values.number("odometer_km")
-        val tripEnergy = values.number("trip_energy_kwh")
         fun currentBootNumber(fieldKey: String): Double? = values.number(fieldKey)
             .takeIf { freshness == null || freshness.hasCurrentBoot(fieldKey) }
+        val soc = currentBootNumber("soc")
+        val remainingEnergy = currentBootNumber("battery_remaining_energy_kwh")
+        val batteryChargePower = currentBootNumber("battery_charge_power_kw")
+        val auxVoltage = currentBootNumber("aux_voltage_v")
+        val odometer = currentBootNumber("odometer_km")
+        val tripEnergy = currentBootNumber("trip_energy_kwh")
         val range = RemainingRangeResolver.resolve(
             ecMeanKwhPer100Km = runCatching(ecMeanKwhPer100Km).getOrNull(),
             cumulativeEnergyKwh = currentBootNumber("cumulative_energy_kwh"),
@@ -1026,7 +1034,11 @@ class TelegramEventEngine(
             batteryChargePower.takeIf { usable("battery_charge_power_kw") },
             bmsState.takeIf { usable("charging_battery_device_state") })
         val chargeEvidenceFresh = freshness == null || gunFresh || bmsFresh || powerRawFresh || timerEvaluation
+        if (state.chargingEvidenceKnown != (evidence.active != null))
+            state = state.copy(chargingEvidenceKnown = evidence.active != null)
         if (evidence.active == null) {
+            commandEta = null
+            clearTentativeChargingBaseline()
             cancelDeadline("charging", "low_power", "full")
             state = state.copy(chargingActiveCandidate = null, chargingActiveCandidateCount = 0,
                 chargingActiveCandidateSource = null, chargingLowPowerSinceMs = null, fullCandidateCount = 0)
@@ -1053,11 +1065,35 @@ class TelegramEventEngine(
         }
         val evidenceAtMs = evidenceStamp?.wallMs ?: state.detectorTiming.evaluatedWallMs
         val evidenceSourceIdentity = evidenceStamp?.identity
+        // Freeze the first observation, not the later confirmation or first percentage step.
+        if (chargeEvidenceFresh && evidence.active == true && state.chargingStartedAtMs == null &&
+            state.chargingSessionId == null && state.chargingActive != true) {
+            state = state.copy(chargingStartBoundary = evidenceStamp ?: freshness?.latestStamp(
+                "charge_gun_connected_raw", "charging_battery_device_state", "battery_charge_power_kw")
+                ?: distanceSource(evidenceAtMs))
+        }
+        val chargeStart = state.chargingStartBoundary
+        fun chargingBaseline(value: Double?, field: String): Double? {
+            if (chargeStart == null) return null
+            val source = freshness?.sourceStamp(field, freshOnly = false)
+            if (source != null && !source.compatibleContributor(chargeStart)) return null
+            return atStart(value, field, chargeStart)
+        }
+        val initialSoc = if (state.chargingStartSoc == null) chargingBaseline(soc, "soc") else null
+        val initialKwh = if (state.chargingStartEnergyKwh == null)
+            chargingBaseline(remainingEnergy, "battery_remaining_energy_kwh") else null
+        if (state.chargingStartedAtMs != null && chargeStart != null &&
+            (state.chargingStartSoc == null && initialSoc != null ||
+                state.chargingStartEnergyKwh == null && initialKwh != null)) {
+            state = state.copy(chargingStartSoc = state.chargingStartSoc ?: initialSoc,
+                chargingStartEnergyKwh = state.chargingStartEnergyKwh ?: initialKwh)
+        }
+        val starting = evidence.active == true && state.chargingStartedAtMs == null && chargeStart != null
         val stopCharging = if (chargeEvidenceFresh) confirmChargingEvidence(
             evidence = evidence,
             nowMs = evidenceAtMs,
-            soc = soc,
-            remainingEnergy = remainingEnergy,
+            soc = if (starting) initialSoc else soc,
+            remainingEnergy = if (starting) initialKwh else remainingEnergy,
             batteryChargePower = batteryChargePower,
             config = config,
             events = events,
@@ -1242,7 +1278,11 @@ class TelegramEventEngine(
             return persistedResult(events, nowMs, state != original, config)
         }
         val cachedOdometer = state.rawSourceInputs[ODOMETER_KEY]
-        val finalOdometer = snapshot.odometerKm?.takeIf { cachedOdometer?.valid != false }?.let { km ->
+        val confirmedEndKm = stored?.lastOdometerKm?.takeIf { stored.counterCoverage?.odometerEndKnown == true &&
+            "odometer_end_missing" !in stored.quality && "odometer_reset" !in stored.quality }
+        val confirmedEndSoc = validSoc(stored?.endSoc)?.takeIf { stored?.counterCoverage?.socEndKnown == true &&
+            "soc_end_missing" !in stored.quality }
+        val finalOdometer = (confirmedEndKm ?: snapshot.odometerKm?.takeIf { cachedOdometer?.valid != false })?.let { km ->
             val stamp = cachedOdometer?.takeIf { it.rawValue?.toDoubleOrNull()?.times(0.1) == km }?.stamp
             odometerPoint(km, stamp ?: distanceSource(nowMs).copy(identity = "power-off-odometer:$nowMs"))
         }
@@ -1258,15 +1298,15 @@ class TelegramEventEngine(
         if (tripId != null && state.tripParkedSinceMs == null) state = state.copy(
             tripDistance = if (finalOdometer != null || cachedOdometer?.valid == false)
                 state.tripDistance.observe(finalOdometer) else state.tripDistance,
-            tripEndSoc = validSoc(snapshot.soc)
+            tripEndSoc = confirmedEndSoc ?: validSoc(snapshot.soc)
         )
         val liveDistance = session?.distance?.let {
             if (finalOdometer != null || cachedOdometer?.valid == false) it.observe(finalOdometer) else it
         }
         val totalDistance = if (stored != null) stored.distanceKm.takeIf {
-            stored.counterCoverage?.odometerStartKnown == true && "odometer_end_missing" !in stored.quality && cachedOdometer?.valid != false &&
+            stored.counterCoverage?.odometerStartKnown == true && "odometer_end_missing" !in stored.quality &&
                 (stored.counterCoverage.odometerEndKnown == true || stored.counterCoverage.odometerEndKnown == null &&
-                    liveDistance?.completeKm != null && liveDistance.completeKm == it) &&
+                    cachedOdometer?.valid != false && liveDistance?.completeKm != null && liveDistance.completeKm == it) &&
                 liveDistance?.error == null && "odometer_reset" !in stored.quality && it != null && it in 0.0..2_000.0
         } else if (session != null) liveDistance?.completeKm
         else (state.bootTotalDistanceKm + (state.tripDistance.completeKm ?: 0.0)).takeIf {
@@ -1279,7 +1319,7 @@ class TelegramEventEngine(
         val totalStartSoc = if (stored != null) stored.startSoc.takeIf { stored.counterCoverage?.socStartKnown == true }
             else session?.startSoc ?: state.bootStartSoc
         val socValid = NormalizedFieldCatalog.soc.sourceKeys.all { state.rawSourceInputs[it]?.valid != false }
-        val totalEndSoc = validSoc(snapshot.soc ?: stored?.endSoc ?: session?.endSoc ?: state.bootEndSoc)
+        val totalEndSoc = confirmedEndSoc ?: validSoc(snapshot.soc ?: stored?.endSoc ?: session?.endSoc ?: state.bootEndSoc)
             .takeIf { value -> socValid && stored?.quality?.contains("soc_end_missing") != true &&
                 (stored == null || stored.counterCoverage?.socEndKnown == true ||
                     stored.counterCoverage?.socEndKnown == null && session?.endSoc != null && session.endSoc == value) }
@@ -1300,18 +1340,20 @@ class TelegramEventEngine(
             totalDistance?.let { exceedsThreshold(it, MIN_TRIP_DISTANCE_KM) } == true ||
             totalMetrics.dischargedKwh?.let { exceedsThreshold(it, MIN_TRIP_ENERGY_KWH) } == true ||
             (tripId != null && currentTripEnergy()?.let { exceedsThreshold(it, MIN_TRIP_ENERGY_KWH) } == true)
+        val finalVariables = tripSummaryVariables(distance, currentTripEnergy(), duration, totalDistance, totalEnergy, totalDuration,
+            state.tripStartSoc, state.tripEndSoc, totalStartSoc, totalEndSoc,
+            state.tripStartedAtMs, tripEnd, totalStart, nowMs, metrics, totalMetrics, config.language, nowMs)
         if (qualifies) addIfEnabled(
             events, config, TelegramEventType.TRIP_SUMMARY,
             "${snapshot.completionIdentity ?: sessionId ?: tripId ?: state.pendingPowerOffLocationTripId}:final_summary",
-            tripSummaryVariables(distance, currentTripEnergy(), duration, totalDistance, totalEnergy, totalDuration,
-                state.tripStartSoc, state.tripEndSoc, totalStartSoc, totalEndSoc,
-                state.tripStartedAtMs, tripEnd, totalStart, nowMs, metrics, totalMetrics, config.language, nowMs),
+            finalVariables,
             textSuffix = location?.takeIf(::isActualLocation)?.takeIf { config.sendLocation }
                 ?.let { formatLocation(it, config.navigatorMask) }?.takeIf(String::isNotEmpty),
             omitCurrent = tripId == null || !hasSummary,
             waitsForSummaryKey = state.pendingPowerOffLocationTripId
                 ?.takeIf { state.pendingPowerOffLocationPowerSessionId == sessionId }?.let { "$it:summary" },
-            tripEnergyEvidence = tripEnergyEvidence(state, metrics, finalEnergyPoint ?: state.powerEnergyPoint, totalMetrics, "off"),
+            tripEnergyEvidence = tripEnergyEvidence(state, metrics, finalEnergyPoint ?: state.powerEnergyPoint, totalMetrics, "off")
+                .withCounterEvidence(totalStartSoc, totalEndSoc, totalDistance, liveDistance, stored?.quality),
             occurredAtMs = nowMs, sourceIdentity = "power-off:$sessionId"
         )
         // This final summary owns the location; never leave a second links-only obligation.
@@ -1321,9 +1363,16 @@ class TelegramEventEngine(
             selectedLocationLinks(requireNotNull(location), config.navigatorMask).isEmpty() -> "no_navigator"
             else -> null
         }
+        if (tripId == null && sessionId != null && state.pendingPowerOffLocationPowerSessionId == sessionId) {
+            val recovered = lastTripReport(config.language) { stored }
+            if (recovered != null) state = state.copy(lastCommandTripJson = recovered.toString())
+        }
         clearPendingPowerOffLocation()
-        if (tripId != null) commandTripReport(snapshot.energySnapshot, config.language, nowMs)?.let { report ->
-            state = state.copy(lastCommandTripJson = report.put("completed", true).put("omit_current", !hasSummary).toString())
+        if (tripId != null) {
+            state = state.copy(lastCommandTripJson = JSONObject().put("variables", JSONObject(finalVariables))
+                .put("completed", true).put("omit_current", !hasSummary).put("session_id", sessionId)
+                .put("total_start_ms", totalStart).put("total_end_ms", nowMs)
+                .put("energy_reason", metrics.unavailableReason ?: JSONObject.NULL).toString())
         }
         clearTrip()
         clearPowerSessionTotals()
@@ -1635,9 +1684,7 @@ class TelegramEventEngine(
             state = state.copy(lastProgressThreshold = threshold,
                 chargingProgressBaselineSoc = currentSoc,
                 chargingProgressBaselineEnergyKwh = remainingEnergy,
-                chargingStepStartedAtMs = nowMs,
-                chargingStartSoc = state.chargingStartSoc ?: currentSoc,
-                chargingStartEnergyKwh = state.chargingStartEnergyKwh ?: remainingEnergy)
+                chargingStepStartedAtMs = nowMs)
             return false
         }
         if (threshold <= previousThreshold) return false
@@ -1744,6 +1791,7 @@ class TelegramEventEngine(
         state = state.copy(
             chargingSessionId = null,
             chargingStartedAtMs = null,
+            chargingStartBoundary = null,
             chargingStartSoc = null,
             chargingStartEnergyKwh = null,
             chargingProgressBaselineSoc = null,
@@ -1830,6 +1878,7 @@ class TelegramEventEngine(
                 occurredAtMs = tripEndAtMs,
                 sourceIdentity = "trip:$tripId",
                 tripEnergyEvidence = tripEnergyEvidence(state, tripEnergyMetrics, state.tripEndEnergyPoint, totalEnergyMetrics, "park")
+                    .withCounterEvidence(totalStartSoc, totalEndSoc, totalDistance, state.tripEndPowerSession?.distance)
             )
             if (TelegramEventType.TRIP_SUMMARY in config.enabledEvents) {
                 state = state.copy(
@@ -1923,8 +1972,8 @@ class TelegramEventEngine(
     ) {
         val step = chargeStepPercent.coerceIn(1, 99)
         val startedAtMs = state.chargingStartedAtMs ?: nowMs
-        val startSoc = state.chargingStartSoc ?: soc?.takeIf { it.isFinite() && it >= 0.0 }
-        val startEnergy = state.chargingStartEnergyKwh ?: remainingEnergy?.takeIf { it.isFinite() && it >= 0.0 }
+        val startSoc = state.chargingStartSoc ?: soc?.takeIf { state.chargingStartedAtMs == null && it.isFinite() && it >= 0.0 }
+        val startEnergy = state.chargingStartEnergyKwh ?: remainingEnergy?.takeIf { state.chargingStartedAtMs == null && it.isFinite() && it >= 0.0 }
         state = state.copy(
             chargingSessionId = UUID.randomUUID().toString(),
             chargingStartedAtMs = startedAtMs,
@@ -1933,7 +1982,7 @@ class TelegramEventEngine(
             chargingProgressBaselineSoc = state.chargingProgressBaselineSoc ?: startSoc,
             chargingProgressBaselineEnergyKwh = state.chargingProgressBaselineEnergyKwh ?: startEnergy,
             chargingStepStartedAtMs = state.chargingStepStartedAtMs ?: startedAtMs,
-            lastProgressThreshold = soc?.let { (floor(it / step) * step).toInt() },
+            lastProgressThreshold = startSoc?.let { (floor(it / step) * step).toInt() },
             fullCandidateCount = 0,
             fullSent = fullAlreadySent
         )
@@ -1941,8 +1990,13 @@ class TelegramEventEngine(
 
     private fun clearTentativeChargingBaseline() {
         if (state.chargingSessionId != null) return
+        if (state.chargingStartedAtMs == null && state.chargingStartBoundary == null &&
+            state.chargingStartSoc == null && state.chargingStartEnergyKwh == null &&
+            state.chargingProgressBaselineSoc == null && state.chargingProgressBaselineEnergyKwh == null &&
+            state.chargingStepStartedAtMs == null) return
         state = state.copy(
             chargingStartedAtMs = null,
+            chargingStartBoundary = null,
             chargingStartSoc = null,
             chargingStartEnergyKwh = null,
             chargingProgressBaselineSoc = null,
@@ -1993,8 +2047,10 @@ class TelegramEventEngine(
     }
 
     /** Pure command projection: the live detector, deadlines and report counters are untouched. */
-    internal fun commandTripReport(energy: EnergySnapshot?, language: TelegramTemplateLanguage, endAtMs: Long? = null): JSONObject? {
-        val started = state.tripStartedAtMs ?: return state.lastCommandTripJson?.let(::JSONObject)
+    internal fun commandTripReport(energy: EnergySnapshot?, language: TelegramTemplateLanguage, endAtMs: Long? = null,
+        liveBootId: String? = state.detectorTiming.bootId,
+        latestTrip: () -> com.bydcollector.collector.data.trips.TripSession? = { null }): JSONObject? {
+        val started = state.tripStartedAtMs ?: return lastTripReport(language, latestTrip)
         val end = state.tripEndedAtMs ?: endAtMs ?: energy?.observedAt?.let { TripTime.instant(it)?.toEpochMilli() }
             ?: state.lastSuccessfulPollAtMs ?: started
         val point = state.tripEndEnergyPoint ?: TelegramEnergyPoint.fromSnapshot(energy) ?: state.powerEnergyPoint
@@ -2002,23 +2058,97 @@ class TelegramEventEngine(
         val total = energyTotalMetrics(point, state.tripPowerSessionId, state.tripEndPowerSession ?: state.powerSession)
         val power = state.tripEndPowerSession ?: state.powerSession
         val distance = state.tripDistance.completeKm
+        val moving = state.tripEndedAtMs == null
+        val liveSoc = (if (power == null) state.bootEndSoc else power.endSoc).takeIf {
+            NormalizedFieldCatalog.soc.sourceKeys.all { key -> state.rawSourceInputs[key]?.let {
+                it.valid && it.stamp.bootId == state.detectorTiming.bootId && it.stamp.bootId == liveBootId &&
+                    (power?.boundary == null || it.stamp.bootId == power.boundary.bootId)
+            } == true }
+        }
+        val totalStart = power?.startedAtMs ?: state.bootTotalStartedAtMs ?: started
         val variables = tripSummaryVariables(distance, leg.netKwh, (end - started).coerceAtLeast(0),
             if (power != null) power.distance.completeKm
             else distance?.takeIf { state.bootTotalDistanceComplete }?.plus(state.bootTotalDistanceKm),
             total.netKwh, (end - (power?.startedAtMs ?: state.bootTotalStartedAtMs ?: started)).coerceAtLeast(0),
-            state.tripStartSoc, state.tripEndSoc, power?.startSoc ?: state.bootStartSoc,
-            power?.endSoc ?: state.bootEndSoc, started, end,
-            power?.startedAtMs ?: state.bootTotalStartedAtMs ?: started, end, leg, total, language, end)
+            state.tripStartSoc, if (moving) liveSoc else state.tripEndSoc, if (power != null) power.startSoc else state.bootStartSoc,
+            if (moving) liveSoc else if (power != null) power.endSoc else state.tripEndSoc, started, end,
+            totalStart, end, leg, total, language, end)
         return JSONObject().put("variables", JSONObject(variables)).put("omit_current", !state.tripSummaryCreatedInPowerSession)
+            .put("session_id", power?.id ?: state.tripPowerSessionId)
+            .put("total_start_ms", totalStart).put("total_end_ms", end)
+            .put("end_km", power?.distance?.takeIf { it.endUsable && it.error == null }?.end?.km)
+            .put("net_kwh", total.netKwh).put("covered_ms", total.coveredMs)
             .put("completed", state.tripEndedAtMs != null).put("energy_reason", leg.unavailableReason ?: JSONObject.NULL)
     }
 
-    internal fun commandChargingReport(soc: Double?, remaining: Double?, power: Double?, language: TelegramTemplateLanguage): Map<String, String> {
+    private fun lastTripReport(language: TelegramTemplateLanguage,
+        latestTrip: () -> com.bydcollector.collector.data.trips.TripSession?): JSONObject? {
+        val cached = state.lastCommandTripJson?.let(::JSONObject)
+            ?: return latestTrip()?.let { completedCommandTripReport(it, language) }
+        val values = cached.getJSONObject("variables")
+        if (!cached.has("session_id")) {
+            // Only a still-bound, completed park can identify an older unkeyed cache.
+            val power = state.powerSession ?: return cached
+            val parked = state.bootTotalEndedAtMs ?: return cached
+            if (state.tripId != null || state.pendingPowerOffLocationPowerSessionId != power.id ||
+                state.pendingPowerOffLocationTripId == null || state.bootTotalStartedAtMs != power.startedAtMs ||
+                values.optString("total_start_time") != formatLocalTime(power.startedAtMs) ||
+                values.optString("time") != formatTime(parked)) return cached
+            cached.put("session_id", power.id).put("total_start_ms", power.startedAtMs).put("total_end_ms", parked)
+            power.distance.end?.takeIf { power.distance.endUsable && power.distance.error == null &&
+                it.source.bootId == power.boundary?.bootId && it.source.wallMs <= parked }?.let {
+                cached.put("end_km", it.km)
+            }
+        }
+        if (listOf("total_soc_start", "total_soc_end", "total_distance_km", "total_net_kwh")
+                .none { values.optString(it) == "n/a" }) return cached
+        val session = latestTrip()?.takeIf { it.tripId == cached.getString("session_id") } ?: return cached
+        val start = TripTime.instant(session.startedAt)?.toEpochMilli() ?: return cached
+        val end = session.endedAt?.let { TripTime.instant(it)?.toEpochMilli() } ?: return cached
+        val parked = cached.optLong("total_end_ms", -1L)
+        if (start != cached.optLong("total_start_ms", -1L) || parked !in start..end) return cached
+        val proof = session.counterCoverage ?: return cached
+        if (proof.socStartKnown && values.optString("total_soc_start") == "n/a")
+            values.put("total_soc_start", formatNumber(validSoc(session.startSoc)))
+        // The stored OFF may be much later than P. Never extend a parked report to OFF.
+        if (parked == end) {
+            val complete = completedCommandTripReport(session, language).getJSONObject("variables")
+            if (proof.socEndKnown == true && values.optString("total_soc_end") == "n/a")
+                values.put("total_soc_end", complete.getString("total_soc_end"))
+            if (proof.odometerEndKnown == true && values.optString("total_distance_km") == "n/a")
+                values.put("total_distance_km", complete.getString("total_distance_km"))
+            if (values.optString("total_net_kwh") == "n/a" && complete.getString("total_net_kwh") != "n/a") {
+                listOf("total_discharged_kwh", "total_regenerated_kwh", "total_net_kwh", "total_energy_kwh",
+                    "total_partial", "total_partial_average", "total_net_kwh_per_100km", "total_avg_kwh_per_100km")
+                    .forEach { values.put(it, complete.getString(it)) }
+            }
+        }
+        if (proof.odometerStartKnown && "odometer_reset" !in session.quality) {
+            val distance = if (parked == end && proof.odometerEndKnown == true && "odometer_end_missing" !in session.quality)
+                session.distanceKm else nonNegativeDelta(cached.optDoubleOrNull("end_km"), session.startOdometerKm)
+            if (distance != null && distance in 0.0..2_000.0 && values.optString("total_distance_km") == "n/a")
+                values.put("total_distance_km", formatNumber(distance))
+            if (distance != null && distance in 0.0..2_000.0 && values.optString("total_distance_km") == formatNumber(distance)) {
+                val net = cached.optDoubleOrNull("net_kwh") ?: session.netKwh.takeIf { parked == end }
+                if (values.optString("total_partial") == "false" && net != null) {
+                    values.put("total_net_kwh_per_100km", formatConsumption(net, distance))
+                    values.put("total_avg_kwh_per_100km", formatConsumption(net, distance))
+                } else if (cached.optLong("covered_ms", 0L) > 0 && net != null) {
+                    values.put("total_partial_average", TelegramEnergyMetrics(netKwh = net, partial = true,
+                        coveredMs = cached.getLong("covered_ms")).partialAverage(distance))
+                }
+            }
+        }
+        return cached
+    }
+
+    internal fun commandChargingReport(soc: Double?, remaining: Double?, power: Double?, language: TelegramTemplateLanguage,
+        confirmed: Boolean? = state.chargingActive.takeIf { state.chargingEvidenceKnown }): Map<String, String> {
         val values = chargingProgressVariables(state.lastSuccessfulPollAtMs ?: 0L, soc, remaining, power, language, commandEta)
-            .mapValues { (key, value) -> if (state.chargingSessionId == null && key.startsWith("charge_") && key != "charge_type") "n/a" else value }
+            .mapValues { (key, value) -> if ((confirmed != true || state.chargingSessionId == null) && key.startsWith("charge_") && key != "charge_type") "n/a" else value }
             .toMutableMap()
         val uk = language == TelegramTemplateLanguage.UK
-        val activeSession = state.chargingActive == true && state.chargingSessionId != null
+        val activeSession = confirmed == true && state.chargingSessionId != null
         fun section(percentKey: String, energyKey: String, durationKey: String, started: Long?, title: String, durationTitle: String): String {
             if (!activeSession || started == null) return ""
             val deltas = buildList {
@@ -2048,8 +2178,8 @@ class TelegramEventEngine(
         batteryPower: Double?,
         language: TelegramTemplateLanguage
     ): Map<String, String> {
-        val startSoc = state.chargingStartSoc
-        val startEnergy = state.chargingStartEnergyKwh
+        val startSoc = state.chargingStartSoc.takeIf { state.chargingStartBoundary != null }
+        val startEnergy = state.chargingStartEnergyKwh.takeIf { state.chargingStartBoundary != null }
         val addedPercent = nonNegativeDelta(soc, startSoc)
         val addedEnergy = nonNegativeDelta(remainingEnergy, startEnergy)
         return mapOf(
@@ -2830,6 +2960,32 @@ internal fun pendingTripEnergyEvidence(state: TelegramEventState): JSONObject? =
         state, energyLegMetrics(state.tripStartEnergyPoint, state.tripEndEnergyPoint), state.powerEnergyPoint,
         energyTotalMetrics(state.powerEnergyPoint, state.tripPowerSessionId, state.powerSession), "pending"
     )
+
+private fun JSONObject.withCounterEvidence(startSoc: Double?, endSoc: Double?, distance: Double?,
+    counters: TelegramTripDistance?, quality: String? = null): JSONObject = apply {
+    put("total_soc_start_known", startSoc != null)
+    put("total_soc_end_known", endSoc != null)
+    put("total_soc_start_missing_reason", when {
+        startSoc != null -> JSONObject.NULL
+        quality?.contains("soc_start_missing") == true -> "soc_start_missing"
+        counters?.boundary == null -> "start_boundary_unconfirmed"
+        else -> "start_soc_unconfirmed"
+    })
+    put("total_soc_end_missing_reason", when {
+        endSoc != null -> JSONObject.NULL
+        quality?.contains("soc_end_missing") == true -> "soc_end_missing"
+        else -> "end_soc_unconfirmed"
+    })
+    put("total_distance_known", distance != null)
+    put("total_distance_missing_reason", when {
+        distance != null -> JSONObject.NULL
+        counters?.error != null -> counters.error
+        quality?.contains("odometer_reset") == true -> "odometer_reset"
+        quality?.contains("odometer_start_missing") == true || counters?.startComplete == false -> "odometer_start_missing"
+        quality?.contains("odometer_end_missing") == true || counters?.endUsable == false -> "odometer_end_missing"
+        else -> "coverage_unconfirmed"
+    })
+}
 
 private fun tripEnergyEvidence(
     state: TelegramEventState,

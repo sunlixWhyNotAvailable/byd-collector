@@ -97,4 +97,14 @@ internal fun normalizedCallbackSourceStamp(
 internal fun normalizedHelperSourceGeneratorId(helperGeneration: String, stream: Int, sourceEpoch: Long): String =
     "source:${callbackComponent(helperGeneration)}:$stream:$sourceEpoch"
 
+/** Stream generators encode helper generation, stream and epoch. KPI epochs are per address
+ * and their cache is cleared by KpiLiveSources on every helper replacement. */
+internal fun NormalizedSourceStamp.compatibleContributor(other: NormalizedSourceStamp): Boolean {
+    if (bootId != other.bootId) return false
+    fun streamOwner(id: String?) = id?.startsWith("source:") == true || id?.startsWith("callback:") == true
+    if (streamOwner(generatorId) || streamOwner(other.generatorId))
+        return generatorId == other.generatorId && sourceEpoch == other.sourceEpoch
+    return true
+}
+
 private fun callbackComponent(value: String): String = "${value.length}:$value"

@@ -862,6 +862,10 @@ class BusinessInputStore(
             callbackSource = callbackSource
         )
         val sourceInput = NormalizedSourceInput(reading = reading, stamp = sourceStamp, sourcePollId = null)
+        // A BUSINESS GET uses the callback queue for transport. Its separate get_event
+        // boundary proves availability after a loss, even when read on the next page.
+        val businessGet = validValue && event.stream == com.bydcollector.collector.direct.CollectorHelperProtocol.STREAM_BUSINESS &&
+            event.quality == "usable"
         val continuity = BusinessInputContinuity(
             state = if (validValue) BusinessContinuityState.AVAILABLE else BusinessContinuityState.LOST,
             stamp = sourceStamp,
@@ -880,7 +884,7 @@ class BusinessInputStore(
             callbackEvent = event,
             readings = listOf(reading),
             sourceInputs = mapOf(entry.key to sourceInput),
-            continuityUpdates = if (event.sourceEpoch != null) mapOf(entry.key to continuity) else emptyMap()
+            continuityUpdates = if (event.sourceEpoch != null && !businessGet) mapOf(entry.key to continuity) else emptyMap()
         )
     }
 
@@ -1329,8 +1333,9 @@ class BusinessInputStore(
             !BusinessInputReducer.appObservedSourceLossTargetsCurrentSource(incoming, previous, currentSource)
         ) return
         val recoveryFromUnrelatedAppLoss =
-            BusinessInputReducer.shouldAcceptCurrentSeedAfterAppObservedSourceLoss(previous, incoming, currentSource)
+            BusinessInputReducer.shouldAcceptCurrentSeedAfterAppObservedSourceLoss(previous, incoming, currentSource, key)
         if (previous != null && !recoveryFromUnrelatedAppLoss) {
+            if (BusinessInputReducer.blocksUnqualifiedReplacement(previous, incoming, key)) return
             when (NormalizedSourceOrdering.compare(incoming.stamp, previous.stamp, currentBootId())) {
                 NormalizedSourceOrder.NEWER -> Unit
                 NormalizedSourceOrder.EQUAL -> {

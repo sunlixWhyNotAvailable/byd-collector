@@ -64,7 +64,8 @@ class TelegramCoordinator internal constructor(
     private var historyRepairAttempted = false
 
     /** Runs on the existing ordered owner, without invoking a detector or making a vehicle GET. */
-    internal fun processCommands(runtime: Map<String, String>, location: () -> TelegramLocationSnapshot?, latestTrip: () -> org.json.JSONObject?) {
+    internal fun processCommands(runtime: Map<String, String>, location: () -> TelegramLocationSnapshot?,
+        latestTrip: () -> com.bydcollector.collector.data.trips.TripSession?) {
         if (!settings.isTelegramEnabled() || !settings.isTelegramCommandsEnabled()) return
         val credentials = TelegramCredentials.snapshot(settings)
         val scope = TelegramCommands.scope(credentials.token, credentials.chatId)
@@ -77,13 +78,18 @@ class TelegramCoordinator internal constructor(
                         else eventStore.normalizedCurrentState()
                     fun value(key: String) = observations.firstOrNull { it.fieldKey == key }
                         ?.takeIf(TelegramCommandReports::usable)?.valueNumber
+                    val detector = engine.state
+                    val liveBoot = com.bydcollector.collector.data.polling.LivePollSource.liveBootId
+                    val active = detector.chargingActive.takeIf { detector.chargingEvidenceKnown &&
+                        detector.detectorTiming.bootId == liveBoot }
                     val charging = engine.commandChargingReport(value("soc"), value("battery_remaining_energy_kwh"),
-                        value("battery_charge_power_kw"), language) + mapOf("charging_status" to when (engine.state.chargingActive) {
+                        value("battery_charge_power_kw"), language, active) + mapOf("charging_status" to when (active) {
                             true -> if (language == TelegramTemplateLanguage.UK) "триває" else "active"
                             false -> if (language == TelegramTemplateLanguage.UK) "не триває" else "inactive"
                             null -> "n/a"
                         })
-                    val trip = if (request.command == TelegramCommand.TRIP) (engine.commandTripReport(currentEnergySnapshot(), language) ?: latestTrip()) else null
+                    val trip = if (request.command == TelegramCommand.TRIP)
+                        engine.commandTripReport(currentEnergySnapshot(), language, liveBootId = liveBoot, latestTrip = latestTrip) else null
                     val latitude = observations.firstOrNull { it.fieldKey == "location_latitude" }?.takeIf(TelegramCommandReports::usable)
                     val longitude = observations.firstOrNull { it.fieldKey == "location_longitude" }?.takeIf(TelegramCommandReports::usable)
                     val reportLocation = if (request.command != TelegramCommand.LOCATION) null
@@ -94,7 +100,7 @@ class TelegramCoordinator internal constructor(
                     } else location()
                     val payload = TelegramCommandReports.render(request.command, request.template, language,
                         settings.telegramCommandConfig(), observations, trip, charging, runtime,
-                        reportLocation, settings.telegramNavigatorMask(), chargingActive = engine.state.chargingActive,
+                        reportLocation, settings.telegramNavigatorMask(), chargingActive = active,
                         ecMeanKwhPer100Km = ecMeanKwhPer100Km())
                     telegramStore.commands.freeze(request, payload)
                     val quality = observations.joinToString(";") { "${it.fieldKey}:${it.quality}:${it.observedAt}" }
@@ -159,11 +165,19 @@ class TelegramCoordinator internal constructor(
             val prefix = "energy:business:${page.generation}:"
             val onId = id?.takeIf { it.startsWith(prefix) }?.removePrefix(prefix)?.toLongOrNull()
             val migrated = before.initialSeedRecoveryVersion >= 2
+            val anonymousLoss = before.initialSeedRecoveryVersion < 3 && before.rawSourceInputs.values.any {
+                !it.valid && it.lostGeneration == null && it.continuityBarrier?.generatorId?.startsWith("app-source-loss:") == true
+            }
+            var sourcesOnly = false
             if (migrated) {
-                if (energy?.active != true || id == null || before.powerSession?.boundary != null ||
-                    head.trip?.confirmedPowerOn == true || onId != null && onId >= head.inputId) return true
+                val missingStart = before.powerSession?.let {
+                    before.initialSeedRecoveryVersion < 3 && (it.startSoc == null || !it.distance.startComplete)
+                } == true
                 val priorId = before.powerSession?.id ?: before.powerEnergyPoint?.powerSessionId ?: before.tripPowerSessionId
-                if (priorId != id) return true
+                sourcesOnly = energy?.active != true || id == null || priorId != id ||
+                    (before.powerSession?.boundary != null && !missingStart) ||
+                    head.trip?.confirmedPowerOn == true || onId != null && onId >= head.inputId
+                if (sourcesOnly && !anonymousLoss) return true
             }
             val activeGroup = energy?.active == true && energy.powerSessionId == before.powerEnergyPoint?.powerSessionId
             val timing = before.detectorTiming
@@ -171,7 +185,7 @@ class TelegramCoordinator internal constructor(
             val through = if (timing.bootId == boot) timing.evaluatedElapsedMs else energy?.sourceElapsedMs ?: 0L
             val config = eventConfig()
             val future = CompletableFuture.supplyAsync({
-                val saved = checkpoint(onId.takeIf { migrated })
+                val saved = checkpoint(onId.takeIf { migrated && !anonymousLoss })
                 val cursors = saved.inputs.filterKeys { it in com.bydcollector.collector.service.TelegramOrderedInput.rawSourceKeys }
                     .mapValues { (_, input) ->
                         com.bydcollector.collector.service.TelegramRawSourceCursor(input.reading.rawValue,
@@ -181,8 +195,9 @@ class TelegramCoordinator internal constructor(
                     com.bydcollector.collector.service.TelegramOrderedInput.merge(cursors, emptyList(), it.stamp, 0L,
                         boot, saved.continuity).cursors
                 } ?: cursors
-                TelegramHistoryRepair.recover(before, config, normalizer, activeGroup,
-                    boot?.let { history(it, through, saved.afterId) } ?: emptySequence(), energy, seed)
+                TelegramHistoryRepair.recover(before, config, normalizer, activeGroup && !sourcesOnly,
+                    boot?.let { history(it, through, saved.afterId) } ?: emptySequence(), energy.takeUnless { sourcesOnly },
+                    seed, powerInputId = onId)
             }, executor)
             historyJob = HistoryJob(owner, page.key, before, future)
             future.whenComplete { _, _ -> wake() }

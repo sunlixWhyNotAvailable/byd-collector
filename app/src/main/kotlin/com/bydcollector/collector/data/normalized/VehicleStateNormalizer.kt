@@ -276,7 +276,11 @@ class VehicleStateNormalizer(
                     )
                 } else latest
                 val pollIds = contributors.mapNotNull { it.sourcePollId }.distinct()
-                provisional.copy(
+                val result = if (composite && contributors.any {
+                        !it.stamp.compatibleContributor(contributors.first().stamp)
+                    }) provisional.copy(value = emptyValue(field.valueType), quality = NormalizedQuality.MISSING,
+                        reason = "incompatible_source_owner") else provisional
+                result.copy(
                     sourcePollId = pollIds.singleOrNull()
                         ?.takeIf { contributors.all { input -> input.sourcePollId == it } },
                     observedAt = Instant.ofEpochMilli(stamp.wallMs).toString(),

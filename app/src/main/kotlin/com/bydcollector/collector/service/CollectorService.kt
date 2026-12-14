@@ -44,6 +44,7 @@ import com.bydcollector.collector.data.input.BusinessPageEntry
 import com.bydcollector.collector.data.energy.BufferedEnergyStorage
 import com.bydcollector.collector.data.input.BusinessInputOrigin
 import com.bydcollector.collector.data.input.BusinessInputCheckpointKeys
+import com.bydcollector.collector.data.input.BusinessSourceCatalog
 import com.bydcollector.collector.data.input.BusinessInputContinuity
 import com.bydcollector.collector.data.local.BusinessRetention
 import com.bydcollector.collector.data.input.BusinessInputProjection
@@ -1609,7 +1610,7 @@ class CollectorService : Service() {
             val loss = pendingMainSourceLoss.peek() ?: return@repeat
             application.withBusinessDatabaseRead {
                 selectedStore.recordAppObservedSourceLoss(loss.helperGeneration, CollectorHelperProtocol.STREAM_BUSINESS,
-                    BusinessInputCheckpointKeys.ALL, loss.reason, loss.diagnostic, LivePollSource.liveBootId,
+                    BusinessSourceCatalog.keys, loss.reason, loss.diagnostic, LivePollSource.liveBootId,
                     loss.observedWallMs, loss.observedElapsedMs)
             }
             pendingMainSourceLoss.remove(loss)
@@ -1750,7 +1751,8 @@ class CollectorService : Service() {
                 prepareEnergyProjection()
                 val receipt = EnergyTelemetryProjection.receipt(
                     source.copy(identity = "business:$generation:${ref.id}"), timestamp, readings, observations,
-                    EnergyTelemetryProjection.intervalContinuity(previousInputs, previousContinuity, delta)
+                    EnergyTelemetryProjection.intervalContinuity(previousInputs, previousContinuity, delta,
+                        merged.updates, mergedContinuity.updates)
                 ).copy(businessGeneration = generation, businessInputId = ref.id,
                     evaluationBootId = source.bootId, evaluationElapsedMs = evaluatedElapsed,
                     lateRelevantSource = changedEnergy && evaluatedElapsed > source.capturedElapsedMs)
@@ -1893,9 +1895,10 @@ class CollectorService : Service() {
             val elapsed = if (evaluation.lastEvaluationBootId == source.bootId)
                 maxOf(source.capturedElapsedMs, evaluation.lastEvaluationElapsedMs ?: source.capturedElapsedMs) else source.capturedElapsedMs
             val before = BusinessInputProjection.freshInputs(inputs, source.bootId, elapsed, continuity)
-            val intervalContinuity = EnergyTelemetryProjection.intervalContinuity(inputs, continuity, delta)
             val merged = BusinessInputReducer.merge(inputs, BusinessInputProjection.incoming(delta, inputs), mergeBoot)
             val mergedContinuity = BusinessInputReducer.mergeContinuity(continuity, delta.continuityUpdates, mergeBoot, merged.inputs)
+            val intervalContinuity = EnergyTelemetryProjection.intervalContinuity(inputs, continuity, delta,
+                merged.updates, mergedContinuity.updates)
             inputs = merged.inputs
             continuity = mergedContinuity.continuity
             val fresh = BusinessInputProjection.freshInputs(inputs, source.bootId, elapsed, continuity)
@@ -5320,9 +5323,9 @@ class CollectorService : Service() {
                             },
                             "time" to com.bydcollector.collector.telegram.TelegramCommandReports.time(java.time.Instant.now().toString())
                         )
-                        coordinator.processCommands(runtime, { tripStore.commandLastLocation()?.let(::telegramLocationSnapshot) }) { tripStore.diagnosticLatestClosedSession()?.let {
-                            completedCommandTripReport(it, if (uk) com.bydcollector.collector.telegram.TelegramTemplateLanguage.UK else com.bydcollector.collector.telegram.TelegramTemplateLanguage.EN)
-                        } }
+                        coordinator.processCommands(runtime, { tripStore.commandLastLocation()?.let(::telegramLocationSnapshot) }) {
+                            tripStore.diagnosticLatestClosedSession()
+                        }
                         coordinator.flushPending()
                     }
                     mainHandler.post { scheduleTelegramTick() }

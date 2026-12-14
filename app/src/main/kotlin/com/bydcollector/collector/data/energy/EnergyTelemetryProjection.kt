@@ -9,15 +9,18 @@ import com.bydcollector.collector.data.normalized.NormalizedValueType
 import com.bydcollector.collector.data.polling.PollSampleSource
 import com.bydcollector.collector.data.input.*
 import com.bydcollector.collector.data.normalized.NormalizedSourceInput
+import com.bydcollector.collector.data.normalized.compatibleContributor
 
 object EnergyTelemetryProjection {
     /** Proof concerns the state before this journal event, not two valid endpoints. */
     fun intervalContinuity(previous: Map<String, NormalizedSourceInput>,
-        continuity: Map<String, BusinessInputContinuity>, delta: BusinessInputDelta): EnergyIntervalContinuity? {
+        continuity: Map<String, BusinessInputContinuity>, delta: BusinessInputDelta,
+        acceptedInputs: Map<String, NormalizedSourceInput> = delta.sourceInputs,
+        acceptedContinuity: Map<String, BusinessInputContinuity> = delta.continuityUpdates): EnergyIntervalContinuity? {
         // Optional charging evidence can veto a sample; its absence cannot invalidate the required sources.
         val keys = REQUIRED_KEYS
         val callbackModel = keys.any { it in continuity || previous[it]?.stamp?.sourceEpoch != null ||
-            delta.sourceInputs[it]?.stamp?.sourceEpoch != null || it in delta.continuityUpdates }
+            acceptedInputs[it]?.stamp?.sourceEpoch != null || it in acceptedContinuity }
         if (delta.ref.kind == BusinessInputKind.TIMER &&
             (callbackModel || delta.timerProof != null || delta.ref.errorCategory != null)) {
             val proof = delta.timerProof ?: return EnergyIntervalContinuity(null)
@@ -36,10 +39,11 @@ object EnergyTelemetryProjection {
         if (keys.any { it !in proven }) return unproven
         for (key in keys) {
             val old = previous.getValue(key).stamp
-            val next = delta.sourceInputs[key]?.stamp ?: delta.continuityUpdates[key]?.stamp ?: continue
+            if (!old.compatibleContributor(previous.getValue("bodywork_power_level").stamp)) return unproven
+            val next = acceptedInputs[key]?.stamp ?: acceptedContinuity[key]?.stamp ?: continue
             if (old.bootId != next.bootId || old.generatorId != next.generatorId ||
                 old.sourceEpoch == null || old.sourceEpoch != next.sourceEpoch) return unproven
-            val loss = delta.continuityUpdates[key]?.takeIf { it.state == BusinessContinuityState.LOST }
+            val loss = acceptedContinuity[key]?.takeIf { it.state == BusinessContinuityState.LOST }
             // APP-observed death and registration failures do not establish when the source stopped.
             if (loss != null && delta.callbackEvent == null && loss.reason !in EXACT_LOSS_REASONS) return unproven
         }
@@ -71,10 +75,13 @@ object EnergyTelemetryProjection {
         // A positive charger/BMS indication conflicting with a disconnected
         // plug makes coverage unknown, not a confirmed charging exclusion.
         val disconnected = connected?.not()?.takeUnless { it && (charger || charging) }
+        val voltage = usable["hv_battery_voltage_v"]
+        val current = usable["charge_current_a"]
+        val compatible = voltage?.sourceStamp?.let { v -> current?.sourceStamp?.let(v::compatibleContributor) } != false
         return EnergyReceipt(source.identity, observedAt, EnergyInput(
             source.bootId, source.capturedElapsedMs,
-            usable["hv_battery_voltage_v"]?.value?.number,
-            usable["charge_current_a"]?.value?.number,
+            voltage?.value?.number?.takeIf { compatible },
+            current?.value?.number?.takeIf { compatible },
             power?.let { it > 0 }, disconnected, external, continuity
         ))
     }

@@ -12,6 +12,7 @@ import com.bydcollector.collector.data.normalized.NormalizedSourceKind
 import com.bydcollector.collector.data.normalized.NormalizedSourceOrder
 import com.bydcollector.collector.data.normalized.NormalizedSourceOrdering
 import com.bydcollector.collector.data.normalized.NormalizedSourceStamp
+import com.bydcollector.collector.data.normalized.compatibleContributor
 import com.bydcollector.collector.data.normalized.normalizedSourceInputForPollReading
 import com.bydcollector.collector.data.normalized.normalizedSourceMatchesSeed
 import com.bydcollector.collector.diagnostics.diagnosticSha256
@@ -25,8 +26,18 @@ data class TelegramRawSourceCursor(
     val valid: Boolean = true,
     val continuityBarrier: NormalizedSourceStamp? = null,
     val continuitySeedIdentity: String? = null,
-    val continuitySeedRecordSequence: Long? = null
+    val continuitySeedRecordSequence: Long? = null,
+    val lostGeneration: String? = null,
+    val lostStream: Int? = null
 ) {
+    internal fun appLoss(): BusinessInputContinuity? {
+        val barrier = continuityBarrier ?: return null
+        if (lostGeneration == null || lostStream == null) return null
+        return BusinessInputContinuity(BusinessContinuityState.LOST, barrier, null, null, null,
+            false, "app_observed_source_loss", helperGeneration = lostGeneration, stream = lostStream)
+            .takeIf { BusinessInputReducer.isAppObservedSourceLoss(it) }
+    }
+
     fun toInput(rawKey: String) = NormalizedSourceInput(
         reading = if (valid) PollReading(rawKey, rawValue, descValue) else PollReading(rawKey, null, null),
         stamp = stamp,
@@ -49,6 +60,8 @@ data class TelegramRawSourceCursor(
         continuityBarrier?.let { put("continuity_barrier", it.toJson()) }
         putNullable("continuity_seed_identity", continuitySeedIdentity)
         putNullable("continuity_seed_record_sequence", continuitySeedRecordSequence)
+        putNullable("lost_generation", lostGeneration)
+        putNullable("lost_stream", lostStream)
     }
 
     companion object {
@@ -75,7 +88,9 @@ data class TelegramRawSourceCursor(
                 valid = if (json.has("valid")) json.optBoolean("valid") else true,
                 continuityBarrier = json.optJSONObject("continuity_barrier")?.let(::stampFromJson),
                 continuitySeedIdentity = json.optStringOrNull("continuity_seed_identity"),
-                continuitySeedRecordSequence = json.optLongOrNull("continuity_seed_record_sequence")
+                continuitySeedRecordSequence = json.optLongOrNull("continuity_seed_record_sequence"),
+                lostGeneration = json.optStringOrNull("lost_generation"),
+                lostStream = json.optLongOrNull("lost_stream")?.toInt()
             )
         }.getOrNull()
 
@@ -124,21 +139,21 @@ internal data class TelegramOrderedPollInput(
     }
 
     fun hasValid(fieldKey: String, bootId: String?): Boolean = sourceKeys(fieldKey).let { keys ->
-        keys.isNotEmpty() && keys.all { cursors[it]?.let { c -> c.valid && c.stamp.bootId == bootId } == true }
+        keys.isNotEmpty() && keys.all { cursors[it]?.let { c -> c.valid && c.stamp.bootId == bootId } == true } &&
+            (keys.size == 1 || hasCompatibleSources(fieldKey))
     }
 
     fun hasFreshSource(fieldKey: String): Boolean = hasFresh(fieldKey)
 
-    fun hasSingleBoot(fieldKey: String): Boolean {
+    fun hasCompatibleSources(fieldKey: String): Boolean {
         val keys = sourceKeys(fieldKey)
         val stamps = keys.mapNotNull { key -> inputs[key]?.takeIf { cursors[key]?.valid == true }?.stamp }
-        return stamps.size == keys.size && stamps.map { it.bootId }.distinct().size == 1
+        return stamps.isNotEmpty() && stamps.size == keys.size && stamps.all { it.compatibleContributor(stamps.first()) }
     }
 
     fun hasCurrentBoot(fieldKey: String): Boolean {
         val bootId = currentBootId ?: return false
-        val keys = sourceKeys(fieldKey)
-        return keys.isNotEmpty() && keys.all { cursors[it]?.valid == true && inputs[it]?.stamp?.bootId == bootId }
+        return hasValid(fieldKey, bootId)
     }
 
     /** Validity includes the persisted loss barriers handled by merge; age alone is not a loss. */
@@ -150,13 +165,13 @@ internal data class TelegramOrderedPollInput(
     fun sourceStamp(fieldKey: String, freshOnly: Boolean = true): NormalizedSourceStamp? {
         val keys = sourceKeys(fieldKey).filter { cursors[it]?.valid == true && (!freshOnly || it in freshSourceKeys) }
         if (keys.isEmpty()) return null
-        if (sourceKeys(fieldKey).size > 1 && !hasSingleBoot(fieldKey)) return null
+        if (sourceKeys(fieldKey).size > 1 && !hasCompatibleSources(fieldKey)) return null
         return newest(keys.mapNotNull { inputs[it]?.stamp })
     }
 
     fun latestAcceptedStamp(fieldKey: String): NormalizedSourceStamp? {
         val keys = sourceKeys(fieldKey).filter { it in acceptedSourceKeys }
-        if (keys.isEmpty() || (sourceKeys(fieldKey).size > 1 && !hasSingleBoot(fieldKey))) return null
+        if (keys.isEmpty() || (sourceKeys(fieldKey).size > 1 && !hasCompatibleSources(fieldKey))) return null
         return newest(keys.mapNotNull { inputs[it]?.stamp })
     }
 
@@ -224,6 +239,9 @@ internal object TelegramOrderedInput {
                 val bits = incoming.reading.rawInt
                 val validValue = entry != null && bits != null && DirectValueDecoders.decode(entry, bits) != null
                 val barrier = previousCursor?.continuityBarrier
+                val loss = previousCursor?.appLoss()
+                val replacement = loss != null && incoming.stamp.bootId == currentBootId &&
+                    BusinessInputReducer.mayReplaceLostHelper(loss, incoming.stamp)
                 val approvedSeed = continuityUpdates[key]?.let { update ->
                     update.state == BusinessContinuityState.AVAILABLE && update.seedValid &&
                         (barrier == null || NormalizedSourceOrdering.compare(update.stamp, barrier, currentBootId)
@@ -236,10 +254,10 @@ internal object TelegramOrderedInput {
                         it.continuitySeedRecordSequence, barrier) || normalizedSourceMatchesSeed(incoming.stamp,
                         "callback", it.continuitySeedIdentity, it.continuitySeedRecordSequence, barrier))
                 } == true
-                val qualifiedAfterBreak = barrier != null && incoming.stamp.bootId == barrier.bootId &&
+                val qualifiedAfterBreak = barrier != null && loss == null && incoming.stamp.bootId == barrier.bootId &&
                     incoming.stamp.sourceEpoch != null &&
                     NormalizedSourceOrdering.compare(incoming.stamp, barrier, currentBootId) == NormalizedSourceOrder.NEWER
-                val canUsePendingSeed = previousCursor?.valid != true && barrier != null &&
+                val canUsePendingSeed = loss == null && previousCursor?.valid != true && barrier != null &&
                     (approvedSeed || matchingStoredSeed) &&
                     // A retained pre-loss value is not the loss event. Only a newer value/loss blocks its seed.
                     (previousCursor.stamp.identity == barrier.identity ||
@@ -263,7 +281,8 @@ internal object TelegramOrderedInput {
                             valid = false,
                             continuityBarrier = barrier,
                             continuitySeedIdentity = previousCursor?.continuitySeedIdentity,
-                            continuitySeedRecordSequence = previousCursor?.continuitySeedRecordSequence
+                            continuitySeedRecordSequence = previousCursor?.continuitySeedRecordSequence,
+                            lostGeneration = previousCursor?.lostGeneration, lostStream = previousCursor?.lostStream
                         )
                         accepted += key
                     } else if (order == NormalizedSourceOrder.OLDER) {
@@ -286,6 +305,15 @@ internal object TelegramOrderedInput {
                 }
                 if (!previousCursor.valid && barrier != null) {
                     if (!qualifiedAfterBreak && !canUsePendingSeed) {
+                        // The initial GET and its confirmation may be on different pages.
+                        // Keep the candidate invisible even across a process restart.
+                        if (replacement && (previousCursor.stamp.identity == barrier.identity ||
+                            NormalizedSourceOrdering.compare(incoming.stamp, previousCursor.stamp, currentBootId) ==
+                                NormalizedSourceOrder.NEWER)) {
+                            cursors[key] = previousCursor.copy(rawValue = incoming.reading.rawValue,
+                                descValue = incoming.reading.descValue, stamp = incoming.stamp)
+                            return@forEach
+                        }
                         rejected("valid_value_behind_continuity")
                         sourceRefs += diagnosticSha256(incoming.stamp.identity)
                         keyRefs += diagnosticSha256(key)
@@ -334,16 +362,25 @@ internal object TelegramOrderedInput {
 
         continuityUpdates.filterKeys { it in rawSourceKeys }.forEach { (key, update) ->
             val cursor = cursors[key]
-            if (BusinessInputReducer.isAppObservedSourceLoss(update) &&
+            val appLoss = BusinessInputReducer.isAppObservedSourceLoss(update)
+            if (appLoss &&
                 !BusinessInputReducer.appObservedSourceLossTargetsCurrentSource(update, null, cursor?.toInput(key))) return@forEach
+            val heldLoss = cursor?.appLoss()
+            val replacementSeed = heldLoss != null && update.stamp.bootId == currentBootId &&
+                BusinessInputReducer.shouldAcceptCurrentSeedAfterAppObservedSourceLoss(heldLoss, update, cursor.toInput(key))
             cursor?.continuityBarrier?.let { barrier ->
-                if (NormalizedSourceOrdering.compare(update.stamp, barrier, currentBootId)
+                if (heldLoss != null && update.state == BusinessContinuityState.AVAILABLE &&
+                    update.stamp.bootId == barrier.bootId && !replacementSeed) return@forEach
+                val supersedesAppObservation = heldLoss != null && update.state == BusinessContinuityState.LOST &&
+                    BusinessInputReducer.mayReplaceLostHelper(heldLoss, update.stamp)
+                if (!replacementSeed && !supersedesAppObservation && NormalizedSourceOrdering.compare(update.stamp, barrier, currentBootId)
                     !in setOf(NormalizedSourceOrder.NEWER, NormalizedSourceOrder.EQUAL)) return@forEach
             }
             if (update.state == BusinessContinuityState.LOST || !update.seedValid) {
                 if (cursor == null) {
                     cursors[key] = TelegramRawSourceCursor(null, null, update.stamp, valid = false,
-                        continuityBarrier = update.stamp)
+                        continuityBarrier = update.stamp, lostGeneration = update.helperGeneration.takeIf { appLoss },
+                        lostStream = update.stream.takeIf { appLoss })
                 } else {
                     when (NormalizedSourceOrdering.compare(update.stamp, cursor.stamp, currentBootId)) {
                         NormalizedSourceOrder.NEWER,
@@ -351,7 +388,9 @@ internal object TelegramOrderedInput {
                             valid = false,
                             continuityBarrier = update.stamp,
                             continuitySeedIdentity = null,
-                            continuitySeedRecordSequence = null
+                            continuitySeedRecordSequence = null,
+                            lostGeneration = update.helperGeneration.takeIf { appLoss },
+                            lostStream = update.stream.takeIf { appLoss }
                         )
                         NormalizedSourceOrder.OLDER,
                         NormalizedSourceOrder.INCOMPARABLE -> Unit
@@ -366,7 +405,12 @@ internal object TelegramOrderedInput {
             } != null
             if (isSeed) {
                 cursors[key] = cursor!!.copy(valid = true, continuityBarrier = null,
-                    continuitySeedIdentity = null, continuitySeedRecordSequence = null)
+                    continuitySeedIdentity = null, continuitySeedRecordSequence = null,
+                    lostGeneration = null, lostStream = null)
+                if (!cursor.valid) {
+                    accepted += key
+                    fresh += key
+                }
                 return@forEach
             }
             if (cursor == null) {
@@ -381,7 +425,8 @@ internal object TelegramOrderedInput {
                     valid = false,
                     continuityBarrier = update.stamp,
                     continuitySeedIdentity = update.seedIdentity,
-                    continuitySeedRecordSequence = update.seedRecordSequence
+                    continuitySeedRecordSequence = update.seedRecordSequence,
+                    lostGeneration = null, lostStream = null
                 )
                 NormalizedSourceOrder.OLDER,
                 NormalizedSourceOrder.INCOMPARABLE -> Unit

@@ -2,6 +2,7 @@ package com.bydcollector.collector.data.input
 
 import com.bydcollector.collector.data.local.PollReading
 import com.bydcollector.collector.data.normalized.NormalizedCategory
+import com.bydcollector.collector.data.normalized.compatibleContributor
 import com.bydcollector.collector.data.normalized.NormalizedFieldCatalog
 import com.bydcollector.collector.data.normalized.NormalizedObservation
 import com.bydcollector.collector.data.normalized.NormalizedSourceInput
@@ -84,7 +85,11 @@ object BusinessInputProjection {
         if (state == null || state.stamp.bootId != bootId || input.stamp.bootId != bootId ||
             input.stamp.elapsedMs > evaluatedElapsedMs || state.stamp.elapsedMs > evaluatedElapsedMs ||
             input.reading.rawValue == null && input.reading.descValue == null) return null
-        val after = sourceAfter(input.stamp, state.stamp, bootId)
+        // An APP observation timestamps detection, not the end of a stream. Only the
+        // reducer's verified replacement proof can reopen this particular loss.
+        if (BusinessInputReducer.isAppObservedSourceLoss(state)) return null
+        val after = sourceAfter(input.stamp, state.stamp, bootId) &&
+            (state.state != BusinessContinuityState.AVAILABLE || input.stamp.compatibleContributor(state.stamp))
         val valid = state.state == BusinessContinuityState.AVAILABLE && state.seedValid &&
             (normalizedSourceMatchesSeed(input.stamp, state.seedKind, state.seedIdentity, state.seedRecordSequence, state.stamp) || after) ||
             state.state == BusinessContinuityState.LOST && after
