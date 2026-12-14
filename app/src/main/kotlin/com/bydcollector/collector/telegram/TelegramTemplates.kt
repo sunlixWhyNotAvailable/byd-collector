@@ -267,9 +267,12 @@ object TelegramBuiltInTemplates {
         for ((prefix, heading) in listOf("trip" to currentHeading, "total" to totalHeading)) {
             if (variables["${prefix}_partial"] == "true") {
                 val estimate = variables["${prefix}_partial_average"].orEmpty()
-                result = result.replace(heading, "$heading\n$warning")
-                    .replace(" ({${prefix}_net_kwh_per_100km} $unit)",
-                        if (estimate.isEmpty()) "" else " (≈ $estimate $unit)")
+                // Older cached reports have no coverage decision. Keep their original warning.
+                if (variables["${prefix}_partial_warning"] != "false") {
+                    result = result.replace(heading, "$heading\n$warning")
+                }
+                result = result.replace(" ({${prefix}_net_kwh_per_100km} $unit)",
+                    if (estimate.isEmpty()) "" else " (≈ $estimate $unit)")
             }
         }
         return result
