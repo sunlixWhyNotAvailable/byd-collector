@@ -12,18 +12,11 @@ import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.security.KeyFactory
 import java.security.KeyPair
-import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.PrivateKey
-import java.security.PublicKey
 import java.security.Signature
-import java.security.interfaces.RSAPrivateCrtKey
 import java.security.interfaces.RSAPublicKey
-import java.security.spec.PKCS8EncodedKeySpec
-import java.security.spec.RSAPublicKeySpec
-import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -133,15 +126,10 @@ class AdbLocalClient(
 
     /** Checks the existing ADB identity without creating, migrating, or prompting for a key. */
     fun checkAuthorizationReadOnly(): AdbAuthorizationResult {
-        val keyPair = loadExistingKeyPairReadOnly() ?: return AdbAuthorizationResult(
-            category = "adb_authorization_required",
-            message = "ADB key is not available; request authorization from the app UI first",
-            detail = "no existing ADB private key"
-        )
         return authorizeAcrossEndpoints(
             allowAuthorizationPrompt = false,
             timeoutMessage = "ADB authorization check timed out",
-            keyPair = keyPair
+            readOnly = true
         )
     }
 
@@ -155,7 +143,7 @@ class AdbLocalClient(
     private fun authorizeAcrossEndpoints(
         allowAuthorizationPrompt: Boolean,
         timeoutMessage: String,
-        keyPair: KeyPair? = null
+        readOnly: Boolean = false
     ): AdbAuthorizationResult {
         cancellation.throwIfCancelled()
         if (!tryAcquireAuthLock()) {
@@ -168,7 +156,7 @@ class AdbLocalClient(
         return try {
             var lastResult: AdbAuthorizationResult? = null
             for (endpoint in endpoints) {
-                val result = checkAuthorization(endpoint, allowAuthorizationPrompt, timeoutMessage, keyPair)
+                val result = checkAuthorization(endpoint, allowAuthorizationPrompt, timeoutMessage, readOnly)
                 if (!shouldTryNextEndpoint(result.category) || endpoint == endpoints.last()) return result
                 lastResult = result
             }
@@ -186,13 +174,15 @@ class AdbLocalClient(
         endpoint: AdbEndpoint,
         allowAuthorizationPrompt: Boolean,
         timeoutMessage: String,
-        keyPair: KeyPair? = null
+        readOnly: Boolean
     ): AdbAuthorizationResult {
         var use: AdbSessionUse? = null
         return try {
             // An explicit check proves current authorization, not merely an old connection flag.
-            use = acquireSession(endpoint, allowAuthorizationPrompt, fresh = true, keyPair = keyPair)
+            use = acquireSession(endpoint, allowAuthorizationPrompt, fresh = true, readOnly = readOnly)
             use.authorization
+        } catch (error: AdbKeyFailure) {
+            AdbAuthorizationResult(error.code, "ADB key verification failed (${error.code})", error.stackTraceToString())
         } catch (error: AdbAuthorizationFailed) {
             error.result.copy(detail = error.stackTraceToString())
         } catch (error: AdbOperationCancelledException) {
@@ -233,33 +223,30 @@ class AdbLocalClient(
         endpoint: AdbEndpoint,
         allowAuthorizationPrompt: Boolean,
         fresh: Boolean = false,
-        keyPair: KeyPair? = null
+        readOnly: Boolean = false
     ): AdbSessionUse {
         check(AUTH_LOCK.isHeldByCurrentThread)
         cancellation.throwIfCancelled()
         var lease: AdbSocketLease? = null
         try {
-            val keys = keyPair ?: loadOrCreateKeyPair()
-            val digest = MessageDigest.getInstance("SHA-256")
-            digest.update(keys.private.encoded)
-            val identity = digest.digest(keys.public.encoded)
             val directory = keyDir.canonicalPath
-            var session = retainedSession
-            if (session != null && (fresh || session.directory != directory || !session.identity.contentEquals(identity) ||
-                    session.endpoint != endpoint || session.socket.isClosed || session.nextStreamId == Int.MAX_VALUE)) {
-                discardSession(session)?.let { throw it }
-                session = null
+            var session = retainedSession?.takeIf {
+                !fresh && it.directory == directory && it.endpoint == endpoint &&
+                    !it.socket.isClosed && it.nextStreamId != Int.MAX_VALUE
             }
+            val keys = loadIdentity(readOnly, session?.identity)
+            if (session != null && !session.identity.contentEquals(keys.digest)) session = null
             val authorization: AdbAuthorizationResult
             if (session == null) {
+                retainedSession?.let { discardSession(it)?.let { cleanup -> throw cleanup } }
                 lease = openLocalAdbSocket(endpoint)
                 val socket = lease.socket
                 val input = socket.getInputStream()
                 val output = socket.getOutputStream()
-                authorization = connectAuthorized(socket, input, output, allowAuthorizationPrompt, keys)
+                authorization = connectAuthorized(socket, input, output, allowAuthorizationPrompt, keys.pair)
                 if (authorization.category != "adb_authorization_connected") throw AdbAuthorizationFailed(authorization)
                 cancellation.throwIfCancelled()
-                session = AdbSession(socket, input, output, directory, identity, endpoint)
+                session = AdbSession(socket, input, output, directory, keys.digest, endpoint)
                 retainedSession = session
             } else {
                 lease = cancellation.register(session.socket)
@@ -322,9 +309,14 @@ class AdbLocalClient(
     }
 
     fun keyFingerprint(): String {
-        val publicKey = loadOrCreateKeyPair().public.encoded
-        val digest = MessageDigest.getInstance("SHA-256").digest(publicKey)
-        return digest.joinToString(separator = "") { byte -> "%02x".format(byte.toInt() and 0xff) }
+        check(tryAcquireAuthLock()) { "ADB auth lock timeout" }
+        try {
+            val publicKey = loadIdentity().pair.public.encoded
+            val digest = MessageDigest.getInstance("SHA-256").digest(publicKey)
+            return digest.joinToString(separator = "") { byte -> "%02x".format(byte.toInt() and 0xff) }
+        } finally {
+            AUTH_LOCK.release()
+        }
     }
 
     private fun openLocalAdbSocket(endpoint: AdbEndpoint): AdbSocketLease {
@@ -373,6 +365,7 @@ class AdbLocalClient(
             throw IllegalStateException("adb_authorization_unavailable: ADB auth lock timeout")
         }
         try {
+            val keys = loadIdentity()
             var lastError: Throwable? = null
             for (endpoint in endpoints) {
                 var lease: AdbSocketLease? = null
@@ -381,7 +374,7 @@ class AdbLocalClient(
                     val socket = lease.socket
                     val input = socket.getInputStream()
                     val socketOutput = socket.getOutputStream()
-                    val authResult = connectAuthorized(socket, input, socketOutput, allowAuthorizationPrompt)
+                    val authResult = connectAuthorized(socket, input, socketOutput, allowAuthorizationPrompt, keys.pair)
                     if (authResult.category != "adb_authorization_connected") {
                         throw IllegalStateException("${authResult.category}: ${authResult.message}")
                     }
@@ -447,10 +440,9 @@ class AdbLocalClient(
         input: InputStream,
         output: OutputStream,
         allowAuthorizationPrompt: Boolean,
-        existingKeyPair: KeyPair? = null
+        keyPair: KeyPair
     ): AdbAuthorizationResult {
         cancellation.throwIfCancelled()
-        val keyPair = existingKeyPair ?: loadOrCreateKeyPair()
         writePacket(output, COMMAND_CNXN, ADB_VERSION, ADB_MAX_DATA, ADB_BANNER.toByteArray())
         eventSink?.invoke(
             "adb_cnxn_sent",
@@ -711,78 +703,20 @@ class AdbLocalClient(
         }
     }
 
-    private fun loadOrCreateKeyPair(): KeyPair {
-        val privateFile = File(keyDir, "adb_key.priv")
-        val publicFile = File(keyDir, "adb_key.pub")
-        keyDir.mkdirs()
-        //keeps the same adb identity across app updates so the user grant remains stable
-        migrateLegacyAdbKeyIfPresent(privateFile, publicFile)
-        if (privateFile.exists()) {
-            return try {
-                val keyFactory = KeyFactory.getInstance("RSA")
-                val privateKey = keyFactory.generatePrivate(PKCS8EncodedKeySpec(privateFile.readBytes()))
-                val publicKey = if (publicFile.exists()) {
-                    keyFactory.generatePublic(X509EncodedKeySpec(publicFile.readBytes()))
-                } else {
-                    derivePublicKey(keyFactory, privateKey).also { publicFile.writeBytes(it.encoded) }
-                }
-                KeyPair(publicKey, privateKey)
-            } catch (error: Exception) {
-                throw IllegalStateException("Stored ADB key is invalid; refusing automatic replacement", error)
-            }
-        }
-
-        val generator = KeyPairGenerator.getInstance("RSA")
-        generator.initialize(2048)
-        return generator.generateKeyPair().also { keyPair ->
-            privateFile.writeBytes(keyPair.private.encoded)
-            publicFile.writeBytes(keyPair.public.encoded)
-        }
-    }
-
-    private fun loadExistingKeyPairReadOnly(): KeyPair? {
-        val privateFile = File(keyDir, "adb_key.priv")
-        val parent = keyDir.parentFile ?: return null
-        val legacyPrivateFile = File(parent, "bydhud_adb_private.pk8")
-        val privateSource = when {
-            privateFile.isFile -> privateFile
-            legacyPrivateFile.isFile -> legacyPrivateFile
-            else -> return null
-        }
-        return try {
-            val keyFactory = KeyFactory.getInstance("RSA")
-            val privateKey = keyFactory.generatePrivate(PKCS8EncodedKeySpec(privateSource.readBytes()))
-            val publicFile = File(keyDir, "adb_key.pub")
-            val publicKey = if (privateSource == privateFile && publicFile.isFile) {
-                keyFactory.generatePublic(X509EncodedKeySpec(publicFile.readBytes()))
-            } else {
-                derivePublicKey(keyFactory, privateKey)
-            }
-            KeyPair(publicKey, privateKey)
-        } catch (error: Exception) {
-            throw IllegalStateException("Stored ADB key is invalid; refusing automatic replacement", error)
-        }
-    }
-
-    private fun migrateLegacyAdbKeyIfPresent(privateFile: File, publicFile: File) {
-        if (privateFile.exists()) return
-        val legacyPrivateFile = File(keyDir.parentFile ?: return, "bydhud_adb_private.pk8")
-        if (!legacyPrivateFile.exists()) return
-        legacyPrivateFile.copyTo(privateFile, overwrite = false)
-        if (publicFile.exists()) publicFile.delete()
-        eventSink?.invoke(
-            "adb_key_migrated",
-            "Migrated legacy ADB private key",
-            "source=bydhud_adb_private.pk8 target=${privateFile.absolutePath}"
+    private fun loadIdentity(readOnly: Boolean = false, verifiedDigest: ByteArray? = null): AdbKeyStore.Identity {
+        check(AUTH_LOCK.isHeldByCurrentThread)
+        cancellation.throwIfCancelled()
+        val keys = AdbKeyStore(keyDir, cancellation).load(readOnly, verifiedDigest)
+            ?: throw AdbAuthorizationFailed(AdbAuthorizationResult(
+                category = "adb_authorization_required",
+                message = "ADB key is not available; request authorization from the app UI first",
+                detail = "no existing ADB private key"
+            ))
+        cancellation.throwIfCancelled()
+        if (keys.migrated) eventSink?.invoke(
+            "adb_key_migrated", "Migrated legacy ADB private key", "source=bydhud_adb_private.pk8"
         )
-    }
-
-    private fun derivePublicKey(keyFactory: KeyFactory, privateKey: PrivateKey): PublicKey {
-        val rsaPrivateKey = privateKey as? RSAPrivateCrtKey
-            ?: throw IllegalStateException("ADB private key does not include RSA CRT public parameters")
-        return keyFactory.generatePublic(
-            RSAPublicKeySpec(rsaPrivateKey.modulus, rsaPrivateKey.publicExponent)
-        )
+        return keys
     }
 
     private fun signToken(privateKey: PrivateKey, token: ByteArray): ByteArray {

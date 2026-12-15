@@ -299,6 +299,11 @@ class RuntimeLauncherActivity : ComponentActivity() {
         onRepairRequired()
         val client = AdbLocalClient(File(filesDir, "adb_keys"))
         val authorization = client.checkAuthorizationReadOnly()
+        if (authorization.category.startsWith("adb_key_")) {
+            (applicationContext as BydCollectorApplication).recordUpdateEvent(
+                "client_install_adb_key_failed", authorization.detail
+            )
+        }
         check(authorization.category == "adb_authorization_connected") { authorization.message }
         val apk = applicationInfo.sourceDir
         val quote = { value: String -> "'" + value.replace("'", "'\\''") + "'" }
