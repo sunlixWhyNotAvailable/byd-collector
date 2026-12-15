@@ -43,7 +43,8 @@ public final class Apn3Manager implements AutoCloseable {
     private Apn3Routes guard;
     private Apn3Link link;
     private String token = "";
-    private boolean capable, verifyPaths;
+    private String capability = "pending";
+    private boolean verifyPaths;
     private final Set<String> retiring = new HashSet<>();
     private String lastRejection = "";
     private String lastSent = "";
@@ -108,6 +109,9 @@ public final class Apn3Manager implements AutoCloseable {
 
     private void configure(IBinder callback, int pid, long start, boolean selected, boolean connected) throws Exception {
         if (closed) return;
+        if (selected && (!enabled || listener != callback) && !"found".equals(capability)) {
+            capability = "pending";
+        }
         if (listener != callback) {
             IBinder.DeathRecipient next = () -> {
                 if (!closed) worker.execute(() -> {
@@ -175,18 +179,30 @@ public final class Apn3Manager implements AutoCloseable {
         guard = monitor;
     }
 
+    private String serviceStatus() {
+        return !enabled ? "disabled" : "found".equals(capability) ? "found" : "failed";
+    }
+
     private void reconcile() {
         if (closed) return;
         boolean failed = false;
         try {
             initialize();
-            if (enabled && !capable) {
-                platform.capability();
-                capable = true;
+            // The service can be available while Wi-Fi/APN2 still owns the transport.
+            if (enabled && "pending".equals(capability)) {
+                try {
+                    platform.capability();
+                    capability = "found";
+                } catch (Exception error) {
+                    capability = "failed";
+                    failure("capability", error);
+                }
             }
+            boolean capable = "found".equals(capability);
             boolean ordinary = wifi || (enabled && platform.ordinaryAvailable());
-            Apn3Link next = eligible() && !ordinary ? platform.discover(0) : null;
-            String reason = eligible() && !ordinary && next == null ? platform.rejection : "";
+            boolean checkLink = capable && eligible() && !ordinary;
+            Apn3Link next = checkLink ? platform.discover(0) : null;
+            String reason = checkLink && next == null ? platform.rejection : "";
             if (!reason.equals(lastRejection)) {
                 if (!reason.isEmpty()) log.accept("unavailable", reason);
                 lastRejection = reason;
@@ -203,7 +219,7 @@ public final class Apn3Manager implements AutoCloseable {
                 }
             }
             verifyPaths = false;
-            if (enabled && (ordinary || power > 0 || (eligible() && next == null) || (lost && next != null))) {
+            if (enabled && (ordinary || power > 0 || (checkLink && next == null) || (lost && next != null))) {
                 guard.drain();
             }
             if (lost) {
@@ -217,16 +233,16 @@ public final class Apn3Manager implements AutoCloseable {
             }
             if (link == null) guard.recover();
             for (String key : new ArrayList<>(retiring)) release(key);
-            publish(link != null ? "found" : eligible() && !ordinary ? "failed" : "waiting");
+            publish(serviceStatus());
         } catch (Exception error) {
             failed = true;
             failure("reconcile", error);
             link = null;
             token = "";
-            try { publish("failed"); } catch (Exception notification) {
+            try { publish(serviceStatus()); } catch (Exception notification) {
                 failure("notification", notification);
                 // A damaged registry must not leave an ACTIVE token in APP or shell.
-                try { deliver(new JSONObject().put("token", "").put("source", "").put("status", "failed")); }
+                try { deliver(new JSONObject().put("token", "").put("source", "").put("status", serviceStatus())); }
                 catch (Exception delivery) { failure("retirement_notification", delivery); }
             }
         } finally {
@@ -236,7 +252,7 @@ public final class Apn3Manager implements AutoCloseable {
                 retry = worker.schedule(() -> {
                     verifyPaths = true;
                     reconcile();
-                }, failed || eligible() && link == null ? 5 : 30, TimeUnit.SECONDS);
+                }, failed || "found".equals(capability) && eligible() && link == null ? 5 : 30, TimeUnit.SECONDS);
             }
         }
     }

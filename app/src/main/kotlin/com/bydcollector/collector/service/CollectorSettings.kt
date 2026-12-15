@@ -1423,8 +1423,10 @@ class CollectorSettings(
         recordEvent("screen_off_after_recovery_changed", "Screen-off after recovery enabled=$enabled")
     }
 
+    internal fun apn3Request(): Long = prefs.getLong(KEY_APN3_REQUEST, 0L)
+
     fun wakeDiscoveryStatus(): String = if (isApn3Enabled()) {
-        "apn3_" + com.bydcollector.collector.apn3.Apn3Client.status
+        "apn3_" + com.bydcollector.collector.apn3.Apn3Client.statusFor(apn3Request())
     } else com.bydcollector.collector.keepalive.WakeDiscoveryStatus.cached(prefs, isKeepMobileDataEnabled())
 
     fun hasPendingWifiPolicy(): Boolean = !isUserShutdownRequested() &&
@@ -1726,12 +1728,17 @@ class CollectorSettings(
             val selected = mode ?: cellularMode(prefs)
             require(selected in CELLULAR_OFF..CELLULAR_APN3)
             val apn2 = selected == CELLULAR_APN2
+            // The service may see only the final setting after a quick APN3 → APN2 → APN3.
+            if (selected == CELLULAR_APN3 && cellularMode(prefs) != CELLULAR_APN3) {
+                edit.putLong(KEY_APN3_REQUEST, Math.addExact(prefs.getLong(KEY_APN3_REQUEST, 0L), 1L))
+            }
             edit.putBoolean(KEY_KEEP_WIFI, useWifi).putInt(KEY_CELLULAR_MODE, selected)
                 .putBoolean(KEY_KEEP_MOBILE_DATA, apn2)
             com.bydcollector.collector.keepalive.WifiPolicyState.stageToggle(prefs, edit, useWifi)
             com.bydcollector.collector.keepalive.WakeDiscoveryRequest.stage(prefs, edit, apn2)
         }
 
+        private const val KEY_APN3_REQUEST = "apn3DiscoveryRequest"
         const val KEY_CELLULAR_MODE = "cellularRecoveryMode"
         const val KEY_KEEP_WIFI = "keepWifi"
         const val KEY_KEEP_MOBILE_DATA = "keepMobileData"

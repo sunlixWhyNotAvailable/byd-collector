@@ -3023,7 +3023,7 @@ private fun ExtraTab(
                         state?.keepMobileDataEnabled == true -> 1
                         else -> 0
                     }
-                    Row(Modifier.fillMaxWidth().heightIn(min = 42.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth().padding(top = 8.dp).heightIn(min = 42.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(if (uk) "Відновлювати стільниковий зв’язок" else "Restore cellular connection",
                             color = LocalBydPalette.current.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
                             maxLines = 2, modifier = Modifier.weight(1f).padding(end = 8.dp))
@@ -3036,32 +3036,24 @@ private fun ExtraTab(
                         } else {
                             "APN2 wakes the tablet and may increase power consumption.\n" +
                                 "APN3 transfers data without waking the tablet. Support depends on the vehicle firmware."
-                        }, color = LocalBydPalette.current.muted, fontSize = 12.sp, lineHeight = 16.sp
+                        }, color = LocalBydPalette.current.muted, fontSize = 12.sp, lineHeight = 16.sp,
+                        modifier = Modifier.padding(bottom = if (mode == 0) 6.dp else 0.dp)
                     )
-                    val discovery = state?.wakeDiscoveryStatus.orEmpty()
-                    Text(
-                        when (mode) {
-                            2 -> when (discovery) {
-                                "apn3_found" -> if (uk) "Інтерфейс APN3 виявлено" else "APN3 interface detected"
-                                "apn3_failed" -> if (uk) "APN3 недоступний" else "APN3 unavailable"
-                                "apn3_waiting" -> if (uk) "Очікування умов для APN3" else "Waiting for APN3 conditions"
-                                else -> if (uk) "Перевірка APN3…" else "Checking APN3…"
-                            }
-                            1 -> when (discovery) {
-                                "found" -> strings.wakeDiscoveryFound
-                                "failed" -> strings.wakeDiscoveryFailed
-                                else -> strings.wakeDiscoveryPending
-                            }
-                            else -> if (uk) "Відновлення вимкнено" else "Cellular recovery is off"
-                        },
-                        color = when (discovery) {
-                            "found", "apn3_found" -> LocalBydPalette.current.green
-                            "failed", "apn3_failed" -> LocalBydPalette.current.red
-                            else -> LocalBydPalette.current.muted
-                        },
-                        fontSize = 12.sp, lineHeight = 16.sp,
-                        modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 6.dp)
-                    )
+                    if (mode != 0) {
+                        val palette = LocalBydPalette.current
+                        val status = state?.wakeDiscoveryStatus.orEmpty()
+                        val (label, color) = if (mode == 2) when (status) {
+                            "apn3_found" -> (if (uk) "Служба APN3 доступна" else "APN3 service available") to palette.green
+                            "apn3_failed" -> (if (uk) "Служба APN3 недоступна" else "APN3 service unavailable") to palette.red
+                            else -> (if (uk) "Перевірка доступності служби APN3…" else "Checking APN3 service availability…") to palette.yellow
+                        } else when (status) {
+                            "found" -> strings.wakeDiscoveryFound to palette.green
+                            "failed" -> strings.wakeDiscoveryFailed to palette.red
+                            else -> strings.wakeDiscoveryPending to palette.muted
+                        }
+                        Text(label, color = color, fontSize = 12.sp, lineHeight = 16.sp,
+                            modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 6.dp))
+                    }
                     Box(Modifier.fillMaxWidth().height(1.dp).background(LocalBydPalette.current.border))
                     val screenOffEnabled = mode == 1
                     Box(Modifier.alpha(if (screenOffEnabled) 1f else 0.62f)) {

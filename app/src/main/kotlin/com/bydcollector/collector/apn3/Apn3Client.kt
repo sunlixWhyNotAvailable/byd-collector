@@ -4,15 +4,19 @@ import android.content.Context
 import android.net.*
 import android.os.*
 import android.util.Log
+import com.bydcollector.collector.BydCollectorApplication
 import com.bydcollector.collector.direct.CollectorHelperProtocol
 import com.bydcollector.collector.data.direct.DirectVehicleHelperClient
 import com.bydcollector.collector.ha.tailscale.HaTailscaleRuntime
 import com.bydcollector.collector.runtime.RuntimeEndpoint
+import com.bydcollector.collector.util.diagnosticDetail
 import org.json.JSONObject
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicReference
 
 /** The application keeps its socket identity. Only IPv4 destinations cross the private Binder. */
 internal object Apn3Client {
@@ -22,13 +26,55 @@ internal object Apn3Client {
     private var callback: Binder? = null
     private var connectivity: ConnectivityManager? = null
     private var registered = false
-    private var selected = false
+    // Arm the UI deadline at selection time, even if a previous Binder call is still blocked.
+    @Volatile private var requested: Discovery? = null
+    private var discovery: Discovery? = null // Worker-owned activation for the current callback.
+    private val selected get() = discovery != null
     private var owner: Any? = null
     private var context: Context? = null
     private var onChange: (() -> Unit)? = null
     private val pending = LinkedHashSet<Apn3Lease>()
-    @Volatile var status = "pending"
-        private set
+    // Independent of the Binder worker: even a stuck CONFIGURE must leave the UI bounded.
+    private val deadlines by lazy { Handler(Looper.getMainLooper()) }
+    private class Discovery(val id: Long, val app: Context) : Runnable {
+        val state = AtomicReference("pending")
+        @Volatile var lastFailure: Exception? = null
+
+        override fun run() {
+            if (requested !== this || !state.compareAndSet("pending", "failed")) return
+            RuntimeEndpoint.changed(app)
+            val error = TimeoutException("APN3 service check exceeded 10000 ms (request=$id)")
+            lastFailure?.let { error.initCause(it) }
+            recordFailure(app, "discovery_timeout", error)
+        }
+
+        fun complete(value: String) {
+            deadlines.removeCallbacks(this)
+            if (state.getAndSet(value) != value) RuntimeEndpoint.changed(app)
+        }
+    }
+
+    private fun recordFailure(app: Context, stage: String, error: Exception) {
+        Log.e("CollectorApn3", stage, error)
+        try {
+            (app as BydCollectorApplication).operationalEventJournal.tryAppend(
+                java.time.Instant.now().toString(), SystemClock.elapsedRealtime(),
+                "apn3_client_error", stage, error.diagnosticDetail("stage=$stage"))
+        } catch (storage: Exception) {
+            error.addSuppressed(storage)
+            Log.e("CollectorApn3", "Cannot retain $stage", error)
+        }
+    }
+
+    fun statusFor(id: Long): String = requested?.takeIf { it.id == id }?.state?.get() ?: "pending"
+
+    private fun startDiscovery(id: Long?, app: Context) {
+        requested?.let { deadlines.removeCallbacks(it) }
+        requested = id?.let { Discovery(it, app) }
+        requested?.let { deadlines.postDelayed(it, 10_000L) }
+        RuntimeEndpoint.changed(app)
+    }
+
     @Volatile private var snapshot = Path()
     internal data class Path(val token: String = "", val source: String = "", val pins: Set<String> = emptySet()) {
         companion object {
@@ -41,24 +87,31 @@ internal object Apn3Client {
     }
 
     fun current(): Path = snapshot
-    fun configure(service: Any, app: Context, enabled: Boolean, notify: () -> Unit) {
+    @Synchronized fun configure(service: Any, app: Context, request: Long?, notify: () -> Unit) {
+        owner = service
+        val application = app.applicationContext
+        if (requested?.id != request) startDiscovery(request, application)
         worker.execute {
-            owner = service
-            context = app.applicationContext
+            context = application
             onChange = notify
-            if (selected == enabled && (!enabled || helper != null)) return@execute
-            selected = enabled
+            val next = requested
+            if (discovery !== next) {
+                discovery = next
+                callback = null // Invalidate the helper's lastSent even for an identical result.
+            } else if (next == null || helper != null) return@execute
             refresh()
         }
     }
 
-    fun detach(service: Any) {
+    @Synchronized fun detach(service: Any) {
+        if (owner !== service) return
+        owner = null
+        requested?.let { startDiscovery(null, it.app) }
         worker.execute {
-            if (owner !== service) return@execute
-            owner = null
             onChange = null
             if (selected) {
-                selected = false
+                discovery = null
+                callback = null
                 refresh()
             }
         }
@@ -80,11 +133,7 @@ internal object Apn3Client {
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = wake()
     } }
 
-    private fun publish(path: Path, state: String) {
-        if (status != state) {
-            status = state
-            context?.let { RuntimeEndpoint.changed(it) }
-        }
+    private fun publish(path: Path) {
         val previous = snapshot
         if (previous == path) return
         snapshot = path
@@ -95,31 +144,47 @@ internal object Apn3Client {
     }
 
     private fun observe(binder: IBinder) {
-        if (helper === binder) return
-        val recipient = IBinder.DeathRecipient {
-            worker.execute {
-                if (helper !== binder) return@execute
-                helper = null
-                callback = null
-                publish(Path(), "pending")
-                if (selected || pending.isNotEmpty()) refresh()
+        if (helper === binder && callback != null) return
+        if (helper !== binder) {
+            val recipient = IBinder.DeathRecipient {
+                worker.execute {
+                    if (helper !== binder) return@execute
+                    helper = null
+                    callback = null
+                    synchronized(this@Apn3Client) {
+                        val active = discovery
+                        // A helper restart must not extend an already running deadline.
+                        if (active != null && active === requested && active.state.get() != "pending") {
+                            startDiscovery(active.id, active.app)
+                            discovery = requested
+                        }
+                    }
+                    publish(Path())
+                    if (selected || pending.isNotEmpty()) refresh()
+                }
             }
+            binder.linkToDeath(recipient, 0)
+            death?.let { old -> helper?.takeIf { it.isBinderAlive }?.unlinkToDeath(old, 0) }
+            helper = binder
+            death = recipient
         }
-        binder.linkToDeath(recipient, 0)
-        death?.let { old -> helper?.takeIf { it.isBinderAlive }?.unlinkToDeath(old, 0) }
-        helper = binder
-        death = recipient
         callback = object : Binder() {
             override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
                 if (code != 1 || getCallingUid() != 2000) return false
                 data.enforceInterface(Apn3Manager.CALLBACK)
                 val value = data.readString() ?: return false
                 worker.execute {
-                    if (helper === binder) try {
+                    if (helper !== binder || callback !== this || discovery !== requested) return@execute
+                    try {
                         val response = JSONObject(value)
                         val next = Path.parse(response)
-                        if (selected || next.token.isEmpty()) publish(next, response.getString("status"))
-                    } catch (error: Exception) { Log.e("CollectorApn3", "state", error) }
+                        val status = response.getString("status")
+                        if (selected && (status == "found" || status == "failed")) discovery?.complete(status)
+                        if (selected || next.token.isEmpty()) publish(next)
+                    } catch (error: Exception) {
+                        discovery?.lastFailure = error
+                        recordFailure(checkNotNull(context), "state", error)
+                    }
                 }
                 return true
             }
@@ -130,7 +195,7 @@ internal object Apn3Client {
     @Suppress("DEPRECATION")
     private fun refresh() {
         retry?.cancel(false)
-        if (!selected) publish(Path(pins = snapshot.pins), "pending")
+        if (!selected) publish(Path(pins = snapshot.pins))
         try {
             val manager = connectivity ?: context?.getSystemService(ConnectivityManager::class.java)?.also { connectivity = it }
             // Observer failure must not block disable, retirement, or the shell's independent check.
@@ -161,7 +226,8 @@ internal object Apn3Client {
                 retired.remove()
             }
         } catch (error: Exception) {
-            Log.e("CollectorApn3", "configure", error)
+            discovery?.lastFailure = error
+            recordFailure(checkNotNull(context), "configure", error)
             retry?.cancel(false)
             if (selected || pending.isNotEmpty() || helper != null) {
                 retry = worker.schedule(::refresh, 5, TimeUnit.SECONDS)

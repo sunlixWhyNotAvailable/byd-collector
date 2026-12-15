@@ -2445,7 +2445,7 @@ class CollectorService : Service() {
 
     private fun reconcileApn3() {
         com.bydcollector.collector.apn3.Apn3Client.configure(this, applicationContext,
-            settings.isApn3Enabled() && !settings.isUserShutdownRequested()) {
+            if (settings.isApn3Enabled() && !settings.isUserShutdownRequested()) settings.apn3Request() else null) {
             postTelegramNetworkRecoveryHint(telegramWorkGeneration.get(), telegramNetworkRecoveryRevision.incrementAndGet())
         }
     }

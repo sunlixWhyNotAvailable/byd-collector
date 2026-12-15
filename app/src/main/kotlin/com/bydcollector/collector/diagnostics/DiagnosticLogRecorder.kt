@@ -673,6 +673,51 @@ object DiagnosticLogRecorder {
         return status
     }
 
+    private fun businessQueueSnapshot(db: SQLiteDatabase): List<String> {
+        // One read-only statement ties the checkpoint, totals and sample to one SQLite snapshot.
+        // LEFT JOIN retains the checkpoint and zero count even when the queue is empty.
+        val sql = """
+            SELECT m.*, totals.pending_count, totals.oldest_pending_wall_ms,
+                   j.id, j.input_kind, j.source_identity, j.acquired_wall_ms,
+                   j.acquired_elapsed_ms, j.quality, j.error_category, j.error_message
+            FROM business_input_meta m
+            CROSS JOIN (
+                SELECT COUNT(*) AS pending_count, COALESCE(MIN(acquired_wall_ms), 0) AS oldest_pending_wall_ms
+                FROM business_input_journal
+                WHERE id > (SELECT completed_input_id FROM business_input_meta WHERE singleton = 1)
+            ) totals
+            LEFT JOIN (
+                SELECT id, input_kind, source_identity, acquired_wall_ms, acquired_elapsed_ms,
+                       quality, error_category, error_message
+                FROM business_input_journal
+                WHERE id > (SELECT completed_input_id FROM business_input_meta WHERE singleton = 1)
+                ORDER BY id LIMIT 64
+            ) j ON 1
+            WHERE m.singleton = 1
+            ORDER BY j.id
+        """.trimIndent()
+        return db.rawQuery(sql, null).use { cursor ->
+            check(cursor.moveToFirst()) { "Missing BUSINESS queue checkpoint" }
+            // A CursorWindow refill would re-execute the statement against a newer queue.
+            val window = (cursor as? android.database.CrossProcessCursor)?.window
+            check(window == null || window.numRows == cursor.count) { "BUSINESS sample exceeds one cursor window" }
+            val columns = cursor.columnNames
+            val count = cursor.getColumnIndexOrThrow("pending_count")
+            val oldest = cursor.getColumnIndexOrThrow("oldest_pending_wall_ms")
+            val id = cursor.getColumnIndexOrThrow("id")
+            fun row(indices: IntRange) = JSONObject().apply {
+                for (i in indices) put(columns[i], if (cursor.isNull(i)) JSONObject.NULL else cursor.getString(i))
+            }
+            buildList {
+                add("pending_count=${cursor.getLong(count)} oldest_pending_wall_ms=${cursor.getLong(oldest)}")
+                add("business_input_meta=${row(0 until count)}")
+                do {
+                    if (!cursor.isNull(id)) add("pending_input=${row(id until columns.size)}")
+                } while (cursor.moveToNext())
+            }
+        }
+    }
+
     private fun writeBusinessRuntimeEvidence(context: Context, runDir: File): String {
         val output = File(runDir, "business_runtime.txt")
         val lines = mutableListOf("captured_at=${timestampIso()}")
@@ -698,9 +743,7 @@ object DiagnosticLogRecorder {
                 val wal = File(file.absolutePath + "-wal").length()
                 lines += "db_bytes=${file.length()} wal_bytes=$wal combined_bytes=${file.length()+wal} available_bytes=${file.usableSpace}"
                 lines += "pages=$pages free_pages=$free page_size=$size used_bytes=${(pages-free)*size}"
-                val pending = "FROM business_input_journal WHERE id>(SELECT completed_input_id FROM business_input_meta)"
-                lines += "pending_count=" + count("SELECT COUNT(*) $pending") +
-                    " oldest_pending_wall_ms=" + count("SELECT COALESCE(MIN(acquired_wall_ms),0) $pending")
+                lines += businessQueueSnapshot(db)
                 if (count("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='business_usage'") > 0L) {
                     db.rawQuery("SELECT scanned,removed FROM business_retention", null).use { c ->
                         if (c.moveToFirst()) lines += "retention_scanned=${c.getLong(0)} retired_rows=${c.getLong(1)} ttl_hours=48"
@@ -721,7 +764,7 @@ object DiagnosticLogRecorder {
                     }
                 }
                 val tables = listOf(
-                    "business_runtime_cutover", "business_legacy_replay", "business_input_meta",
+                    "business_runtime_cutover", "business_legacy_replay",
                     "business_input_source_checkpoints", "business_input_source_continuity"
                 )
                 for (table in tables) db.rawQuery("SELECT * FROM $table LIMIT 128", null).use { cursor ->
@@ -734,13 +777,6 @@ object DiagnosticLogRecorder {
                 val projectionsExist = db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='business_main_projections'", null).use { it.moveToFirst() }
                 if (projectionsExist) db.rawQuery("SELECT page_key,destination_generation FROM business_main_projections ORDER BY rowid LIMIT 64", null).use { cursor ->
                     while (cursor.moveToNext()) lines += "pending_main_projection=${cursor.getString(0)} destination=${cursor.getString(1)}"
-                }
-                db.rawQuery("SELECT id,input_kind,source_identity,acquired_wall_ms,acquired_elapsed_ms,quality,error_category,error_message FROM business_input_journal WHERE id>(SELECT completed_input_id FROM business_input_meta WHERE singleton=1) ORDER BY id LIMIT 64", null).use { cursor ->
-                    while (cursor.moveToNext()) lines += "pending_input=" + JSONObject().apply {
-                        cursor.columnNames.forEachIndexed { index, column ->
-                            put(column, if (cursor.isNull(index)) JSONObject.NULL else cursor.getString(index))
-                        }
-                    }.toString()
                 }
                 "ok"
             }

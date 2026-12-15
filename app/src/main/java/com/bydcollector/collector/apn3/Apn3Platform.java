@@ -42,12 +42,55 @@ final class Apn3Platform {
         event(name + "_failed", trace.toString());
     }
 
+    // Cache only a successful protected read. This file is local to Collector, outside
+    // the shared route registry. A cache failure must never grant or block access.
+    private static final int CHECKER = 1;
+    private static final Path CAPABILITY = Paths.get("/data/local/tmp/bydcollector_apn3_capability.json");
+
+    private static String capabilityIdentity() {
+        StringBuilder key = new StringBuilder(android.os.Build.FINGERPRINT)
+                .append(':').append(android.os.Build.VERSION.INCREMENTAL).append(':').append(CHECKER);
+        for (String name : new String[]{"framework.jar", "services.jar"}) {
+            File file = new File("/system/framework", name);
+            key.append(':').append(file.length()).append(':').append(file.lastModified());
+        }
+        return key.toString();
+    }
+
+    private static void saveCapability(String identity) throws Exception {
+        Path temp = Files.createTempFile(CAPABILITY.getParent(), "bydcollector_apn3_", ".tmp");
+        try {
+            secure(temp, false);
+            byte[] bytes = new JSONObject().put("identity", identity).put("status", "found")
+                    .toString().getBytes(StandardCharsets.UTF_8);
+            Files.write(temp, bytes, StandardOpenOption.WRITE, StandardOpenOption.SYNC, LinkOption.NOFOLLOW_LINKS);
+            Files.move(temp, CAPABILITY, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (Exception failure) {
+            try { Files.deleteIfExists(temp); } catch (Exception cleanup) { failure.addSuppressed(cleanup); }
+            throw failure;
+        }
+    }
+
     void capability() throws Exception {
+        String identity = capabilityIdentity();
+        try {
+            if (!Files.notExists(CAPABILITY, LinkOption.NOFOLLOW_LINKS)) {
+                trusted(CAPABILITY, false);
+                JSONObject cached = load(CAPABILITY.toFile());
+                if ("found".equals(cached.getString("status")) && identity.equals(cached.getString("identity"))) {
+                    event("capability_cache", "status=found checker=" + CHECKER);
+                    return;
+                }
+            }
+        } catch (Exception error) { failure("capability_cache_read", error); }
         Object manager = service();
         policyMethod("addPolicyRoute");
         policyMethod("removePolicyRoute");
         Class.forName("android.os.INetworkManagementService").getMethod("listInterfaces").invoke(manager);
         Apn3Link.policy(command("ip", "-4", "rule", "show"));
+        event("capability_checked", "status=found checker=" + CHECKER + " uid=" + Process.myUid());
+        try { saveCapability(identity); }
+        catch (Exception error) { failure("capability_cache_write", error); }
     }
     @SuppressWarnings("deprecation")
     boolean ordinaryAvailable() throws Exception {
