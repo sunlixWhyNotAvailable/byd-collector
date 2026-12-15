@@ -12,6 +12,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -129,6 +131,7 @@ import com.bydcollector.collector.ui.projectArchiveStorageRows
 import com.bydcollector.collector.ui.DebugRuntimeStatus
 import com.bydcollector.collector.ui.RuntimeActionStatus
 import com.bydcollector.collector.ui.VehicleKpis
+import com.bydcollector.collector.data.normalized.AuxVoltageSource
 import com.bydcollector.collector.ui.UiSessionState
 import com.bydcollector.collector.update.ReleaseNotesSelector
 import com.bydcollector.collector.update.ReleaseNotesHistory
@@ -890,8 +893,10 @@ private fun AllParametersTab(
                         Text(strings.parametersPerCycle, color = LocalBydPalette.current.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                         NumericInput(state?.debugParameterCount?.toString().orEmpty(), modifier = Modifier.width(60.dp))
                     }
+                    AuxVoltageControls(state?.vehicleKpis, strings, actionUiState, actions, Modifier.weight(1f))
+                    Text(strings.auxSourceHint, color = LocalBydPalette.current.muted, fontSize = 12.sp, lineHeight = 16.sp)
                 }
-            VehicleKpiCard(state?.vehicleKpis, strings, language, Modifier.weight(2f).height(344.dp)
+            VehicleKpiCard(state?.vehicleKpis, actionUiState.auxVoltageSource, strings, language, Modifier.weight(2f).height(344.dp)
                 .onGloballyPositioned { coordinates ->
                     // boundsInWindow is clipped by the scroll viewport and window bounds.
                     actions.onKpiViewportVisibilityChanged(
@@ -899,6 +904,40 @@ private fun AllParametersTab(
                 })
         }
         DebugDatabaseCard(state, strings, actions, Modifier.fillMaxWidth())
+    }
+}
+
+@Composable
+private fun AuxVoltageControls(
+    kpi: VehicleKpis?,
+    strings: UiStrings,
+    actionState: BydCollectorActionUiState,
+    actions: BydCollectorActions,
+    modifier: Modifier
+) {
+    val palette = LocalBydPalette.current
+    val enabled = !actionState.isPending("auxVoltage")
+    Column(modifier.fillMaxWidth().selectableGroup()) {
+        AuxVoltageSource.entries.forEachIndexed { index, source ->
+            if (index > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(palette.border))
+            val selected = actionState.auxVoltageSource == source
+            val interaction = remember { MutableInteractionSource() }
+            Row(
+                modifier = Modifier.fillMaxWidth().weight(1f)
+                    .switchRowPressFeedback(interaction, true)
+                    .selectable(selected = selected, role = Role.RadioButton, enabled = enabled,
+                        interactionSource = interaction, indication = null,
+                        onClick = { if (!selected) actions.onSelectAuxVoltageSource(source) }),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(if (source == AuxVoltageSource.BATTERY) strings.auxBatteryLabel else strings.auxSupplyLabel,
+                    modifier = Modifier.weight(1f), color = palette.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Text(kpi?.auxVoltage(source)?.precise ?: "-", color = palette.text,
+                    fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                BydSwitch(selected, null, interactionSource = interaction)
+            }
+        }
     }
 }
 
@@ -951,7 +990,7 @@ private fun collectionDisplayStatus(state: DashboardState?, strings: UiStrings):
 }
 
 @Composable
-private fun VehicleKpiCard(kpi: VehicleKpis?, strings: UiStrings, language: UiLanguage, modifier: Modifier) {
+private fun VehicleKpiCard(kpi: VehicleKpis?, auxSource: AuxVoltageSource, strings: UiStrings, language: UiLanguage, modifier: Modifier) {
     val chargeLabel = if (kpi?.batteryPowerCharging == true) strings.kpiCharging else strings.kpiDischarging
     SectionCard(title = strings.currentVehicleState, modifier = modifier, bodyPadding = 14.dp) {
         Spacer(Modifier.height(5.dp))
@@ -992,7 +1031,7 @@ private fun VehicleKpiCard(kpi: VehicleKpis?, strings: UiStrings, language: UiLa
                 Column(Modifier.width(kpiWidth), verticalArrangement = Arrangement.spacedBy(18.dp)) {
                     KpiTile(strings.kpiPerfume3, kpi?.perfume3RemainingPercent ?: "-", modifier = Modifier.fillMaxWidth())
                     KpiTile(strings.kpiRange, kpi?.remainingRangeKm ?: "-", modifier = Modifier.fillMaxWidth())
-                    KpiTile(strings.kpiAuxVoltage, kpi?.auxVoltageV ?: "-", modifier = Modifier.fillMaxWidth())
+                    KpiTile(strings.kpiAuxVoltage, kpi?.auxVoltage(auxSource)?.compact ?: "-", modifier = Modifier.fillMaxWidth())
                 }
             }
         }

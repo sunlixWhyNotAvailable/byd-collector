@@ -1,6 +1,7 @@
 package com.bydcollector.collector.telegram
 
 import com.bydcollector.collector.data.normalized.StoredNormalizedState
+import com.bydcollector.collector.data.normalized.AuxVoltageSource
 import com.bydcollector.collector.service.TelegramLocationSnapshot
 import com.bydcollector.collector.ui.VehicleKpiMapper
 import com.bydcollector.collector.data.energy.RemainingRangeResolver
@@ -12,8 +13,8 @@ import java.util.Locale
 
 /** Renders stored observations; no vehicle, detector or delivery side effects. */
 internal object TelegramCommandReports {
-    private val aliases = mapOf("soc" to "soc", "remaining_energy_kwh" to "battery_remaining_energy_kwh",
-        "range_km" to "remaining_range_km", "battery_12v" to "aux_voltage_v", "soh" to "battery_soh_percent",
+    private val fixedAliases = mapOf("soc" to "soc", "remaining_energy_kwh" to "battery_remaining_energy_kwh",
+        "range_km" to "remaining_range_km", "soh" to "battery_soh_percent",
         "battery_voltage_v" to "hv_battery_voltage_v", "battery_current_a" to "charge_current_a",
         "battery_temp_min_c" to "battery_lowest_temp_raw", "battery_temp_max_c" to "battery_highest_temp_raw",
         "cell_voltage_min_v" to "battery_lowest_cell_voltage_raw", "cell_voltage_max_v" to "battery_highest_cell_voltage_raw",
@@ -32,8 +33,9 @@ internal object TelegramCommandReports {
         config: Map<TelegramCommand, TelegramCommandConfig>, observations: List<StoredNormalizedState>,
         trip: JSONObject?, charging: Map<String, String>, runtime: Map<String, String>,
         location: TelegramLocationSnapshot?, navigatorMask: Int, chargingActive: Boolean? = null,
-        ecMeanKwhPer100Km: Double? = null): String {
+        ecMeanKwhPer100Km: Double? = null, auxVoltageSource: AuxVoltageSource = AuxVoltageSource.BATTERY): String {
         val uk = language == TelegramTemplateLanguage.UK
+        val aliases = fixedAliases + ("battery_12v" to auxVoltageSource.fieldKey)
         val fields = observations.associateBy { it.fieldKey }
         fun numeric(key: String) = fields[key]?.takeIf(::usable)?.valueNumber
         val spec = TelegramCommands.spec(command, language)

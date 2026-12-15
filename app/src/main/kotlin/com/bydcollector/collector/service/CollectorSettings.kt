@@ -9,6 +9,7 @@ import org.json.JSONTokener
 import java.math.BigDecimal
 import com.bydcollector.collector.update.UpdateHintAppearance
 import com.bydcollector.collector.data.local.TelemetryStore
+import com.bydcollector.collector.data.normalized.AuxVoltageSource
 import com.bydcollector.collector.data.polling.LivePollSource
 import com.bydcollector.collector.telegram.TelegramBuiltInTemplates
 import com.bydcollector.collector.telegram.ChargingEtaSelection
@@ -305,6 +306,17 @@ class CollectorSettings(
     }
 
     fun isDebugAutoStartEnabled(): Boolean = prefs.getBoolean(KEY_DEBUG_AUTO_START, false)
+
+    fun auxVoltageSource(): AuxVoltageSource =
+        if (prefs.getBoolean(KEY_USE_AUX_SUPPLY, false)) AuxVoltageSource.SUPPLY else AuxVoltageSource.BATTERY
+
+    fun setAuxVoltageSource(source: AuxVoltageSource) {
+        if (source == auxVoltageSource()) return
+        check(prefs.edit().putBoolean(KEY_USE_AUX_SUPPLY, source == AuxVoltageSource.SUPPLY).commit()) {
+            "Could not persist 12 V source ${source.fieldKey}"
+        }
+        recordEvent("aux_voltage_source", "12 V source changed", "source=${source.fieldKey}")
+    }
 
     fun setDebugAutoStartEnabled(enabled: Boolean, detail: String? = null) {
         prefs.edit().putBoolean(KEY_DEBUG_AUTO_START, enabled).apply()
@@ -1710,6 +1722,7 @@ class CollectorSettings(
         const val KEY_KEEP_ALIVE_LAUNCH_SOURCE_DIR = "keepAliveLaunchSourceDir"
         const val KEY_KEEP_ALIVE_LAUNCH_UPDATE_TIME_MS = "keepAliveLaunchUpdateTimeMs"
         const val KEY_DEBUG_AUTO_START = "debugAutoStart"
+        const val KEY_USE_AUX_SUPPLY = "useAuxSupplyVoltage"
         const val CELLULAR_OFF = 0
         const val CELLULAR_APN2 = 1
         const val CELLULAR_APN3 = 2

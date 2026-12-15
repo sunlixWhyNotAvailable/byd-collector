@@ -1,6 +1,7 @@
 package com.bydcollector.collector.ui
 
 import com.bydcollector.collector.data.normalized.NormalizedQuality
+import com.bydcollector.collector.data.normalized.AuxVoltageSource
 import com.bydcollector.collector.data.normalized.NormalizedObservation
 import com.bydcollector.collector.data.normalized.StoredNormalizedState
 import com.bydcollector.collector.data.energy.RemainingRangeEstimate
@@ -51,7 +52,8 @@ object VehicleKpiMapper {
             maxCellVoltageV = formatElectricalNumber(highestCell, 3, "V", language) ?: "-",
             batteryVoltageV = formatElectricalNumber(byKey.number("hv_battery_voltage_v"), 0, "V", language) ?: "-",
             batteryCurrentA = formatBatteryCurrent(byKey.number("charge_current_a"), language),
-            auxVoltageV = formatElectricalNumber(byKey.number("aux_voltage_v"), 1, "V", language) ?: "-",
+            auxBattery = auxReading(byKey.number(AuxVoltageSource.BATTERY.fieldKey), language),
+            auxSupply = auxReading(byKey.number(AuxVoltageSource.SUPPLY.fieldKey), language),
             acCompressorPowerKw = formatCompressorPower(byKey.number("ac_compressor_power_kw"), language)
         )
     }
@@ -95,7 +97,8 @@ object VehicleKpiMapper {
             maxCellVoltageV = formatElectricalNumber(numbers["battery_highest_cell_voltage_raw"], 3, "V", language) ?: "-",
             batteryVoltageV = formatElectricalNumber(numbers["hv_battery_voltage_v"], 0, "V", language) ?: "-",
             batteryCurrentA = formatBatteryCurrent(numbers["charge_current_a"], language),
-            auxVoltageV = formatElectricalNumber(numbers["aux_voltage_v"], 1, "V", language) ?: "-",
+            auxBattery = auxReading(numbers[AuxVoltageSource.BATTERY.fieldKey], language),
+            auxSupply = auxReading(numbers[AuxVoltageSource.SUPPLY.fieldKey], language),
             acCompressorPowerKw = formatCompressorPower(numbers["ac_compressor_power_kw"], language)
         )
     }
@@ -204,6 +207,11 @@ object VehicleKpiMapper {
         val consumption = signedCompressorPower(value) ?: return "-"
         return formatElectricalNumber(consumption, 2, "kW", language, allowNegative = true) ?: "-"
     }
+
+    private fun auxReading(value: Double?, language: VehicleKpiLanguage) = AuxVoltageReading(
+        compact = formatElectricalNumber(value, 1, "V", language) ?: "-",
+        precise = formatElectricalNumber(value, 2, "V", language) ?: "-"
+    )
 
     private fun formatElectricalNumber(
         value: Double?,

@@ -4,6 +4,7 @@ import com.bydcollector.collector.data.local.PollReading
 import com.bydcollector.collector.data.direct.DirectFidRegistry
 import com.bydcollector.collector.direct.CallbackValueSource
 import com.bydcollector.collector.data.normalized.VehicleStateNormalizer
+import com.bydcollector.collector.data.normalized.AuxVoltageSource
 import com.bydcollector.collector.data.polling.PollOrigin
 import com.bydcollector.collector.data.polling.PollSampleSource
 import com.bydcollector.collector.telegram.TelegramEventType
@@ -42,7 +43,7 @@ class TelegramCallbackDeadlineTest {
         assertEquals("2", latest.getJSONObject("variables").getString("total_distance_km"))
     }
 
-    private val config = TelegramEventConfig(TelegramEventType.entries.toSet(), 5, 12.0,
+    private var config = TelegramEventConfig(TelegramEventType.entries.toSet(), 5, 12.0,
         60_000L, 30_000L, language = TelegramTemplateLanguage.EN)
     private val normalizer = VehicleStateNormalizer()
     private val base = 1_797_000_000_000L
@@ -59,7 +60,7 @@ class TelegramCallbackDeadlineTest {
                     entry.dev, entry.fid, if (entry.tx == 7) 2 else 1, value.second.toInt(),
                     base + elapsed, elapsed, null, "callback")
                 PollReading(value.first, value.second,
-                    if (value.first in setOf(VOLTAGE, CURRENT, ENERGY)) Float.fromBits(value.second.toInt()).toString() else value.second,
+                    if (value.first in setOf(VOLTAGE, SUPPLY, CURRENT, ENERGY)) Float.fromBits(value.second.toInt()).toString() else value.second,
                     callback)
             }, PollOrigin.REPLAY,
             "boot", config, base + 1_000_000L, normalizer, nowElapsedMs = 1_000_000L,
@@ -291,6 +292,26 @@ class TelegramCallbackDeadlineTest {
         assertEquals(listOf(TelegramEventType.CHARGE_GUN_DISCONNECTED), tick(reopened, 3100).events.map { it.type })
     }
 
+    @Test fun onlySelectedSupplyCanConfirmLowVoltageAfterRestart() {
+        config = config.copy(auxVoltageSource = AuxVoltageSource.SUPPLY)
+        var engine = TelegramEventEngine()
+        val low = 11.5f.toRawBits().toString()
+        val normal = 13.5f.toRawBits().toString()
+        input(engine, 0, SOC to "50")
+        input(engine, 100, VOLTAGE to low)
+        assertTrue(tick(engine, 60_100).events.isEmpty())
+        input(engine, 61_000, SUPPLY to low)
+        input(engine, 70_000, VOLTAGE to normal)
+        engine = TelegramEventEngine(TelegramEventState.fromJson(engine.state.toJson()))
+        assertTrue(tick(engine, 120_999).events.isEmpty())
+        val event = tick(engine, 121_000).events.single()
+        assertEquals(TelegramEventType.LOW_12V_VOLTAGE, event.type)
+        assertEquals("11.5", event.variables["battery_12v"])
+        input(engine, 122_000, SUPPLY to 12.2f.toRawBits().toString())
+        input(engine, 123_000, SUPPLY to low)
+        assertTrue(tick(engine, 183_000).events.isEmpty())
+    }
+
     @Test fun lateSocSeedsProgressAndQuietLowVoltageHasARealDeadline() {
         val engine = TelegramEventEngine()
         input(engine, 0, GUN to "2", BMS to "1")
@@ -363,6 +384,7 @@ class TelegramCallbackDeadlineTest {
         private const val GEAR = "gearbox_1011_555745336_5"
         private const val ODOMETER = "statistic_1014_1246765072_5"
         private const val VOLTAGE = "ota_battery_voltage"
+        private const val SUPPLY = "ota_battery_power_voltage"
         private const val CURRENT = "charging_charge_current"
         private const val ENERGY = "statistic_statistic_this_trip_total_elec_consumption"
     }

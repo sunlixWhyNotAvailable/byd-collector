@@ -80,6 +80,10 @@ Use `Main` for regular collection. Its Start/Stop controls and automatic-start s
 
 ### Secondary collection — All data
 
+In **All data → Controls**, select **12V battery** (default) or **12V supply** for the 12 V card, Telegram reports and low-voltage alerts. Both readings are shown side by side with their switches. Exactly one source stays selected, even after a restart. If its reading is unavailable, the card shows `-`. The app keeps your selection and alert threshold.
+
+Main records both readings independently. With the Battery category enabled, MQTT and InfluxDB export `aux_voltage_v` (battery) and `aux_supply_voltage_v` (supply). You can leave secondary collection off.
+
 `All data` records a broader set of additional vehicle parameters in a separate database. It is optional and mainly useful for diagnostics or investigating readings not included in Main.
 
 Start and stop it independently. It can use substantial storage, so stop it when no longer needed and archive its database when appropriate. Not every parameter is available or has a confirmed meaning on every vehicle.

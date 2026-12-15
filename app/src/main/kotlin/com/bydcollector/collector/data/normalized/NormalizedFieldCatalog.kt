@@ -1,8 +1,13 @@
 package com.bydcollector.collector.data.normalized
 
+enum class AuxVoltageSource(val fieldKey: String) {
+    BATTERY("aux_voltage_v"),
+    SUPPLY("aux_supply_voltage_v")
+}
+
 //semantic catalog that maps curated raw keys to stable fields exposed to dashboard, mqtt, and influx
 object NormalizedFieldCatalog {
-    const val CATALOG_VERSION = "normalized-direct-v17-20261017-ac-compressor-power"
+    const val CATALOG_VERSION = "normalized-direct-v18-20261215-aux-supply"
 
     val soc = number(
         fieldKey = "soc",
@@ -40,7 +45,8 @@ object NormalizedFieldCatalog {
     val batteryPower = number("battery_power_kw", NormalizedCategory.BATTERY, "kW", "Battery power", "power", "measurement", listOf("charging_charge_battery_volt", "charging_charge_current"), "derived_signed_hv_power_kw")
     val batteryChargePower = number("battery_charge_power_kw", NormalizedCategory.BATTERY, "kW", "Battery charge power", "power", "measurement", listOf("charging_charge_battery_volt", "charging_charge_current"), "derived_hv_charge_power_kw")
     val batteryDischargePower = number("battery_discharge_power_kw", NormalizedCategory.BATTERY, "kW", "Battery discharge power", "power", "measurement", listOf("charging_charge_battery_volt", "charging_charge_current"), "derived_hv_discharge_power_kw")
-    val auxVoltage = number("aux_voltage_v", NormalizedCategory.BATTERY, "V", "12V battery", "voltage", "measurement", listOf("ota_battery_voltage"), "decoded_voltage_v")
+    val auxVoltage = number(AuxVoltageSource.BATTERY.fieldKey, NormalizedCategory.BATTERY, "V", "12V battery", "voltage", "measurement", listOf("ota_battery_voltage"), "decoded_voltage_v")
+    val auxSupplyVoltage = number(AuxVoltageSource.SUPPLY.fieldKey, NormalizedCategory.BATTERY, "V", "12V supply", "voltage", "measurement", listOf("ota_battery_power_voltage"), "decoded_voltage_v")
     val batteryHighestCellVoltage = number("battery_highest_cell_voltage_raw", NormalizedCategory.BATTERY, "V", "Cell max voltage", "voltage", "measurement", listOf("statistic_highest_battery_voltage"), "raw_number_milli_non_negative")
     val batteryLowestCellVoltage = number("battery_lowest_cell_voltage_raw", NormalizedCategory.BATTERY, "V", "Cell min voltage", "voltage", "measurement", listOf("statistic_lowest_battery_voltage"), "raw_number_milli_non_negative")
     val insideTemp = number("inside_temp_c_raw", NormalizedCategory.CLIMATE, "°C", "Cabin temperature", "temperature", "measurement", listOf("ac_ac_temp_inside"), "raw_temperature_c")
@@ -173,6 +179,7 @@ object NormalizedFieldCatalog {
         batteryChargePower,
         batteryDischargePower,
         auxVoltage,
+        auxSupplyVoltage,
         batteryHighestCellVoltage,
         batteryLowestCellVoltage,
         insideTemp,
@@ -271,7 +278,7 @@ object NormalizedFieldCatalog {
         perfume1RemainingPercent, perfume2RemainingPercent, perfume3RemainingPercent,
         batterySoh, batteryChargePower, batteryDischargePower, remainingRangeKm,
         batteryAverageTemp, batteryHighestCellVoltage, batteryLowestCellVoltage,
-        hvBatteryVoltage, chargeCurrent, auxVoltage)
+        hvBatteryVoltage, chargeCurrent, auxVoltage, auxSupplyVoltage)
     val kpiKeys: Set<String> = kpiFields.map { it.fieldKey }.toSet()
     val kpiSourceKeys: Set<String> = kpiFields.flatMap { it.sourceKeys }.toSet()
     // Adding the range fallback input must not accelerate Main/Secondary recording reads.

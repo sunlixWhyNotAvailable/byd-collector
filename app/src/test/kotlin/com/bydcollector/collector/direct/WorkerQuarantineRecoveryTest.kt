@@ -30,10 +30,7 @@ class WorkerQuarantineRecoveryTest {
         return "v${json.getInt("record_version")}_${part("boot_id")}_${part("helper_generation")}_${id.getLong("poll_sequence")}.ready"
     }
 
-    private val validator = TelemetryWorkerSpool.SampleValidator { sample ->
-        CollectorHelperDaemon.validateWorkerSampleForReplay(sample, sample.catalogVersion,
-            requireNotNull(CollectorHelperDaemon.loadWorkerReplayRows(sample.catalogVersion)))
-    }
+    private val validator = CollectorHelperDaemon.workerReplayValidator()
 
     @Test
     fun firstOpenReplaysExistingReadyFileAndPreservesRecoveredHistory() {
@@ -113,9 +110,19 @@ class WorkerQuarantineRecoveryTest {
             assertTrue(spool.pending(10, validator).isEmpty())
             // Exercise the current v4 writer with the same real captured values, then the APP mapper.
             val old = samples.first()
-            val current = TelemetryWorkerSpool.Sample(old.identity, old.catalogVersion, old.capturedWallMs,
+            fun replay(version: String, fields: List<TelemetryWorkerSpool.Value>) =
+                TelemetryWorkerSpool.Sample(old.identity, version, old.capturedWallMs,
                 old.capturedElapsedMs, old.pollElapsedMs, old.batchStatus, old.batchMode, old.nativeAvailable,
-                old.groupFailureCount, old.error, old.values)
+                old.groupFailureCount, old.error, fields)
+            // Captured field 81 is the power boundary, 94 is the rear motor and 95 the compressor.
+            for ((version, size) in listOf(DirectFidRegistry.LEGACY_WORKER_CATALOG_VERSION to 82,
+                DirectFidRegistry.CATALOG_95_VERSION to 95)) {
+                validator.validate(replay(version, old.values.filter { it.fieldIndex < size }))
+                assertFailsWith<IllegalArgumentException> { validator.validate(replay(version, old.values)) }
+            }
+            val expanded = old.values + TelemetryWorkerSpool.Value(96, 7, 1032, 1128267816, 0, 1095237632, null)
+            assertFailsWith<IllegalArgumentException> { validator.validate(replay(old.catalogVersion, expanded)) }
+            val current = replay(DirectFidRegistry.CATALOG_VERSION, expanded)
             assertFalse(spool.hasPending())
             assertEquals(TelemetryWorkerSpool.AppendResult.SUCCESS, spool.append(current))
             assertTrue(spool.hasPending())
@@ -126,8 +133,12 @@ class WorkerQuarantineRecoveryTest {
                 v4.groupFailureCount, v4.error, v4.values.map {
                     TelemetryWorkerFieldValue(it.fieldIndex, it.tx, it.dev, it.fid, it.status, it.raw, it.error)
                 }, v4.recordVersion)
-            assertEquals(v4.values.size, TelemetryWorkerSampleMapper.snapshot(transported,
-                requireNotNull(DirectFidRegistry.workerReplayEntriesForCatalog(v4.catalogVersion))).fields.size)
+            val snapshot = TelemetryWorkerSampleMapper.snapshot(transported,
+                requireNotNull(DirectFidRegistry.workerReplayEntriesForCatalog(v4.catalogVersion)))
+            assertEquals(expanded.size, snapshot.fields.size)
+            assertEquals(v4.values.size, snapshot.fields.size)
+            assertEquals("ota_battery_power_voltage", snapshot.fields.last().entry.key)
+            assertEquals("12.5", snapshot.fields.last().decoded)
         } finally {
             store.close(); spool.close(); context.deleteDatabase(database); root.deleteRecursively()
         }

@@ -10,6 +10,8 @@ import android.os.Parcel;
 import android.os.Process;
 import android.os.RemoteException;
 import android.os.SystemClock;
+import com.bydcollector.collector.data.direct.DirectFidEntry;
+import com.bydcollector.collector.data.direct.DirectFidRegistry;
 import com.bydcollector.collector.telegram.TelegramHelperAttemptKey;
 import com.bydcollector.collector.telegram.TelegramHelperOutcome;
 import com.bydcollector.collector.telegram.TelegramHelperProtocol;
@@ -161,28 +163,9 @@ public final class CollectorHelperDaemon {
         final HelperRequestGate requestGate = new HelperRequestGate();
         final AtomicBoolean ownerStopAttemptRunning = new AtomicBoolean();
         final AtomicBoolean ownerStopComplete = new AtomicBoolean();
-        final String mainCatalogVersion = loadMainCatalogVersion();
-        final String previousWorkerCatalogVersion = loadPreviousWorkerCatalogVersion();
+        final String mainCatalogVersion = DirectFidRegistry.CATALOG_VERSION;
         final String secondaryCatalogVersion = secondaryCatalog.catalogVersion;
-        final String legacyWorkerCatalogVersion = loadLegacyWorkerCatalogVersion();
-        final List<Address> previousWorkerRows = mainCatalogVersion.equals(previousWorkerCatalogVersion)
-            ? mainRows
-            : loadWorkerReplayRows(previousWorkerCatalogVersion);
-        if (previousWorkerRows == null) throw new IllegalStateException("previous worker catalog is unavailable");
-        final List<Address> legacyWorkerRows = mainCatalogVersion.equals(legacyWorkerCatalogVersion)
-            ? mainRows
-            : loadWorkerReplayRows(legacyWorkerCatalogVersion);
-        if (legacyWorkerRows == null) throw new IllegalStateException("legacy worker catalog is unavailable");
-        final TelemetryWorkerSpool.SampleValidator replaySampleValidator = sample ->
-            validateWorkerSampleForReplay(
-                sample,
-                mainCatalogVersion,
-                mainRows,
-                previousWorkerCatalogVersion,
-                previousWorkerRows,
-                legacyWorkerCatalogVersion,
-                legacyWorkerRows
-            );
+        final TelemetryWorkerSpool.SampleValidator replaySampleValidator = workerReplayValidator();
         final HelperDualStreamRuntime runtime = new HelperDualStreamRuntime(
             mainHandler,
             mainRows,
@@ -973,20 +956,17 @@ public final class CollectorHelperDaemon {
         return whitelist;
     }
 
-    static List<Address> loadMainRows() throws Exception {
-        Class<?> registryClass = Class.forName("com.bydcollector.collector.data.direct.DirectFidRegistry");
-        Object registry = registryClass.getField("INSTANCE").get(null);
-        List<?> entries = (List<?>) registryClass.getMethod("getEntries").invoke(registry);
-        List<Address> rows = new ArrayList<Address>(entries.size());
-        for (Object entry : entries) {
-            Class<?> entryClass = entry.getClass();
-            int tx = (Integer) entryClass.getMethod("getTx").invoke(entry);
-            int dev = (Integer) entryClass.getMethod("getDev").invoke(entry);
-            int fid = (Integer) entryClass.getMethod("getFid").invoke(entry);
-            if (!isAllowedTx(tx)) throw new IllegalArgumentException("unsupported main whitelist tx: " + tx);
-            if (TelemetryCatalogPolicy.isRuntimeSelected(dev, fid)) rows.add(new Address(tx, dev, fid));
+    static List<Address> loadMainRows() {
+        return catalogRows(DirectFidRegistry.INSTANCE.getEntries());
+    }
+
+    private static List<Address> catalogRows(List<DirectFidEntry> entries) {
+        List<Address> rows = new ArrayList<>(entries.size());
+        for (DirectFidEntry entry : entries) {
+            if (!isAllowedTx(entry.getTx())) throw new IllegalArgumentException("unsupported catalog tx: " + entry.getTx());
+            rows.add(new Address(entry.getTx(), entry.getDev(), entry.getFid()));
         }
-        if (rows.isEmpty()) throw new IllegalStateException("empty main telemetry catalog");
+        if (rows.isEmpty()) throw new IllegalStateException("empty telemetry catalog");
         return Collections.unmodifiableList(rows);
     }
 
@@ -1140,44 +1120,15 @@ public final class CollectorHelperDaemon {
         }
     }
 
-    private static String loadMainCatalogVersion() throws Exception {
-        Class<?> registryClass = Class.forName("com.bydcollector.collector.data.direct.DirectFidRegistry");
-        return (String) registryClass.getField("CATALOG_VERSION").get(null);
-    }
-
-    private static String loadLegacyWorkerCatalogVersion() throws Exception {
-        Class<?> registryClass = Class.forName("com.bydcollector.collector.data.direct.DirectFidRegistry");
-        return (String) registryClass.getField("LEGACY_WORKER_CATALOG_VERSION").get(null);
-    }
-
-    private static String loadPreviousWorkerCatalogVersion() throws Exception {
-        Class<?> registryClass = Class.forName("com.bydcollector.collector.data.direct.DirectFidRegistry");
-        return (String) registryClass.getField("PREVIOUS_CATALOG_VERSION").get(null);
-    }
-
-    static List<Address> loadWorkerReplayRows(String catalogVersion) {
-        try {
-            Class<?> registryClass = Class.forName("com.bydcollector.collector.data.direct.DirectFidRegistry");
-            Object registry = registryClass.getField("INSTANCE").get(null);
-            List<?> entries = (List<?>) registryClass
-                .getMethod("workerReplayEntriesForCatalog", String.class)
-                .invoke(registry, catalogVersion);
-            if (entries == null) return null;
-            List<Address> rows = new ArrayList<Address>(entries.size());
-            for (Object entry : entries) {
-                Class<?> entryClass = entry.getClass();
-                int tx = (Integer) entryClass.getMethod("getTx").invoke(entry);
-                if (!isAllowedTx(tx)) throw new IllegalArgumentException("unsupported replay catalog tx: " + tx);
-                rows.add(new Address(
-                    tx,
-                    (Integer) entryClass.getMethod("getDev").invoke(entry),
-                    (Integer) entryClass.getMethod("getFid").invoke(entry)
-                ));
-            }
-            return Collections.unmodifiableList(rows);
-        } catch (ReflectiveOperationException error) {
-            throw new IllegalStateException("cannot load telemetry worker replay catalog", error);
-        }
+    static TelemetryWorkerSpool.SampleValidator workerReplayValidator() {
+        Map<String, List<Address>> catalogs = new LinkedHashMap<>();
+        DirectFidRegistry.INSTANCE.getWorkerReplayCatalogs().forEach((version, entries) ->
+            catalogs.put(version, catalogRows(entries)));
+        return sample -> {
+            List<Address> rows = catalogs.get(sample.catalogVersion);
+            if (rows == null) throw new IllegalArgumentException("unsupported worker catalog: " + sample.catalogVersion);
+            validateWorkerSampleForReplay(sample, sample.catalogVersion, rows);
+        };
     }
 
     private static String readBootId() throws Exception {
@@ -1310,26 +1261,6 @@ public final class CollectorHelperDaemon {
             result.error,
             values
         );
-    }
-
-    static void validateWorkerSampleForReplay(
-        TelemetryWorkerSpool.Sample sample,
-        String currentCatalogVersion,
-        List<Address> currentRows,
-        String previousCatalogVersion,
-        List<Address> previousRows,
-        String legacyCatalogVersion,
-        List<Address> legacyRows
-    ) {
-        if (currentCatalogVersion.equals(sample.catalogVersion)) {
-            validateWorkerSampleForReplay(sample, currentCatalogVersion, currentRows);
-        } else if (previousCatalogVersion.equals(sample.catalogVersion)) {
-            validateWorkerSampleForReplay(sample, previousCatalogVersion, previousRows);
-        } else if (legacyCatalogVersion.equals(sample.catalogVersion)) {
-            validateWorkerSampleForReplay(sample, legacyCatalogVersion, legacyRows);
-        } else {
-            throw new IllegalArgumentException("unsupported worker catalog: " + sample.catalogVersion);
-        }
     }
 
     static void validateWorkerSampleForReplay(

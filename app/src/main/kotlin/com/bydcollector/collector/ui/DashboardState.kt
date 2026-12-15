@@ -3,6 +3,7 @@ package com.bydcollector.collector.ui
 import com.bydcollector.collector.ha.HaTransferPhase
 
 import com.bydcollector.collector.data.local.CollectorEvent
+import com.bydcollector.collector.data.normalized.AuxVoltageSource
 import com.bydcollector.collector.data.local.HealthReadAvailability
 import com.bydcollector.collector.data.local.HealthReadError
 import com.bydcollector.collector.data.callback.CallbackQueueState
@@ -282,6 +283,8 @@ private fun archiveTimestampMs(archiveId: String): Long {
 
 private val ARCHIVE_TIMESTAMP_SUFFIX = Regex("_(\\d{8}_\\d{6})$")
 
+data class AuxVoltageReading(val compact: String = "-", val precise: String = "-") : java.io.Serializable
+
 data class VehicleKpis(
     val socPercent: String = "-",
     val remainingEnergyKwh: String = "-",
@@ -301,9 +304,15 @@ data class VehicleKpis(
     val maxCellVoltageV: String = "-",
     val batteryVoltageV: String = "-",
     val batteryCurrentA: String = "-",
-    val auxVoltageV: String = "-",
+    val auxBattery: AuxVoltageReading = AuxVoltageReading(),
+    val auxSupply: AuxVoltageReading = AuxVoltageReading(),
     val acCompressorPowerKw: String = "-"
-) : java.io.Serializable
+) : java.io.Serializable {
+    fun auxVoltage(source: AuxVoltageSource): AuxVoltageReading = when (source) {
+        AuxVoltageSource.BATTERY -> auxBattery
+        AuxVoltageSource.SUPPLY -> auxSupply
+    }
+}
 
 data class DashboardRowCounts(
     val pollCount: Long,

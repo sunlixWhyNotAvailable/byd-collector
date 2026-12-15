@@ -1,5 +1,6 @@
 package com.bydcollector.collector.ui.compose
 
+import com.bydcollector.collector.data.normalized.AuxVoltageSource
 import com.bydcollector.collector.influx.InfluxConfig
 import com.bydcollector.collector.mqtt.MqttCleanupGroup
 import com.bydcollector.collector.mqtt.MqttCleanupSelection
@@ -46,6 +47,7 @@ data class InfluxDraft(
 )
 
 data class BydCollectorActionUiState(
+    val auxVoltageSource: AuxVoltageSource = AuxVoltageSource.BATTERY,
     val tailscale: TailscaleUiState = TailscaleUiState(),
     val adbGrant: Boolean = false,
     val mainArchivePreflight: Boolean = false,
@@ -279,6 +281,7 @@ interface BydCollectorActions {
     fun onStartDebug()
     fun onStopDebug()
     fun onToggleDebugAutoStart(enabled: Boolean)
+    fun onSelectAuxVoltageSource(source: AuxVoltageSource)
 
     fun onToggleSharedCategories(enabled: Boolean)
     fun onToggleHaTailscale(enabled: Boolean)

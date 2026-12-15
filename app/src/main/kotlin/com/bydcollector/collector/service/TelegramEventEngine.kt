@@ -1,5 +1,7 @@
 package com.bydcollector.collector.service
 
+import com.bydcollector.collector.data.normalized.AuxVoltageSource
+
 import com.bydcollector.collector.data.normalized.NormalizedFieldCatalog
 
 import com.bydcollector.collector.data.energy.EnergySnapshot
@@ -51,7 +53,8 @@ data class TelegramEventConfig(
     val navigatorMask: Int = TelegramNavigatorMask.NONE,
     val acEtaSelection: ChargingEtaSelection = ChargingEtaSelection.CALCULATED,
     val dcEtaSelection: ChargingEtaSelection = ChargingEtaSelection.CALCULATED,
-    val commandReportsEnabled: Boolean = false
+    val commandReportsEnabled: Boolean = false,
+    val auxVoltageSource: AuxVoltageSource = AuxVoltageSource.BATTERY
 )
 
 data class TelegramLocationSnapshot(
@@ -683,7 +686,8 @@ class TelegramEventEngine(
             events = priorEvents + result.events,
             shouldPersist = result.shouldPersist || priorEvents.isNotEmpty(),
             sourceOrderStats = ordered.stats,
-            detectorDecisions = detectorDecisions(original, result.state, ordered, result.events, nowMs)
+            detectorDecisions = detectorDecisions(original, result.state, ordered, result.events, nowMs,
+                config.auxVoltageSource.fieldKey)
         )
     }
 
@@ -770,7 +774,8 @@ class TelegramEventEngine(
         after: TelegramEventState,
         input: TelegramOrderedPollInput,
         events: List<TelegramDetectedEvent>,
-        decisionAtMs: Long
+        decisionAtMs: Long,
+        voltageField: String
     ): List<TelegramDetectorDecision> = buildList {
         fun record(
             detector: String,
@@ -845,7 +850,7 @@ class TelegramEventEngine(
             before.fullSent.toString(), after.fullSent.toString()
         )
         record(
-            "low_12v", "aux_voltage_v", input.hasFresh("aux_voltage_v"),
+            "low_12v", voltageField, input.hasFresh(voltageField),
             "${before.lowVoltageSinceMs}:${before.lowVoltageSent}",
             "${after.lowVoltageSinceMs}:${after.lowVoltageSent}",
             before.lowVoltageSent.toString(), after.lowVoltageSent.toString()
@@ -876,7 +881,8 @@ class TelegramEventEngine(
         val soc = currentBootNumber("soc")
         val remainingEnergy = currentBootNumber("battery_remaining_energy_kwh")
         val batteryChargePower = currentBootNumber("battery_charge_power_kw")
-        val auxVoltage = currentBootNumber("aux_voltage_v")
+        val voltageField = config.auxVoltageSource.fieldKey
+        val auxVoltage = currentBootNumber(voltageField)
         val odometer = currentBootNumber("odometer_km")
         val tripEnergy = currentBootNumber("trip_energy_kwh")
         val range = RemainingRangeResolver.resolve(
@@ -909,13 +915,13 @@ class TelegramEventEngine(
         val gearFresh = freshness?.hasAccepted("gear_auto_mode_raw") ?: true
         val bmsFresh = freshness?.hasAccepted("charging_battery_device_state") ?: true
         val powerRawFresh = freshness?.hasAccepted("battery_charge_power_kw") ?: true
-        val voltageFresh = freshness?.hasAccepted("aux_voltage_v") ?: true
+        val voltageFresh = freshness?.hasAccepted(voltageField) ?: true
         fun usable(key: String): Boolean = freshness == null || freshness.hasValid(key, state.detectorTiming.bootId)
         if ("full" in state.recoveryBaselines && socFresh && soc != null && usable("soc")) {
             state = state.copy(fullSent = soc >= FULL_SOC_THRESHOLD,
                 recoveryBaselines = state.recoveryBaselines - "full")
         }
-        if ("low_12v" in state.recoveryBaselines && voltageFresh && auxVoltage != null && usable("aux_voltage_v")) {
+        if ("low_12v" in state.recoveryBaselines && voltageFresh && auxVoltage != null && usable(voltageField)) {
             state = state.copy(lowVoltageSent = auxVoltage < config.lowVoltageThreshold,
                 recoveryBaselines = state.recoveryBaselines - "low_12v")
         }
@@ -927,7 +933,7 @@ class TelegramEventEngine(
             cancelDeadline("full")
             state = state.copy(fullCandidateCount = 0)
         }
-        if (!usable("aux_voltage_v") || auxVoltage == null) {
+        if (!usable(voltageField) || auxVoltage == null) {
             cancelDeadline("low_12v")
             state = state.copy(lowVoltageSinceMs = null)
         }
@@ -1179,16 +1185,16 @@ class TelegramEventEngine(
         } else if (stopCharging && !fullFinished) {
             state = state.copy(fullSent = false)
         }
-        if (usable("aux_voltage_v") && (voltageFresh || timerEvaluation)) {
+        if (usable(voltageField) && (voltageFresh || timerEvaluation)) {
             if (freshness != null && auxVoltage == null) {
                 state = state.copy(lowVoltageSinceMs = null)
             } else {
                 evaluateLowVoltage(
-                    freshness?.sourceStamp("aux_voltage_v")?.wallMs ?: nowMs,
+                    freshness?.sourceStamp(voltageField)?.wallMs ?: nowMs,
                     auxVoltage,
                     config,
                     events,
-                    freshness?.sourceStamp("aux_voltage_v")?.identity
+                    freshness?.sourceStamp(voltageField)?.identity
                 )
             }
         }

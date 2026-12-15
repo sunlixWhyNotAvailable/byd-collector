@@ -28,6 +28,9 @@ public final class Apn3Manager implements AutoCloseable {
         thread.setDaemon(true);
         return thread;
     });
+    private final Apn3Work checks = new Apn3Work(worker);
+    private Apn3Timing.Claims claims = new Apn3Timing.Claims();
+    private boolean drainPending;
     private final AtomicBoolean queued = new AtomicBoolean();
     private final Map<String, Apn3Routes> sessions = new HashMap<>();
     private volatile int power = -1;
@@ -51,8 +54,20 @@ public final class Apn3Manager implements AutoCloseable {
 
     public Apn3Manager(int appUid, BiConsumer<String,String> log) {
         this.appUid = appUid;
-        this.log = (stage, detail) -> log.accept(stage,
-                detail.replaceAll("(?<![0-9])(?:[0-9]{1,3}\\.){3}[0-9]{1,3}(?![0-9])", "[ipv4]"));
+        this.log = (stage, detail) -> {
+            String safe = detail.replaceAll("(?<![0-9])(?:[0-9]{1,3}\\.){3}[0-9]{1,3}(?![0-9])", "[ipv4]");
+            if (stage.endsWith("_timing") || stage.equals("cleanup_deferred")) {
+                android.util.Log.d("CollectorApn3", stage + " " + safe);
+                return;
+            }
+            // HelperDiagnostics stores at most 512 characters per message. Keep the
+            // originating error and its causes in the ordinary diagnostic journal.
+            for (int i = 0; i < safe.length(); i += 480) {
+                String part = safe.substring(i, Math.min(i + 480, safe.length()));
+                log.accept(stage, safe.length() <= 480 ? part : "[" + (i / 480 + 1) + "/"
+                        + ((safe.length() + 479) / 480) + "] " + part);
+            }
+        };
         worker.setRemoveOnCancelPolicy(true);
         instance = this;
         if (Files.exists(Apn3Platform.SHARED.resolve(Apn3Store.FILE))) schedule();
@@ -142,7 +157,11 @@ public final class Apn3Manager implements AutoCloseable {
 
     private void forgetProcess(int pid, long start) {
         String prefix = pid + ":" + start + ":";
-        sessions.keySet().removeIf(key -> key.startsWith(prefix));
+        sessions.entrySet().removeIf(item -> {
+            if (!item.getKey().startsWith(prefix)) return false;
+            checks.cancel(item.getValue());
+            return true;
+        });
         retiring.removeIf(key -> key.startsWith(prefix));
     }
 
@@ -165,7 +184,6 @@ public final class Apn3Manager implements AutoCloseable {
         if (guard != null) return;
         platform = new Apn3Platform(log, this::eligible);
         Apn3Routes monitor = owner(Process.myPid(), Apn3Platform.processStart(Process.myPid()), Process.myUid(), "observer", "monitor");
-        monitor.recover();
         observer = new FileObserver(Apn3Platform.SHARED.toString(), FileObserver.MOVED_TO | FileObserver.DELETE) {
             @Override public void onEvent(int event, String path) {
                 if (!Apn3Store.FILE.equals(path) || closed) return;
@@ -181,6 +199,31 @@ public final class Apn3Manager implements AutoCloseable {
 
     private String serviceStatus() {
         return !enabled ? "disabled" : "found".equals(capability) ? "found" : "failed";
+    }
+
+    private void retireLink() {
+        token = "";
+        link = null;
+        checks.cancelAll();
+    }
+
+    private void validationEnded(String epoch, Throwable error) {
+        if (closed || !token.equals(epoch)) return;
+        if (error == null) {
+            log.accept("route_lost", "generation=" + guard.generation());
+            drainPending = true;
+        } else {
+            // A failed read retires local sockets but cannot prove a peer's path is lost.
+            failure("validation", error);
+        }
+        retireLink();
+        reconcile();
+    }
+
+    private void reportClaims() {
+        if (claims.count == 0) return;
+        log.accept("claim_timing", claims.summary());
+        claims = new Apn3Timing.Claims();
     }
 
     private void reconcile() {
@@ -208,37 +251,38 @@ public final class Apn3Manager implements AutoCloseable {
                 lastRejection = reason;
             }
             boolean lost = link != null && (!link.same(next) || !guard.valid());
-            if (!lost && link != null) {
-                for (Map.Entry<String, Apn3Routes> item : sessions.entrySet()) {
-                    Apn3Routes session = item.getValue();
-                    if (!retiring.contains(item.getKey()) && guard.generation().equals(session.generation())
-                            && !session.valid(verifyPaths)) {
-                        lost = true;
-                        break;
-                    }
-                }
-            }
-            verifyPaths = false;
-            if (enabled && (ordinary || power > 0 || (checkLink && next == null) || (lost && next != null))) {
-                guard.drain();
-            }
             if (lost) {
-                token = "";
-                link = null;
+                // Opting out locally never drains a working peer. An old scan can only
+                // retire the token that started it, and drain rechecks generation under lock.
+                if (enabled && (ordinary || power > 0 || checkLink)) drainPending = true;
+                retireLink();
+            }
+            if (drainPending) {
+                guard.drain();
+                drainPending = false;
             }
             if (next != null && link == null && platform.stillAllowed(next)) {
                 guard.begin(next);
                 link = next;
                 token = UUID.randomUUID().toString();
             }
-            if (link == null) guard.recover();
-            for (String key : new ArrayList<>(retiring)) release(key);
+            if (link != null) {
+                String epoch = token;
+                for (Map.Entry<String, Apn3Routes> item : sessions.entrySet()) {
+                    Apn3Routes session = item.getValue();
+                    if (!retiring.contains(item.getKey()) && guard.generation().equals(session.generation())) {
+                        checks.validate(session, verifyPaths, error -> validationEnded(epoch, error));
+                    }
+                }
+            }
+            verifyPaths = false;
+            guard.recover();
+            for (String key : new ArrayList<>(retiring)) release(key, System.nanoTime());
             publish(serviceStatus());
         } catch (Exception error) {
             failed = true;
             failure("reconcile", error);
-            link = null;
-            token = "";
+            retireLink();
             try { publish(serviceStatus()); } catch (Exception notification) {
                 failure("notification", notification);
                 // A damaged registry must not leave an ACTIVE token in APP or shell.
@@ -246,13 +290,22 @@ public final class Apn3Manager implements AutoCloseable {
                 catch (Exception delivery) { failure("retirement_notification", delivery); }
             }
         } finally {
-            if (retry != null) retry.cancel(false);
-            if (!closed && (enabled || !retiring.isEmpty())) {
-                // Recheck only the IP link and the shared registry, never read a vehicle FID here.
-                retry = worker.schedule(() -> {
-                    verifyPaths = true;
-                    reconcile();
-                }, failed || "found".equals(capability) && eligible() && link == null ? 5 : 30, TimeUnit.SECONDS);
+            if (!closed && (enabled || !retiring.isEmpty() || drainPending)) {
+                int delay = failed || !retiring.isEmpty() || "found".equals(capability) && eligible() && link == null ? 5 : 30;
+                // Peer writes must not keep postponing the full UID check.
+                if (retry == null || retry.getDelay(TimeUnit.SECONDS) > delay) {
+                    if (retry != null) retry.cancel(false);
+                    retry = worker.schedule(() -> {
+                        retry = null;
+                        reportClaims();
+                        verifyPaths = true;
+                        reconcile();
+                    }, delay, TimeUnit.SECONDS);
+                }
+            } else {
+                if (retry != null) retry.cancel(false);
+                retry = null;
+                reportClaims();
             }
         }
     }
@@ -260,9 +313,9 @@ public final class Apn3Manager implements AutoCloseable {
     private void publish(String capability) throws Exception {
         JSONObject result = new JSONObject().put("token", token).put("source", link == null ? "" : link.source)
                 .put("status", capability);
-        if (link == null && platform != null) {
+        if (link == null && guard != null) {
             // During handover defer only addresses which are still in the shared registry.
-            org.json.JSONArray pins = platform.store.locked(s -> s.getJSONObject("routes").names());
+            org.json.JSONArray pins = guard.pinned();
             if (pins != null) result.put("pins", pins);
         }
         deliver(result);
@@ -282,15 +335,17 @@ public final class Apn3Manager implements AutoCloseable {
         } finally { data.recycle(); }
     }
 
-    private void release(String key) {
+    private void release(String key, long queuedAt) {
+        Apn3Routes session = sessions.get(key);
+        checks.cancel(session);
         try {
-            sessions.get(key).release();
+            session.release(queuedAt);
             retiring.remove(key);
             sessions.remove(key);
         } catch (Exception error) {
             failure("release", error);
             // Retain this exact session until recovery succeeds, even if the mode was disabled.
-            if (retiring.add(key) && !closed) worker.schedule(this::schedule, 5, TimeUnit.SECONDS);
+            if (retiring.add(key) && !closed) schedule();
         }
     }
 
@@ -298,6 +353,7 @@ public final class Apn3Manager implements AutoCloseable {
         if (op != CLAIM && op != RELEASE || closed) throw new IOException("Invalid or closed APN3 operation");
         UUID.fromString(id);
         AtomicBoolean needed = new AtomicBoolean(true);
+        long queuedAt = System.nanoTime();
         Future<?> work = worker.submit(() -> {
             if (uid != 2000 && (pid != ownerPid || listener == null)) throw new IOException("APN3 caller changed");
             initialize();
@@ -307,19 +363,25 @@ public final class Apn3Manager implements AutoCloseable {
             if (op == RELEASE) {
                 // The APP may have outlived the previous shell. Reconstruct its exact owner only.
                 if (session == null) sessions.put(key, owner(pid, start, uid, kind, id));
-                release(key);
+                release(key, queuedAt);
                 if (link == null) schedule();
                 return null;
             }
-            if (!needed.get() || !eligible() || link == null || !token.equals(epoch) || !platform.stillAllowed(link))
-                throw new IOException("APN3 link retired");
-            if (session == null) {
-                session = owner(pid, start, uid, kind, id);
-                session.join(guard);
-                sessions.put(key, session);
+            try (Apn3Timing timing = new Apn3Timing()) {
+                timing.queue = timing.start - queuedAt;
+                try {
+                    if (!needed.get() || !eligible() || link == null || retiring.contains(key)
+                            || !token.equals(epoch) || !platform.stillAllowed(link))
+                        throw new IOException("APN3 link retired");
+                    if (session == null) {
+                        session = owner(pid, start, uid, kind, id);
+                        session.join(guard);
+                        sessions.put(key, session);
+                    }
+                    if (!session.generation().equals(guard.generation())) throw new IOException("APN3 generation changed");
+                    session.claim(address, () -> needed.get() && eligible() && token.equals(epoch));
+                } finally { claims.add(timing); }
             }
-            if (!session.generation().equals(guard.generation())) throw new IOException("APN3 generation changed");
-            session.claim(address, false, () -> needed.get() && eligible() && token.equals(epoch));
             return null;
         });
         if (op == RELEASE) {
@@ -341,12 +403,14 @@ public final class Apn3Manager implements AutoCloseable {
     }
     private void failure(String stage, Throwable error) { log.accept(stage + "_error", describe(error)); }
 
-    @Override public void close() {
+    @Override public synchronized void close() {
+        if (closed) return;
         closed = true;
         instance = null;
         if (retry != null) retry.cancel(false);
         if (observer != null) observer.stopWatching();
         if (listener != null && listener.isBinderAlive()) listener.unlinkToDeath(death, 0);
+        worker.execute(() -> { checks.close(); reportClaims(); });
         worker.shutdown();
         try {
             if (!worker.awaitTermination(2, TimeUnit.SECONDS)) log.accept("shutdown", "pending cleanup at helper exit");

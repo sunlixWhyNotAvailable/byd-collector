@@ -127,7 +127,8 @@ final class Apn3Platform {
         }
         public boolean matches(Apn3Link expected) throws Exception {
             NetworkInterface device = NetworkInterface.getByName(expected.iface);
-            return device != null && device.getIndex() == expected.index && addresses(device).contains(expected.source);
+            return device != null && device.isUp() && device.getIndex() == expected.index
+                    && addresses(device).contains(expected.source);
         }
         public void write(boolean add, String host, Apn3Link target) throws Exception {
             if (add && (!stillAllowed(target)

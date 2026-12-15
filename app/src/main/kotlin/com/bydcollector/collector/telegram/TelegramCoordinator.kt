@@ -101,7 +101,7 @@ class TelegramCoordinator internal constructor(
                     val payload = TelegramCommandReports.render(request.command, request.template, language,
                         settings.telegramCommandConfig(), observations, trip, charging, runtime,
                         reportLocation, settings.telegramNavigatorMask(), chargingActive = active,
-                        ecMeanKwhPer100Km = ecMeanKwhPer100Km())
+                        ecMeanKwhPer100Km = ecMeanKwhPer100Km(), auxVoltageSource = settings.auxVoltageSource())
                     telegramStore.commands.freeze(request, payload)
                     val quality = observations.joinToString(";") { "${it.fieldKey}:${it.quality}:${it.observedAt}" }
                     try {
@@ -1060,6 +1060,7 @@ class TelegramCoordinator internal constructor(
             acEtaSelection = settings.telegramAcEtaSelection(),
             dcEtaSelection = settings.telegramDcEtaSelection(),
             lowVoltageThreshold = settings.telegramLowVoltageThreshold().toDouble(),
+            auxVoltageSource = settings.auxVoltageSource(),
             unavailableDelayMs = settings.telegramUnavailableDelayMinutes() * 60_000L,
             tripEndDelayMs = settings.telegramTripEndDelaySeconds() * 1_000L,
             sendLocation = settings.isTelegramSendLocationEnabled(),

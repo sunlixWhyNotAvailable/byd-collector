@@ -1,12 +1,17 @@
 package com.bydcollector.collector.data.normalized
 
 import android.app.Application
+import com.bydcollector.collector.data.direct.DirectFidRegistry
+import com.bydcollector.collector.data.direct.DirectValueDecoders
 import com.bydcollector.collector.data.local.PollReading
 import com.bydcollector.collector.data.local.TelemetryDatabaseHelper
 import com.bydcollector.collector.data.local.TelemetryStore
 import com.bydcollector.collector.diagnostics.OperationalEventJournal
 import com.bydcollector.collector.influx.InfluxConfig
 import com.bydcollector.collector.influx.InfluxLineProtocol
+import com.bydcollector.collector.influx.influxEffectiveFields
+import com.bydcollector.collector.mqtt.HaDiscoveryBuilder
+import com.bydcollector.collector.mqtt.HaMqttConfig
 import com.bydcollector.collector.mqtt.HaMqttPayloadBuilder
 import com.bydcollector.collector.service.KpiFreshness
 import com.bydcollector.collector.ui.VehicleKpiLanguage
@@ -23,6 +28,46 @@ import kotlin.test.*
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class)
 class CompositeTelemetryNormalizationTest {
+    @Test fun independentAuxReadingsSurviveReopenAndReachBothExporters() {
+        // SL07, 25 Aug 07:36:59. The two float payloads were received 5 ms apart.
+        val readings = listOf(1150287896 to 1095671454, 1128267816 to 1095237632).associate { (fid, raw) ->
+            val entry = DirectFidRegistry.entries.single { it.dev == 1032 && it.fid == fid && it.tx == 7 }
+            val elapsed = if (fid == 1150287896) 105L else 100L
+            entry.key to NormalizedSourceInput(PollReading(entry.key, raw.toString(), DirectValueDecoders.decode(entry, raw)),
+                NormalizedSourceStamp(NormalizedSourceKind.CALLBACK, "aux:$fid", "boot", "helper", 1,
+                    BASE_MS + elapsed, elapsed, 1), null)
+        }
+        val context = RuntimeEnvironment.getApplication()
+        val name = "aux_${System.nanoTime()}.db"
+        var helper = TelemetryDatabaseHelper(context, name)
+        try {
+            val store = NormalizedStateStore(helper)
+            store.upsertCatalog()
+            store.applyObservations(VehicleStateNormalizer().normalizeSparse(readings, readings.keys))
+            helper.close()
+            helper = TelemetryDatabaseHelper(context, name)
+            val values = NormalizedStateStore(helper).currentState()
+            val payload = JSONObject(HaMqttPayloadBuilder.categoryState("battery", "2026-08-25T04:36:59Z", values))
+            val mqtt = HaMqttConfig(true, true, "localhost", 1883, null, null, "car", "byd", "homeassistant",
+                enabledCategories = setOf("battery"))
+            val topics = HaDiscoveryBuilder.discoveryMessages(mqtt)
+            val influx = InfluxConfig(false, "localhost", 8086, "test", null, null, "state", setOf("battery"))
+            val history = TelemetryStore(context, helper, operationalEventJournal = OperationalEventJournal(context))
+                .pendingInfluxRows(influxEffectiveFields(influx), 100)
+            for ((key, volts) in mapOf("aux_voltage_v" to 12.913725, "aux_supply_voltage_v" to 12.5)) {
+                assertEquals(volts, payload.getJSONObject("fields").getDouble(key), 0.000001)
+                val discovery = topics.single { it.topic.endsWith("/$key/config") }
+                assertEquals("${mqtt.deviceId}_$key", JSONObject(discovery.payload).getString("unique_id"))
+                val point = history.single { it.fieldKey == key }
+                assertEquals(volts, point.valueNumber!!, 0.000001)
+                assertContains(InfluxLineProtocol.toLine(point, influx), "field_key=$key,")
+            }
+        } finally {
+            helper.close()
+            context.deleteDatabase(name)
+        }
+    }
+
     @Test fun invalidHvInputCannotProduceValidPowerInFullOrSparseNormalization() {
         val normalizer = VehicleStateNormalizer()
         for ((volts, amps) in listOf(558 to 10f, -1 to 10f, 1500 to 10f, 558 to 1001f, 558 to -1001f, 558 to 0f)) {

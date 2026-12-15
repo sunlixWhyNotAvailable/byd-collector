@@ -37,6 +37,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.bydcollector.collector.adb.AdbAuthorizationManager
 import com.bydcollector.collector.adb.AccessCheckMode
 import com.bydcollector.collector.data.local.TelemetryStore
+import com.bydcollector.collector.data.normalized.AuxVoltageSource
 import com.bydcollector.collector.data.trips.RoutePoint
 import com.bydcollector.collector.data.trips.TripSession
 import com.bydcollector.collector.data.debug.DirectDebugDatabaseHelper
@@ -602,6 +603,9 @@ class MainActivity : ComponentActivity() {
     }
     private val currentTripRefreshTask = Runnable { refreshCurrentTrip() }
     private val settingsChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == CollectorSettings.KEY_USE_AUX_SUPPLY && !destroyed) {
+            actionUiState = actionUiState.copy(auxVoltageSource = settings.auxVoltageSource())
+        }
         if (key == CollectorSettings.KEY_USER_SHUTDOWN_PHASE) {
             handler.post { if (!destroyed && shutdownUiRequested) observeShutdownPhase() }
         }
@@ -889,6 +893,12 @@ class MainActivity : ComponentActivity() {
                 source.setDebugPollingEnabled(false)
                 CollectorServiceController.stopDebug(applicationContext)
             }, onSuccess = { refresh() })
+        }
+
+        override fun onSelectAuxVoltageSource(source: AuxVoltageSource) {
+            if (source == actionUiState.auxVoltageSource) return
+            val owner = settings
+            submitUiOwnerAction("auxVoltage", failureKind = "settings", work = { owner.setAuxVoltageSource(source) })
         }
 
         override fun onToggleDebugAutoStart(enabled: Boolean) {
@@ -1534,6 +1544,7 @@ class MainActivity : ComponentActivity() {
         updateHintAppearance = settings.updateHintAppearance()
         settingsPreferences = RuntimePreferences.get(applicationContext)
         settingsPreferences.registerOnSharedPreferenceChangeListener(settingsChangeListener)
+        actionUiState = actionUiState.copy(auxVoltageSource = settings.auxVoltageSource())
         if (!BuildConfig.RUNTIME_CLIENT && !CollectorService.isMaintenanceRunningInProcess() && !DatabaseMaintenanceService.isRunning()) {
             settings.recoverInterruptedDbMaintenanceIfNeeded("activity_start")
         }

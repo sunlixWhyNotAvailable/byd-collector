@@ -1,6 +1,7 @@
 package com.bydcollector.collector.ui
 
 import com.bydcollector.collector.data.local.PollReading
+import com.bydcollector.collector.data.normalized.AuxVoltageSource
 import com.bydcollector.collector.data.normalized.NormalizedFieldCatalog
 import com.bydcollector.collector.data.normalized.NormalizedQuality
 import com.bydcollector.collector.data.normalized.StoredNormalizedState
@@ -21,6 +22,7 @@ class VehicleKpiMapperTest {
             reading("charging_charge_battery_volt", "704", "704.2"),
             reading("charging_charge_current", "4.2", "4.2"),
             reading("ota_battery_voltage", "13.8", "13.84"),
+            reading("ota_battery_power_voltage", "1095237632", "12.5"),
             reading("statistic_highest_battery_voltage", "3303"),
             reading("statistic_lowest_battery_voltage", "3301"),
             reading("power_battery_remain_electricity", "54.3", "54.3"),
@@ -37,7 +39,8 @@ class VehicleKpiMapperTest {
         assertEquals("-1,06 кВт", uk.acCompressorPowerKw)
         assertEquals(1.056, observations.single { it.field.fieldKey == "ac_compressor_power_kw" }.value.number)
         assertEquals(4.2, observations.single { it.field.fieldKey == "charge_current_a" }.value.number)
-        assertEquals("13,8 В", uk.auxVoltageV)
+        assertEquals("13,8 В", uk.auxVoltage(AuxVoltageSource.BATTERY).compact)
+        assertEquals("12,50 В", uk.auxVoltage(AuxVoltageSource.SUPPLY).precise)
         assertEquals("17,8", uk.averageConsumptionKwhPer100Km)
         assertEquals("-3.0 кВт", uk.batteryPowerKw)
         assertEquals("3.301 V", en.minCellVoltageV)
@@ -46,7 +49,8 @@ class VehicleKpiMapperTest {
         assertEquals("-4.2 A", en.batteryCurrentA)
         assertEquals("54.3", en.remainingEnergyKwh)
         assertEquals("-1.06 kW", en.acCompressorPowerKw)
-        assertEquals("13.8 V", en.auxVoltageV)
+        assertEquals("13.8 V", en.auxBattery.compact)
+        assertEquals("12.5 V", en.auxVoltage(AuxVoltageSource.SUPPLY).compact)
         assertEquals("17.8", en.averageConsumptionKwhPer100Km)
 
         val storedRows = listOf(
@@ -55,6 +59,7 @@ class VehicleKpiMapperTest {
             stored("hv_battery_voltage_v", 704.2),
             stored("charge_current_a", 4.2),
             stored("aux_voltage_v", 13.84),
+            stored("aux_supply_voltage_v", 12.5),
             stored("battery_remaining_energy_kwh", 54.3),
             stored("ac_compressor_power_kw", 1.056)
         )
@@ -64,7 +69,8 @@ class VehicleKpiMapperTest {
         assertEquals("704 В", storedUk.batteryVoltageV)
         assertEquals("-4,2 А", storedUk.batteryCurrentA)
         assertEquals("-1,06 кВт", storedUk.acCompressorPowerKw)
-        assertEquals("13,8 В", storedUk.auxVoltageV)
+        assertEquals("13,8 В", storedUk.auxBattery.compact)
+        assertEquals(uk.auxSupply, storedUk.auxSupply)
         assertEquals("17,8", storedUk.averageConsumptionKwhPer100Km)
         val storedEn = VehicleKpiMapper.from(storedRows, VehicleKpiLanguage.EN, 17.84)
         assertEquals("3.301 V", storedEn.minCellVoltageV)
@@ -73,7 +79,8 @@ class VehicleKpiMapperTest {
         assertEquals("-4.2 A", storedEn.batteryCurrentA)
         assertEquals("-1.06 kW", storedEn.acCompressorPowerKw)
         assertEquals(1.056, storedRows.single { it.fieldKey == "ac_compressor_power_kw" }.valueNumber)
-        assertEquals("13.8 V", storedEn.auxVoltageV)
+        assertEquals("13.8 V", storedEn.auxBattery.compact)
+        assertEquals(en.auxSupply, storedEn.auxSupply)
         assertEquals("17.8", storedEn.averageConsumptionKwhPer100Km)
 
         val invalid = normalize(
@@ -142,7 +149,8 @@ class VehicleKpiMapperTest {
         assertEquals("0 В", zeroKpis.batteryVoltageV)
         assertEquals("0,0 А", zeroKpis.batteryCurrentA)
         assertEquals("0,00 кВт", zeroKpis.acCompressorPowerKw)
-        assertEquals("0,0 В", zeroKpis.auxVoltageV)
+        assertEquals("0,0 В", zeroKpis.auxBattery.compact)
+        assertEquals("-", zeroKpis.auxVoltage(AuxVoltageSource.SUPPLY).compact)
 
         val charging = normalize(
             reading("charging_charge_battery_volt", "704", "704"),
@@ -231,7 +239,8 @@ class VehicleKpiMapperTest {
         assertEquals("-", kpis.maxCellVoltageV)
         assertEquals("-", kpis.batteryVoltageV)
         assertEquals("-", kpis.batteryCurrentA)
-        assertEquals("-", kpis.auxVoltageV)
+        assertEquals("-", kpis.auxBattery.compact)
+        assertEquals("-", kpis.auxSupply.compact)
         assertEquals("-", kpis.acCompressorPowerKw)
     }
 }

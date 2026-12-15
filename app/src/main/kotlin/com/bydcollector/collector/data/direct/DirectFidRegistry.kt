@@ -39,10 +39,10 @@ enum class DirectValueDecoder {
 //curated read-only autoservice scope for the main db; exploratory values belong in round-robin
 object DirectFidRegistry {
     const val LEGACY_WORKER_CATALOG_VERSION = "autoservice-fid-direct-20260820-curated-82-power-v1"
-    const val PREVIOUS_CATALOG_VERSION = "autoservice-fid-direct-20260908-curated-95-telemetry-v1"
-    const val PREVIOUS_CATALOG_FINGERPRINT = "EE469CF73CCF1E7FE562FF6F500E4208866D881A580F6212E18525E983798B8D"
-    const val CATALOG_VERSION = "autoservice-fid-direct-20261017-curated-96-telemetry-v1"
-    const val CATALOG_FINGERPRINT = "64E327E07E6ADA9BF13BFF58D677C817C296B25164AF43B81575F38B0987CDFB"
+    const val CATALOG_95_VERSION = "autoservice-fid-direct-20260908-curated-95-telemetry-v1"
+    const val PREVIOUS_CATALOG_VERSION = "autoservice-fid-direct-20261017-curated-96-telemetry-v1"
+    const val CATALOG_VERSION = "autoservice-fid-direct-20261215-curated-97-telemetry-v1"
+    const val CATALOG_FINGERPRINT = "12D14F85B33724B5073E18E15FED97A67AA81BCBDDDC655CA3F4819E0391E4BA"
     const val TX_GET_INT = 5
     const val TX_GET_FLOAT = 7
 
@@ -131,7 +131,7 @@ object DirectFidRegistry {
         DirectFidEntry("bodywork_power_level", 1001, 315621418, TX_GET_INT, DirectValueDecoder.INT_RAW, groupName = "direct_bodywork", featureNames = "BODYWORK_POWER_LEVEL;Bodywork.BODYWORK_POWER_LEVEL", classification = "curated_power_boundary_20260820", prodCategory = "curated_main", source = "archived_power-transition-evidence-20260817"),
     )
 
-    private val definitions: List<DirectFidEntry> = legacyWorkerEntries + listOf(
+    private val catalog95 = legacyWorkerEntries + listOf(
         DirectFidEntry("charging_1009_876609592_5", 1009, 876609592, TX_GET_INT, DirectValueDecoder.INT_ENUM, groupName = "direct_charging", featureNames = "CHARGING_TYPE;Charging.CHARGING_TYPE", classification = "curated_debug_promotion_20260908", prodCategory = "charging_energy", source = "debug-main-promotion-20260908"),
         DirectFidEntry("charging_1009_876609560_5", 1009, 876609560, TX_GET_INT, DirectValueDecoder.INT_ENUM, groupName = "direct_charging", featureNames = "CHARGING_BATTERRY_DEVICE_STATE;Charging.CHARGING_BATTERRY_DEVICE_STATE", classification = "curated_debug_promotion_20260908", prodCategory = "charging_energy", source = "debug-main-promotion-20260908"),
         DirectFidEntry("charging_1009_1146095640_5", 1009, 1146095640, TX_GET_INT, DirectValueDecoder.INT_RAW, groupName = "direct_charging", featureNames = "CHARGING_FULL_REST_HOUR;Charging.CHARGING_FULL_REST_HOUR", classification = "curated_debug_promotion_20260908", prodCategory = "charging_energy", source = "debug-main-promotion-20260908"),
@@ -145,14 +145,27 @@ object DirectFidRegistry {
         DirectFidEntry("ac_1000_1242562616_5", 1000, 1242562616, TX_GET_INT, DirectValueDecoder.INT_ENUM, groupName = "direct_ac", featureNames = "AC_THIRD_PERFUME_INSTALLATION_STATUS;Ac.AC_THIRD_PERFUME_INSTALLATION_STATUS", classification = "curated_debug_promotion_20260908", prodCategory = "climate_environment", source = "debug-main-promotion-20260908"),
         DirectFidEntry("charging_1009_1186988040_7", 1009, 1186988040, TX_GET_FLOAT, DirectValueDecoder.FLOAT_SIGNED_RAW, groupName = "direct_charging", featureNames = "CHARGING_DRIVER_MOTOR_CURRENT;Charging.CHARGING_DRIVER_MOTOR_CURRENT", classification = "curated_debug_promotion_20260908", prodCategory = "motion_powertrain", source = "debug-main-promotion-20260908"),
         DirectFidEntry("charging_1009_1186988056_7", 1009, 1186988056, TX_GET_FLOAT, DirectValueDecoder.FLOAT_SIGNED_RAW, groupName = "direct_charging", featureNames = "CHARGING_REAR_DRIVER_MOTOR_CURRENT;Charging.CHARGING_REAR_DRIVER_MOTOR_CURRENT", classification = "curated_debug_promotion_20260908", prodCategory = "motion_powertrain", source = "debug-main-promotion-20260908"),
-        DirectFidEntry("power_compressor_consume_power", 1005, 1031798840, TX_GET_INT, DirectValueDecoder.INT_RAW, groupName = "direct_power", featureNames = "POWER_COMPRESSOR_CONSUME_POWER;Power.POWER_COMPRESSOR_CONSUME_POWER", classification = "owner_approved_live_telemetry", prodCategory = "climate_environment", source = "live20261017")
+    )
+    private val catalog96 = catalog95 + DirectFidEntry(
+        "power_compressor_consume_power", 1005, 1031798840, TX_GET_INT, DirectValueDecoder.INT_RAW, groupName = "direct_power", featureNames = "POWER_COMPRESSOR_CONSUME_POWER;Power.POWER_COMPRESSOR_CONSUME_POWER", classification = "owner_approved_live_telemetry", prodCategory = "climate_environment", source = "live20261017"
+    )
+    private val definitions = catalog96 + DirectFidEntry(
+        "ota_battery_power_voltage", 1032, 1128267816, TX_GET_FLOAT, DirectValueDecoder.FLOAT_VOLT,
+        groupName = "direct_ota", featureNames = "OTA_BATTERY_POWER_VOLTAGE;Ota.OTA_BATTERY_POWER_VOLTAGE",
+        classification = "owner_approved_live_telemetry", prodCategory = "charging_energy", source = "secondary-20260825"
     )
 
     val entries: List<DirectFidEntry> = definitions
         .filter { TelemetryCatalogPolicy.isRuntimeSelected(it.dev, it.fid) }
-        .also { require(it.size == 96) { "Unexpected active Main catalog size: ${it.size}" } }
+        .also { require(it.size == 97) { "Unexpected active Main catalog size: ${it.size}" } }
 
-    private val previousCatalogEntries = entries.filter { it.key != "power_compressor_consume_power" }
+    // Spool field indices belong to the catalog in force at capture time.
+    val workerReplayCatalogs = mapOf(
+        LEGACY_WORKER_CATALOG_VERSION to legacyWorkerEntries,
+        CATALOG_95_VERSION to catalog95,
+        PREVIOUS_CATALOG_VERSION to catalog96,
+        CATALOG_VERSION to entries
+    )
 
     private val verifiedCatalogFingerprint = TelemetryCatalogPolicy.newFingerprint().let { digest ->
         entries.forEach { TelemetryCatalogPolicy.addToFingerprint(digest, it.dev, it.fid, it.tx) }
@@ -160,18 +173,7 @@ object DirectFidRegistry {
     }.also { require(it == CATALOG_FINGERPRINT) { "Unexpected active Main catalog fingerprint: $it" } }
 
     fun workerReplayEntriesForCatalog(catalogVersion: String): List<DirectFidEntry>? =
-        workerReplayEntriesForCatalog(catalogVersion, CATALOG_VERSION, entries)
-
-    internal fun workerReplayEntriesForCatalog(
-        catalogVersion: String,
-        currentCatalogVersion: String,
-        currentEntries: List<DirectFidEntry>
-    ): List<DirectFidEntry>? = when {
-        catalogVersion == currentCatalogVersion -> currentEntries
-        catalogVersion == PREVIOUS_CATALOG_VERSION -> previousCatalogEntries
-        catalogVersion == LEGACY_WORKER_CATALOG_VERSION -> legacyWorkerEntries
-        else -> null
-    }
+        workerReplayCatalogs[catalogVersion]
 }
 
 object DirectValueDecoders {

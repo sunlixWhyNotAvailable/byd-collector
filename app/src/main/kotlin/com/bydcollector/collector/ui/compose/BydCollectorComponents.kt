@@ -402,7 +402,7 @@ fun ActionButton(
 private val SwitchRowPressColor = Color(0xFF2F86F6)
 
 @Composable
-private fun Modifier.switchRowPressFeedback(
+internal fun Modifier.switchRowPressFeedback(
     interactionSource: MutableInteractionSource,
     enabled: Boolean
 ): Modifier {

@@ -52,7 +52,7 @@ func init() {
 			return nil, errors.New("APN3 DNS source retired")
 		}
 		address = "1.1.1.1:53"
-		if err := egress.Prepare(address); err != nil {
+		if err := egress.PrepareDNS(ctx, address); err != nil {
 			return nil, err
 		}
 		if egress.Source() != source {

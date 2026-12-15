@@ -485,7 +485,8 @@ private val TELEGRAM_EVENT_FIELD_KEYS = setOf(
     "battery_charge_power_kw",
     "battery_remaining_energy_kwh",
     "remaining_range_km",
-    "aux_voltage_v"
+    NormalizedFieldCatalog.auxVoltage.fieldKey,
+    NormalizedFieldCatalog.auxSupplyVoltage.fieldKey
 )
 
 private val TELEGRAM_FIELDS_BY_KEY = NormalizedFieldCatalog.fields

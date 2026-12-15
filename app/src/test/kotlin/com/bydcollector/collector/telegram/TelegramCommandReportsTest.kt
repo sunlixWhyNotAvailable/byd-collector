@@ -1,11 +1,26 @@
 package com.bydcollector.collector.telegram
 
 import com.bydcollector.collector.data.normalized.StoredNormalizedState
+import com.bydcollector.collector.data.normalized.AuxVoltageSource
 import org.json.JSONObject
 import org.junit.Test
 import kotlin.test.*
 
 class TelegramCommandReportsTest {
+    @Test fun reportAndTimestampFollowOnlyTheSelectedAuxInput() {
+        val battery = observation("aux_voltage_v", 13.52)
+        val supply = observation("aux_supply_voltage_v", 13.3, time = "2026-12-05T08:05:00Z")
+        for (command in listOf(TelegramCommand.STATUS, TelegramCommand.STATUS_DETAILED, TelegramCommand.BATTERY)) {
+            fun render(source: AuxVoltageSource, rows: List<StoredNormalizedState>) =
+                TelegramCommandReports.render(command, "{battery_12v}|{last_data_time}", TelegramTemplateLanguage.EN,
+                    TelegramCommands.defaults(), rows, null, emptyMap(), emptyMap(), null, 0, auxVoltageSource = source)
+            val both = listOf(battery, supply)
+            assertEquals("13.52|${TelegramCommandReports.time(battery.observedAt)}", render(AuxVoltageSource.BATTERY, both))
+            assertEquals("13.3|${TelegramCommandReports.time(supply.observedAt)}", render(AuxVoltageSource.SUPPLY, both))
+            assertEquals("n/a|n/a", render(AuxVoltageSource.SUPPLY, listOf(battery)))
+        }
+    }
+
     @Test fun detailedReportUsesKpiSignsCellDeltaAndConsumptionRangeInsteadOfRawOemRange() {
         val rows = mapOf("soc" to 77.0, "battery_soh_percent" to 98.0, "battery_remaining_energy_kwh" to 60.0,
             "battery_average_temp_raw" to 25.0, "inside_temp_c_raw" to 22.0,
