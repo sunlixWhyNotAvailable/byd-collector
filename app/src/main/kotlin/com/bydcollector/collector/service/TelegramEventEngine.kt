@@ -2157,7 +2157,13 @@ class TelegramEventEngine(
         val uk = language == TelegramTemplateLanguage.UK
         val activeSession = confirmed == true && state.chargingSessionId != null
         fun section(percentKey: String, energyKey: String, durationKey: String, started: Long?, title: String, durationTitle: String): String {
-            if (!activeSession || started == null) return ""
+            if (!activeSession || started == null) {
+                // Automatic progress can fall back to session time. A command needs an actual baseline.
+                values[percentKey] = "n/a"
+                values[energyKey] = "n/a"
+                values[durationKey] = "n/a"
+                return ""
+            }
             val deltas = buildList {
                 values[percentKey]?.takeUnless { it == "n/a" || it == "—" }?.let { add("+$it%") }
                 values[energyKey]?.takeUnless { it == "n/a" || it == "—" }?.let { add("+$it ${if (uk) "кВт·год" else "kWh"}") }

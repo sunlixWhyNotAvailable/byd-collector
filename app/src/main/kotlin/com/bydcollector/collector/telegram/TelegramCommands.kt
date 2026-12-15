@@ -22,6 +22,18 @@ data class TelegramCommandConfig(
 )
 
 object TelegramCommands {
+    private val legacyChargingDefaults = setOf(
+        "{charging_summary}\n🔗 Кабель: {cable_status}\n🔋 SOC: {soc}%\n\n{charge_step_summary}\n{charge_session_summary}\n{charge_forecast}\n🕒 Дані станом на: {last_data_time}",
+        "{charging_summary}\n🔗 Cable: {cable_status}\n🔋 SOC: {soc}%\n\n{charge_step_summary}\n{charge_session_summary}\n{charge_forecast}\n🕒 Data as of: {last_data_time}"
+    )
+    private val legacyChargingVariables = setOf(
+        "charging_summary", "charge_step_summary", "charge_session_summary", "charge_forecast"
+    )
+
+    fun pickerVariables(command: TelegramCommand, spec: TelegramTemplateSpec): Set<String> =
+        if (command == TelegramCommand.CHARGING) spec.allowedVariables - legacyChargingVariables
+        else spec.allowedVariables
+
     fun variableDescription(key: String, language: TelegramTemplateLanguage): String {
         val labels = when (key) {
             "vehicle_state" -> "Стан авто" to "Vehicle state"
@@ -121,23 +133,74 @@ object TelegramCommands {
                 "🚗 Авто: {vehicle_state}\n{charging_summary}\n\n🔋 SOC: {soc}% / SOH: {soh}%\n⚡ Залишок: {remaining_energy_kwh} кВт·год\n🌡️ Батарея: {battery_temp_c} °C / салон: {cabin_temp_c} °C\n\n⚡ Потужність ВВБ: {battery_power_signed_kw} кВт\n🔌 ВВБ: {battery_voltage_v} В / {battery_current_a} А\n❄️ Компресор: {compressor_power_kw} кВт\n\n📊 Сер. витрата: {average_consumption_kwh_per_100km} кВт·год/100 км\n🛣️ Запас ходу: {range_km} км\n\n🔬 Комірки мін/макс: {cell_voltage_min_v} / {cell_voltage_max_v} В\n↔️ Дельта: {cell_voltage_delta_mv} мВ\n🔌 АКБ 12 В: {battery_12v} В\n🌸 Ароматизатори 1/2/3: {perfume_1_percent}% / {perfume_2_percent}% / {perfume_3_percent}%\n\n🕒 Дані станом на: {last_data_time}"
                 else "🚗 Vehicle: {vehicle_state}\n{charging_summary}\n\n🔋 SOC: {soc}% / SOH: {soh}%\n⚡ Remaining energy: {remaining_energy_kwh} kWh\n🌡️ Battery: {battery_temp_c} °C / cabin: {cabin_temp_c} °C\n\n⚡ HV battery power: {battery_power_signed_kw} kW\n🔌 HV battery: {battery_voltage_v} V / {battery_current_a} A\n❄️ Compressor: {compressor_power_kw} kW\n\n📊 Avg. consumption: {average_consumption_kwh_per_100km} kWh/100 km\n🛣️ Range: {range_km} km\n\n🔬 Cell min/max: {cell_voltage_min_v} / {cell_voltage_max_v} V\n↔️ Delta: {cell_voltage_delta_mv} mV\n🔌 12 V battery: {battery_12v} V\n🌸 Fragrances 1/2/3: {perfume_1_percent}% / {perfume_2_percent}% / {perfume_3_percent}%\n\n🕒 Data as of: {last_data_time}"
             TelegramCommand.BATTERY -> "{charging_summary}\n" + previous.defaultTemplate
-            TelegramCommand.CHARGING -> if (uk)
-                "{charging_summary}\n🔗 Кабель: {cable_status}\n🔋 SOC: {soc}%\n\n{charge_step_summary}\n{charge_session_summary}\n{charge_forecast}\n🕒 Дані станом на: {last_data_time}"
-                else "{charging_summary}\n🔗 Cable: {cable_status}\n🔋 SOC: {soc}%\n\n{charge_step_summary}\n{charge_session_summary}\n{charge_forecast}\n🕒 Data as of: {last_data_time}"
+            TelegramCommand.CHARGING -> chargingTemplate(language)
             TelegramCommand.TRIP -> tripCommandTemplate(TelegramBuiltInTemplates.defaultTemplate(TelegramEventType.TRIP_SUMMARY, language))
             else -> previous.defaultTemplate
         }
         // Previous variables remain valid in exact custom templates.
-        return TelegramTemplateSpec(text, previous.allowedVariables + TelegramTemplateParser.parse(text).tokens
-            .filterIsInstance<TelegramTemplateToken.Variable>().map { it.name })
+        val variables = TelegramTemplateParser.parse(text).tokens
+            .filterIsInstance<TelegramTemplateToken.Variable>().map { it.name }
+        val allowed = if (command == TelegramCommand.CHARGING)
+            variables.toSet() + previous.allowedVariables + legacyChargingVariables
+        else previous.allowedVariables + variables
+        return TelegramTemplateSpec(text, allowed)
     }
 
     fun templateOverride(command: TelegramCommand, template: String?): String? = template?.takeUnless { saved ->
+        (command == TelegramCommand.CHARGING && saved in legacyChargingDefaults) ||
         TelegramTemplateLanguage.entries.any { language ->
             val current = spec(command, language).defaultTemplate
             val previous = previousSpec(command, language).defaultTemplate
             (current.isNotBlank() && saved == current) || (previous.isNotBlank() && saved == previous)
         }
+    }
+
+    // The editor shows every field. Only stock replies omit missing measurements.
+    internal fun chargingTemplate(language: TelegramTemplateLanguage, active: Boolean? = true,
+        values: Map<String, String>? = null): String {
+        val uk = language == TelegramTemplateLanguage.UK
+        fun present(key: String) = values == null || values[key]?.let {
+            it.isNotBlank() && it != "n/a" && it != "—"
+        } == true
+        fun progress(label: String, durationLabel: String, prefix: String): String {
+            val percent = "${prefix}_added_percent"
+            val energy = "${prefix}_added_kwh"
+            val duration = "${prefix}_duration"
+            val added = buildList {
+                if (present(percent)) add("+{$percent}%")
+                if (present(energy)) add("+{$energy} ${if (uk) "кВт·год" else "kWh"}")
+            }
+            return buildList {
+                if (added.isNotEmpty()) add("$label: ${added.joinToString(" / ")}")
+                if (present(duration)) add("$durationLabel: {$duration}")
+            }.joinToString("\n")
+        }
+        val header = buildList {
+            add(when (active) {
+                true -> if (uk) "🔌 Тип заряджання: {charge_type}" else "🔌 Charging type: {charge_type}"
+                false -> if (uk) "🔌 Не заряджається" else "🔌 Not charging"
+                null -> if (uk) "🔌 Стан заряджання: невідомий" else "🔌 Charging state: unknown"
+            })
+            add(if (uk) "🔗 Кабель: {cable_status}" else "🔗 Cable: {cable_status}")
+            add(if (uk) "🔋 Заряд: {soc}%" else "🔋 Charge: {soc}%")
+            if (active == true && (values == null || (values["battery_power_kw"]?.toDoubleOrNull() ?: -1.0) >= 0.0))
+                add(if (uk) "⚡ Потужність: +{battery_power_kw} кВт" else "⚡ Power: +{battery_power_kw} kW")
+        }
+        val timing = buildList {
+            if (active == true && present("charge_time_to_full") && present("charge_full_time")) {
+                add(if (uk) "⏳ Заряд до 100%: {charge_time_to_full}" else "⏳ Time to 100%: {charge_time_to_full}")
+                add(if (uk) "🏁 Повний заряд об: {charge_full_time}" else "🏁 Full charge at: {charge_full_time}")
+            }
+            add(if (uk) "🕒 Дані станом на: {last_data_time}" else "🕒 Data as of: {last_data_time}")
+        }
+        return buildList {
+            add(header.joinToString("\n"))
+            if (active == true) {
+                add(progress(if (uk) "📈 За крок" else "📈 This step", if (uk) "⏱️ Час кроку" else "⏱️ Step time", "charge_step"))
+                add(progress(if (uk) "📊 За сесію" else "📊 Session total", if (uk) "⏱️ Час сесії" else "⏱️ Session time", "charge"))
+            }
+            add(timing.joinToString("\n"))
+        }.filter { it.isNotEmpty() }.joinToString("\n\n")
     }
 
     private fun tripCommandTemplate(summary: String) = "🚗 {trip_status}\n" + summary.substringAfter('\n')

@@ -118,14 +118,16 @@ internal object TelegramCommandReports {
             "/${it.value.name} — ${it.key.title(language)}"
         }.ifBlank { if (uk) "Команди вимкнено" else "Commands disabled" } else spec.defaultTemplate
         val custom = TelegramCommands.templateOverride(command, saved)
-        val selected = if (command == TelegramCommand.TRIP && trip != null && custom == null) {
-            "🚗 {trip_status}\n" + TelegramBuiltInTemplates.tripSummaryTemplate(
+        val selected = when {
+            custom != null -> custom
+            command == TelegramCommand.CHARGING -> TelegramCommands.chargingTemplate(language, chargingActive, values)
+            command == TelegramCommand.TRIP && trip != null -> "🚗 {trip_status}\n" + TelegramBuiltInTemplates.tripSummaryTemplate(
                 language, !trip.optBoolean("omit_current"), values
             ).substringAfter('\n')
-        } else custom ?: default
+            else -> default
+        }
         val rendered = TelegramTemplateRenderer.render(selected, values, spec.allowedVariables)
         checkNotNull(rendered.text) { "Command template cannot render: ${rendered.errors}" }
-        return if (command == TelegramCommand.CHARGING && custom == null)
-            rendered.text.replace(Regex("\n{3,}"), "\n\n") else rendered.text
+        return rendered.text
     }
 }

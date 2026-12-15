@@ -4551,7 +4551,7 @@ private fun TelegramCommandCard(strings: UiStrings, language: UiLanguage, comman
             if (uk) "Перевірте змінні та обмеження 4 096 символів." else "Check variables and the 4,096-character limit.",
             color = LocalBydPalette.current.red, fontSize = 12.sp)
     }
-    if (picker) TelegramVariableDialog(strings, spec.allowedVariables.map { variable ->
+    if (picker) TelegramVariableDialog(strings, TelegramCommands.pickerVariables(command, spec).map { variable ->
         "{$variable}" to (strings.telegram.variableDescriptions[variable] ?: TelegramCommands.variableDescription(variable, lang))
     }, onSelect = { variable ->
         val next = insertTelegramTemplateVariable(template, variable)
