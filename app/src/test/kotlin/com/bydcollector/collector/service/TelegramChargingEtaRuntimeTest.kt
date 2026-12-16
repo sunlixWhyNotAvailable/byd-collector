@@ -2,6 +2,8 @@ package com.bydcollector.collector.service
 
 import com.bydcollector.collector.data.local.PollReading
 import com.bydcollector.collector.data.direct.DirectGetLineage
+import com.bydcollector.collector.data.input.BusinessContinuityState
+import com.bydcollector.collector.data.input.BusinessInputContinuity
 import com.bydcollector.collector.data.normalized.VehicleStateNormalizer
 import com.bydcollector.collector.data.polling.PollOrigin
 import com.bydcollector.collector.data.polling.PollSampleSource
@@ -23,6 +25,39 @@ import kotlin.test.assertTrue
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
 class TelegramChargingEtaRuntimeTest {
+    @Test fun losingBmsRevertsTheStatusClockToTheAvailablePowerEvidence() {
+        val engine = TelegramEventEngine()
+        val config = config().copy(commandReportsEnabled = true)
+        val bms = "charging_1009_876609560_5"
+        for (sequence in 0L..2L) poll(engine, config, sequence, 50.0, qualified = true)
+        poll(engine, config, 3, 50.0, qualified = true, onlyKeys = setOf(bms))
+        assertEquals(WALL_BASE + 3 * SAMPLE_INTERVAL_MS, engine.state.confirmedChargingObservedAtMs)
+        val lost = engine.state.rawSourceInputs.getValue(bms).stamp.copy(identity = "lost-bms",
+            sequence = 4, elapsedMs = 4 * SAMPLE_INTERVAL_MS, wallMs = WALL_BASE + 4 * SAMPLE_INTERVAL_MS)
+        val result = poll(engine, config, 4, 50.0, qualified = true, onlyKeys = emptySet(),
+            continuityUpdates = mapOf(bms to BusinessInputContinuity(BusinessContinuityState.LOST,
+                lost, null, null, null, false, "source_lost")))
+        assertEquals(true, result.state.chargingActive)
+        assertEquals(WALL_BASE + 2 * SAMPLE_INTERVAL_MS, result.state.confirmedChargingObservedAtMs)
+    }
+
+    @Test fun lowPowerDoesNotDateTheActiveStatusBeforeStopConfirmation() {
+        val engine = TelegramEventEngine()
+        val config = config().copy(commandReportsEnabled = true)
+        for (sequence in 0L..2L) poll(engine, config, sequence, 50.0, qualified = true)
+        val lastActive = WALL_BASE + 2 * SAMPLE_INTERVAL_MS
+        assertEquals(lastActive, engine.state.confirmedChargingObservedAtMs)
+        val pending = poll(engine, config, 3, 50.0, bmsState = 0, currentAmps = 0.0, qualified = true)
+        assertEquals(true, pending.state.chargingActive)
+        assertNotNull(pending.state.chargingLowPowerSinceMs)
+        val restored = TelegramEventState.fromJson(pending.state.toJson())
+        assertEquals(lastActive, restored.confirmedChargingObservedAtMs)
+        val stopped = poll(TelegramEventEngine(restored), config, 16, 50.0, bmsState = 0,
+            currentAmps = 0.0, qualified = true)
+        assertEquals(false, stopped.state.chargingActive)
+        assertEquals(WALL_BASE + 16 * SAMPLE_INTERVAL_MS, stopped.state.confirmedChargingObservedAtMs)
+    }
+
     @Test fun commandBlocksUseRealSessionBaselinesKeepZeroAndDisappearWhenInactive() {
         val engine = TelegramEventEngine()
         val config = config().copy(commandReportsEnabled = true)
@@ -253,7 +288,8 @@ class TelegramChargingEtaRuntimeTest {
         qualified: Boolean = false,
         onlyKeys: Set<String>? = null,
         invalidVoltage: Boolean = false,
-        oemMinutes: Int = 0
+        oemMinutes: Int = 0,
+        continuityUpdates: Map<String, BusinessInputContinuity> = emptyMap()
     ): TelegramEventResult {
         val elapsedMs = sequence * SAMPLE_INTERVAL_MS
         val source = PollSampleSource(
@@ -290,7 +326,8 @@ class TelegramChargingEtaRuntimeTest {
             config = config,
             nowMs = wallMs,
             normalizer = VehicleStateNormalizer(),
-            nowElapsedMs = elapsedMs + nowOffsetMs
+            nowElapsedMs = elapsedMs + nowOffsetMs,
+            continuityUpdates = continuityUpdates
         )
     }
 

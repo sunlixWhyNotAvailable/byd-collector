@@ -259,7 +259,7 @@ object VehicleKpiMapper {
     internal fun cellDeltaMv(highestCell: Double?, lowestCell: Double?): Int? {
         if (highestCell == null || lowestCell == null) return null
         val delta = highestCell - lowestCell
-        if (delta < 0.0 || delta > 1.0) return null
+        if (delta !in 0.0..1.0) return null
         return (delta * 1000.0).roundToInt()
     }
 

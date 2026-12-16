@@ -13,6 +13,7 @@ import com.bydcollector.collector.data.callback.CallbackRawStore
 import com.bydcollector.collector.data.callback.StoredCallbackEvent
 import com.bydcollector.collector.data.input.BusinessInputDelta
 import com.bydcollector.collector.data.input.BusinessInputContinuity
+import com.bydcollector.collector.data.input.BusinessInputProjection
 import com.bydcollector.collector.data.input.BusinessInputCheckpointKeys
 import com.bydcollector.collector.data.input.BusinessInputRef
 import com.bydcollector.collector.data.input.BusinessInputStore
@@ -27,6 +28,7 @@ import com.bydcollector.collector.diagnostics.OperationalEventJournal
 import com.bydcollector.collector.diagnostics.DiagnosticShareSanitizer
 import com.bydcollector.collector.maintenance.DeferredEnergyArchive
 import com.bydcollector.collector.data.normalized.NormalizedObservation
+import com.bydcollector.collector.data.normalized.NormalizedFieldCatalog
 import com.bydcollector.collector.data.normalized.NormalizedQuality
 import com.bydcollector.collector.data.normalized.CallbackNormalizationPageResult
 import com.bydcollector.collector.data.normalized.NormalizedSourceInput
@@ -42,6 +44,7 @@ import com.bydcollector.collector.data.normalized.SourceOrderedApplyResult
 import com.bydcollector.collector.data.normalized.VehicleStateNormalizer
 import com.bydcollector.collector.data.normalized.normalizedIsoTime
 import com.bydcollector.collector.data.normalized.normalizedCallbackSourceStamp
+import com.bydcollector.collector.data.normalized.compatibleContributor
 import com.bydcollector.collector.data.normalized.normalizedPollSourceStamp
 import com.bydcollector.collector.data.normalized.normalizedSourceInputForPollReading
 import com.bydcollector.collector.data.normalized.usableNormalizedCallbackQuality
@@ -259,6 +262,11 @@ private fun PollHealthRow.toStatus(): String = if (ok == true) {
 } else {
     "Polling error: ${PollingErrorSummaries.summary(errorCategory, errorMessage)} at $timestamp"
 }
+
+internal data class BatteryCommandState(
+    val rows: List<StoredNormalizedState>,
+    val cellSourcesCompatible: Boolean
+)
 
 //central sqlite facade that keeps raw polls, normalized state, mqtt outbox, and influx cursors consistent
 class TelemetryStore(
@@ -497,6 +505,45 @@ class TelemetryStore(
     fun normalizedCurrentState(categories: Set<String>? = null): List<StoredNormalizedState> {
         ensureNormalizedCatalogImported()
         return normalizedStore.currentState(categories)
+    }
+
+    /** A migrated MAIN row can still be OK without ever having been seen by BUSINESS. */
+    internal fun batteryCommandState(bootId: String): BatteryCommandState {
+        ensureNormalizedCatalogImported()
+        val low = NormalizedFieldCatalog.batteryLowestCellVoltage
+        val high = NormalizedFieldCatalog.batteryHighestCellVoltage
+        val extrema = listOf(NormalizedFieldCatalog.batteryLowestTemp, NormalizedFieldCatalog.batteryHighestTemp,
+            low, high).associate { it.fieldKey to it.sourceKeys.single() }
+        val db = helper.writableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            val rows = normalizedStore.currentState()
+            val inputs = loadNormalizedSourceInputs(db, extrema.values)
+            val continuity = loadBusinessInputContinuityCheckpoint()
+            val proven = BusinessInputProjection.continuousSources(inputs, continuity, bootId, SystemClock.elapsedRealtime())
+            val confirmed = mutableMapOf<String, NormalizedSourceStamp>()
+            val reportRows = rows.mapNotNull { row ->
+                val key = extrema[row.fieldKey] ?: return@mapNotNull row
+                val proof = continuity[key]
+                val stamp = inputs[key]?.stamp
+                if (proof?.stream == com.bydcollector.collector.direct.CollectorHelperProtocol.STREAM_BUSINESS &&
+                    key in proven && stamp?.generatorId != null && stamp.generatorId == proof.stamp.generatorId &&
+                    stamp.wallMs == epochMillis(row.observedAt) && row.quality == NormalizedQuality.OK.name) {
+                    confirmed[row.fieldKey] = stamp
+                    row
+                } else if (row.fieldKey == low.fieldKey || row.fieldKey == high.fieldKey) {
+                    // Keep individual readings visible without dating the reply or using an unproven pair.
+                    if (row.quality == NormalizedQuality.OK.name) row.copy(quality = NormalizedQuality.STALE.name) else row
+                } else null
+            }
+            val minStamp = confirmed[low.fieldKey]
+            val maxStamp = confirmed[high.fieldKey]
+            val compatible = minStamp != null && maxStamp != null && minStamp.compatibleContributor(maxStamp)
+            db.setTransactionSuccessful()
+            return BatteryCommandState(reportRows, compatible)
+        } finally {
+            db.endTransaction()
+        }
     }
 
     override fun currentState(categories: Set<String>?): List<StoredNormalizedState> = normalizedCurrentState(categories)
@@ -813,14 +860,15 @@ class TelemetryStore(
     private fun newerSource(a: NormalizedSourceStamp, b: NormalizedSourceStamp): NormalizedSourceStamp =
         if (NormalizedSourceOrdering.compare(b, a, currentBootId) == NormalizedSourceOrder.NEWER) b else a
 
-    private fun loadNormalizedSourceInputs(db: SQLiteDatabase): MutableMap<String, NormalizedSourceInput> {
+    private fun loadNormalizedSourceInputs(db: SQLiteDatabase, keys: Collection<String>? = null): MutableMap<String, NormalizedSourceInput> {
+        val where = if (keys == null) "" else "WHERE source_key IN (${keys.joinToString(",") { "?" }})"
         return db.rawQuery(
             """
             SELECT source_key, raw_value, desc_value, source_kind, source_identity, source_boot_id,
                    source_generator_id, source_sequence, source_epoch, source_wall_ms, source_elapsed_ms, source_poll_id
-            FROM normalized_source_inputs
+            FROM normalized_source_inputs $where
             """.trimIndent(),
-            emptyArray()
+            keys?.toTypedArray()
         ).use { cursor ->
             buildMap {
                 while (cursor.moveToNext()) {

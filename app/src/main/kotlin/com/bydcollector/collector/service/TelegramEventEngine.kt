@@ -186,7 +186,8 @@ data class TelegramEventState(
     val rawSourceInputs: Map<String, TelegramRawSourceCursor> = emptyMap(),
     val detectorTiming: TelegramDetectorTiming = TelegramDetectorTiming(),
     val recoveryBaselines: Set<String> = emptySet(),
-    val initialSeedRecoveryVersion: Int = 3
+    val initialSeedRecoveryVersion: Int = 3,
+    val confirmedChargingObservedAtMs: Long? = null
 ) {
     val tripStartOdometerKm: Double? get() = tripDistance.start?.km
     val tripEndOdometerKm: Double? get() = tripDistance.end?.km
@@ -233,6 +234,7 @@ data class TelegramEventState(
         put("chargingCandidateCount", chargingCandidateCount)
         putNullable("chargingActive", chargingActive)
         put("chargingEvidenceKnown", chargingEvidenceKnown)
+        putNullable("confirmedChargingObservedAtMs", confirmedChargingObservedAtMs)
         putNullable("chargingActiveCandidate", chargingActiveCandidate)
         put("chargingActiveCandidateCount", chargingActiveCandidateCount)
         putNullable("chargingActiveCandidateSource", chargingActiveCandidateSource)
@@ -353,6 +355,7 @@ data class TelegramEventState(
                     chargingCandidateCount = 0,
                     chargingActive = json.optBooleanOrNull("chargingActive"),
                     chargingEvidenceKnown = json.optBoolean("chargingEvidenceKnown", false),
+                    confirmedChargingObservedAtMs = json.optLongOrNull("confirmedChargingObservedAtMs"),
                     chargingActiveCandidate = json.optBooleanOrNull("chargingActiveCandidate"),
                     chargingActiveCandidateCount = json.optInt("chargingActiveCandidateCount"),
                     chargingActiveCandidateSource = json.optStringOrNull("chargingActiveCandidateSource"),
@@ -740,6 +743,7 @@ class TelegramEventEngine(
         if (old.bootId != bootId) {
             state = state.copy(
                 chargingEvidenceKnown = false,
+                confirmedChargingObservedAtMs = null,
                 chargeGunCandidate = null, chargeGunCandidateCount = 0,
                 chargingActiveCandidate = null, chargingActiveCandidateCount = 0,
                 chargingActiveCandidateSource = null, chargingLowPowerSinceMs = null,
@@ -1106,6 +1110,16 @@ class TelegramEventEngine(
             events = events,
             sourceIdentity = evidenceSourceIdentity
         ) else false
+        // During confirmation, a contrary reading must not refresh the previous status.
+        // Losing a source can also switch the supporting evidence without a new reading.
+        val confirmedAt = when {
+            !state.chargingEvidenceKnown -> null
+            evidence.active != state.chargingActive -> state.confirmedChargingObservedAtMs
+            else -> chargingObservationTime(evidence.source)
+        }
+        if (confirmedAt != state.confirmedChargingObservedAtMs) {
+            state = state.copy(confirmedChargingObservedAtMs = confirmedAt)
+        }
         chargingEtaSession?.takeIf { freshness != null && it.bootId == etaCycleBootId }?.let { session ->
             if (!freshness!!.hasCurrentBoot("battery_charge_power_kw") || batteryChargePower == null) {
                 chargingEtaCalculator.invalidatePower(session)
@@ -2148,6 +2162,32 @@ class TelegramEventEngine(
         }
         return cached
     }
+
+    /** Use only the detector inputs behind the confirmed state, never a timer or an unrelated poll. */
+    private fun chargingObservationTime(source: ChargingEvidenceSource): Long? {
+        fun latest(keys: List<String>): Long? {
+            var time = 0L
+            for (key in keys) {
+                val cursor = state.rawSourceInputs[key] ?: return null
+                if (!cursor.valid || cursor.stamp.bootId != state.detectorTiming.bootId) return null
+                time = maxOf(time, cursor.stamp.wallMs)
+            }
+            return time.takeIf { it > 0L }
+        }
+        val gun = NormalizedFieldCatalog.chargeGunConnected.sourceKeys
+        val bms = NormalizedFieldCatalog.chargingBatteryDeviceState.sourceKeys
+        val power = NormalizedFieldCatalog.batteryChargePower.sourceKeys
+        return when (source) {
+            ChargingEvidenceSource.PRIMARY_DISCONNECTED -> latest(gun)
+            ChargingEvidenceSource.BMS_CHARGING -> maxOf(latest(gun) ?: return null, latest(bms) ?: return null)
+            ChargingEvidenceSource.BMS_FINISHED -> maxOf(latest(bms) ?: return null, latest(power) ?: return null)
+            ChargingEvidenceSource.PRIMARY_POWER, ChargingEvidenceSource.PRIMARY_LOW_POWER ->
+                maxOf(latest(gun) ?: return null, latest(power) ?: return null)
+            ChargingEvidenceSource.UNKNOWN -> null
+        }
+    }
+
+    internal fun commandForecast(): ChargingEtaResult? = commandEta?.result
 
     internal fun commandChargingReport(soc: Double?, remaining: Double?, power: Double?, language: TelegramTemplateLanguage,
         confirmed: Boolean? = state.chargingActive.takeIf { state.chargingEvidenceKnown }): Map<String, String> {

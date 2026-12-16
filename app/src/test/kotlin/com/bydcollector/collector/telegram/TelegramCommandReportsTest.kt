@@ -32,7 +32,7 @@ class TelegramCommandReportsTest {
             "perfume_3_remaining_percent" to 70.0).map { (key, value) -> observation(key, value) }
         val report = TelegramCommandReports.render(TelegramCommand.STATUS_DETAILED, null, TelegramTemplateLanguage.EN,
             TelegramCommands.defaults(), rows, null, emptyMap(), emptyMap(), null, 0,
-            chargingActive = false, ecMeanKwhPer100Km = 20.0)
+            chargingActive = false, ecMeanKwhPer100Km = 20.0, cellSourcesCompatible = true)
         assertTrue(report.contains("HV battery power: -2 kW"))
         assertTrue(report.contains("558 V / -1 A"))
         assertTrue(report.contains("Compressor: -0.9 kW"))
@@ -71,12 +71,17 @@ class TelegramCommandReportsTest {
         val renderedCustom = TelegramCommandReports.render(TelegramCommand.CHARGING, custom, TelegramTemplateLanguage.UK,
             TelegramCommands.defaults(), emptyList(), null, emptyMap(), emptyMap(), null, 0, chargingActive = false)
         assertTrue(renderedCustom.startsWith("Мій текст\n\n\n"))
-        val timestamp = TelegramCommandReports.render(TelegramCommand.CHARGING, "{last_data_time}", TelegramTemplateLanguage.EN,
-            TelegramCommands.defaults(), listOf(observation("soc", 77.0, time = "2026-12-05T08:02:00Z"),
-                observation("battery_charge_power_kw", 7.2, time = "2026-12-05T08:01:00Z"),
-                observation("battery_remaining_energy_kwh", 60.0, time = "2026-12-05T08:00:00Z")),
-            null, emptyMap(), emptyMap(), null, 0, chargingActive = true)
-        assertEquals(TelegramCommandReports.time("2026-12-05T08:00:00Z"), timestamp)
+        val soc = observation("soc", 77.0, time = "2026-12-05T08:02:00Z")
+        val power = observation("battery_charge_power_kw", 7.2, time = "2026-12-05T08:03:00Z")
+        val energy = observation("battery_remaining_energy_kwh", 60.0, time = "2026-12-05T08:04:00Z")
+        fun timed(active: Boolean, template: String? = null) =
+            TelegramCommandReports.render(TelegramCommand.CHARGING, template, TelegramTemplateLanguage.EN,
+                TelegramCommands.defaults(), listOf(soc, power, energy), null, emptyMap(), emptyMap(), null, 0,
+                chargingActive = active).substringAfterLast("Data as of: ")
+        assertEquals(TelegramCommandReports.time(power.observedAt), timed(true))
+        assertEquals(TelegramCommandReports.time(soc.observedAt), timed(false))
+        assertEquals("77|" + TelegramCommandReports.time(soc.observedAt), timed(true, "{soc}|{last_data_time}"))
+        assertEquals("n/a", timed(true, "{last_data_time}"))
     }
 
     @Test fun editedNamesDoNotTurnExactStockTextIntoACustomTemplate() {
@@ -102,10 +107,11 @@ class TelegramCommandReportsTest {
     @Test fun reportUsesStoredTimeAndSignedCurrentWithoutConvertingMissingValuesToZero() {
         val report = TelegramCommandReports.render(TelegramCommand.BATTERY, "{soc}|{soh}|{battery_current_a}|{last_data_time}",
             TelegramTemplateLanguage.UK, TelegramCommands.defaults(), listOf(observation("soc", 50.0),
-                observation("charge_current_a", 0.8), observation("battery_soh_percent", 0.0, "INVALID")),
+                observation("charge_current_a", 0.8, time = "2026-12-05T08:03:00Z"),
+                observation("battery_soh_percent", 0.0, "INVALID", "2026-12-05T08:06:00Z")),
             null, emptyMap(), emptyMap(), null, 0)
         assertTrue(report.startsWith("50|n/a|-0.8|"))
-        assertFalse(report.endsWith("n/a"))
+        assertEquals(TelegramCommandReports.time("2026-12-05T08:03:00Z"), report.substringAfterLast('|'))
     }
 
     @Test fun commandReportDoesNotDuplicateCurrentBlockForFirstReportAndHelpUsesEditedNames() {

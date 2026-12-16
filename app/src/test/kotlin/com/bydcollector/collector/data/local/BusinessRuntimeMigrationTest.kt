@@ -15,6 +15,10 @@ import com.bydcollector.collector.service.TelegramEventEngine
 import com.bydcollector.collector.service.TelegramEventConfig
 import com.bydcollector.collector.telegram.TelegramEventType
 import com.bydcollector.collector.telegram.TelegramCoordinator
+import com.bydcollector.collector.telegram.TelegramCommand
+import com.bydcollector.collector.telegram.TelegramCommandReports
+import com.bydcollector.collector.telegram.TelegramCommands
+import com.bydcollector.collector.telegram.TelegramTemplateLanguage
 import com.bydcollector.collector.data.direct.DirectFidRegistry
 import com.bydcollector.collector.data.input.BusinessInputProjection
 import com.bydcollector.collector.data.input.BusinessInputReducer
@@ -233,6 +237,97 @@ class BusinessRuntimeMigrationTest {
                 assertEquals(4, state.stream)
             }
         } finally { context.deleteDatabase(name) }
+    }
+
+    private fun ingest(store: TelemetryStore, batch: TelemetryCallbackBatch) {
+        assertIs<CallbackImportResult.Committed>(store.importCallbackBatch(batch,
+            TelemetryCallbackBatch.digest(batch.encode()), CallbackDelivery.LIVE))
+        store.normalizePendingCallbackPage(VehicleStateNormalizer(), 64)
+        for (ref in store.pendingBusinessInputs()) {
+            val delta = store.loadBusinessInputDelta(ref)
+            val merged = BusinessInputReducer.mergeContinuity(store.loadBusinessInputContinuityCheckpoint(),
+                delta.continuityUpdates, "boot")
+            assertTrue(store.completeBusinessInputs(listOf(ref), emptyMap(), merged.updates))
+        }
+    }
+
+    @Test fun cellDeltaRequiresBothAsynchronousReadingsFromTheSameBusinessOwner() {
+        val context = RuntimeEnvironment.getApplication()
+        val name = "cell-pair.db"
+        try {
+            TelemetryStore(context, TelemetryDatabaseHelper(context, name),
+                operationalEventJournal = OperationalEventJournal(context), businessSourceStream = 4).use { store ->
+                fun receive(helper: String, sequence: Long, fid: Int, raw: Int, epoch: Long = 1) {
+                    val event = TelemetryCallbackBatch.Event(sequence, 1014, fid, TelemetryCallbackBatch.TYPE_INT,
+                        raw, null, 1000 + sequence, sequence, null, "callback")
+                    ingest(store, TelemetryCallbackBatch("boot", helper, 4, 1, sequence, epoch, listOf(event), emptyList()))
+                }
+                fun checkPair(volts: String, millivolts: String) {
+                    val state = store.batteryCommandState("boot")
+                    fun render(command: TelegramCommand, template: String) = TelegramCommandReports.render(
+                        command, template, TelegramTemplateLanguage.UK, TelegramCommands.defaults(), state.rows,
+                        null, emptyMap(), emptyMap(), null, 0, cellSourcesCompatible = state.cellSourcesCompatible)
+                    assertEquals(volts, render(TelegramCommand.BATTERY, "{cell_voltage_delta_v}"))
+                    assertEquals(millivolts, render(TelegramCommand.STATUS_DETAILED, "{cell_voltage_delta_mv}"))
+                }
+                val low = 1147142160
+                val high = 1147142192
+                receive("first", 1, low, 3418)
+                checkPair("n/a", "n/a")
+                receive("first", 2, high, 3701)
+                checkPair("0.283", "283")
+                receive("replacement", 3, high, 3701)
+                checkPair("n/a", "n/a")
+                receive("replacement", 4, low, 3418)
+                checkPair("0.283", "283")
+                receive("replacement", 5, high, 3701, 2)
+                checkPair("n/a", "n/a")
+                receive("replacement", 6, low, 3701, 2)
+                checkPair("0", "0")
+                receive("replacement", 7, low, 3702, 2)
+                checkPair("n/a", "n/a")
+            }
+        } finally { context.deleteDatabase(name) }
+    }
+
+    @Test fun batteryTemperaturesRequireBusinessEvidenceAfterMainMigration() {
+        val context = RuntimeEnvironment.getApplication()
+        val mainName = "temperature-source.db"
+        val businessName = "temperature-target.db"
+        fun open(name: String, stream: Int) = TelemetryStore(context, TelemetryDatabaseHelper(context, name),
+            operationalEventJournal = OperationalEventJournal(context), businessSourceStream = stream)
+        val minKey = "battery_lowest_temp_raw"
+        val maxKey = "battery_highest_temp_raw"
+        fun event(sequence: Long, fid: Int, raw: Int, quality: String) = TelemetryCallbackBatch.Event(
+            sequence, 1014, fid, TelemetryCallbackBatch.TYPE_INT, raw, null, 1000 + sequence, sequence, null, quality)
+        try {
+            open(mainName, 1).use { main ->
+                main.ensureCatalogImported()
+                ingest(main, TelemetryCallbackBatch("boot", "helper", 1, 1, 1,
+                    listOf(event(1, 1148190736, 46, "callback"))))
+                open(businessName, 4).use { store ->
+                    BusinessRuntimeStorage.migrate(store.businessDatabase(), main.databaseFile().absolutePath)
+                    assertEquals(6.0, store.normalizedCurrentState().single { it.fieldKey == minKey }.valueNumber)
+                    assertFalse(store.batteryCommandState("boot").rows.any { it.fieldKey == minKey })
+                    // Reconfirm an unchanged minimum by GET, the maximum by a separate callback.
+                    val seed = event(2, 1148190736, 46, "usable")
+                    val header = TelemetryCallbackBatch("boot", "helper", 4, 1, 1, listOf(seed))
+                    val boundary = TelemetryCallbackBatch.SourceBoundary(3,
+                        TelemetryCallbackBatch.SourceBoundary.SCOPE_ADDRESS,
+                        TelemetryCallbackBatch.SourceBoundary.STATE_AVAILABLE, 1014, 1148190736, 5,
+                        1002, 2, "get_seed", "initial GET", "get_event", header.eventIdentity(seed), 2)
+                    ingest(store, TelemetryCallbackBatch("boot", "helper", 4, 1, 1, 1,
+                        listOf(seed, event(4, 1148190752, 48, "callback")), listOf(boundary)))
+                    val readings = store.batteryCommandState("boot").rows.associateBy { it.fieldKey }
+                    assertEquals(6.0, readings.getValue(minKey).valueNumber)
+                    assertEquals(8.0, readings.getValue(maxKey).valueNumber)
+                    assertFalse(store.batteryCommandState("next-boot").rows.any { it.fieldKey == minKey || it.fieldKey == maxKey })
+                }
+            }
+        } finally {
+            context.deleteDatabase(mainName)
+            context.deleteDatabase(businessName)
+        }
     }
 
     @Test fun cutoverPreservesPendingIdentitiesAndNewEventsWithoutRecordingSession() {

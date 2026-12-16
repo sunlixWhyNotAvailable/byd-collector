@@ -5337,6 +5337,7 @@ class CollectorService : Service() {
                     app.withBusinessDatabaseRead {
                         val tripStore = BydCollectorApplication.trips(app)
                         val uk = settings.uiLanguageCode() != "en"
+                        val power = commandPowerSource
                         val runtime = mapOf(
                             "app_version" to BuildConfig.VERSION_NAME,
                             "main_status" to mainRuntimeStatus().name.lowercase(),
@@ -5344,14 +5345,15 @@ class CollectorService : Service() {
                             "mqtt_status" to mqttRuntimeStatus().name.lowercase(),
                             "influx_status" to influxRuntimeStatus().name.lowercase(),
                             "telegram_queue" to (app.telegramStoreOrNull()?.commands?.queueSize()?.toString() ?: "n/a"),
-                            "vehicle_state" to when (commandPowerSource?.level) {
+                            "vehicle_state" to when (power?.level) {
                                 null -> "n/a"
                                 0 -> if (uk) "вимкнено" else "off"
                                 else -> if (uk) "увімкнено" else "on"
                             },
                             "time" to com.bydcollector.collector.telegram.TelegramCommandReports.time(java.time.Instant.now().toString())
                         )
-                        coordinator.processCommands(runtime, { tripStore.commandLastLocation()?.let(::telegramLocationSnapshot) }) {
+                        coordinator.processCommands(runtime, power?.takeIf { it.level != null }?.observedWallMs,
+                            { tripStore.commandLastLocation()?.let(::telegramLocationSnapshot) }) {
                             tripStore.diagnosticLatestClosedSession()
                         }
                         coordinator.flushPending()

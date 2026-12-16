@@ -64,7 +64,7 @@ class TelegramCoordinator internal constructor(
     private var historyRepairAttempted = false
 
     /** Runs on the existing ordered owner, without invoking a detector or making a vehicle GET. */
-    internal fun processCommands(runtime: Map<String, String>, location: () -> TelegramLocationSnapshot?,
+    internal fun processCommands(runtime: Map<String, String>, powerObservedAtMs: Long?, location: () -> TelegramLocationSnapshot?,
         latestTrip: () -> com.bydcollector.collector.data.trips.TripSession?) {
         if (!settings.isTelegramEnabled() || !settings.isTelegramCommandsEnabled()) return
         val credentials = TelegramCredentials.snapshot(settings)
@@ -74,12 +74,18 @@ class TelegramCoordinator internal constructor(
             val request = telegramStore.commands.pending(scope) ?: return
             try {
                 if (request.payload == null) {
-                    val observations = if (request.command in setOf(TelegramCommand.HELP, TelegramCommand.COLLECTOR)) emptyList()
-                        else eventStore.normalizedCurrentState()
+                    val liveBoot = com.bydcollector.collector.data.polling.LivePollSource.liveBootId
+                    val battery = when (request.command) {
+                        TelegramCommand.BATTERY, TelegramCommand.STATUS_DETAILED -> eventStore.batteryCommandState(liveBoot)
+                        else -> null
+                    }
+                    val observations = battery?.rows ?: when (request.command) {
+                        TelegramCommand.HELP, TelegramCommand.COLLECTOR -> emptyList()
+                        else -> eventStore.normalizedCurrentState()
+                    }
                     fun value(key: String) = observations.firstOrNull { it.fieldKey == key }
                         ?.takeIf(TelegramCommandReports::usable)?.valueNumber
                     val detector = engine.state
-                    val liveBoot = com.bydcollector.collector.data.polling.LivePollSource.liveBootId
                     val active = detector.chargingActive.takeIf { detector.chargingEvidenceKnown &&
                         detector.detectorTiming.bootId == liveBoot }
                     val charging = engine.commandChargingReport(value("soc"), value("battery_remaining_energy_kwh"),
@@ -101,7 +107,11 @@ class TelegramCoordinator internal constructor(
                     val payload = TelegramCommandReports.render(request.command, request.template, language,
                         settings.telegramCommandConfig(), observations, trip, charging, runtime,
                         reportLocation, settings.telegramNavigatorMask(), chargingActive = active,
-                        ecMeanKwhPer100Km = ecMeanKwhPer100Km(), auxVoltageSource = settings.auxVoltageSource())
+                        ecMeanKwhPer100Km = ecMeanKwhPer100Km(), auxVoltageSource = settings.auxVoltageSource(),
+                        powerObservedAtMs = powerObservedAtMs,
+                        chargingObservedAtMs = if (active != null) detector.confirmedChargingObservedAtMs else null,
+                        forecast = if (active == true) engine.commandForecast() else null,
+                        cellSourcesCompatible = battery?.cellSourcesCompatible == true)
                     telegramStore.commands.freeze(request, payload)
                     val quality = observations.joinToString(";") { "${it.fieldKey}:${it.quality}:${it.observedAt}" }
                     try {
