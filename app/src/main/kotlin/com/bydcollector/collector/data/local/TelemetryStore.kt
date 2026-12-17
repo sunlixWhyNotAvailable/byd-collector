@@ -24,10 +24,13 @@ import com.bydcollector.collector.data.energy.EnergyInput
 import com.bydcollector.collector.data.energy.EnergyReceipt
 import com.bydcollector.collector.direct.TelemetryWorkerSampleIdentity
 import com.bydcollector.collector.direct.TelemetryCallbackBatch
+import com.bydcollector.collector.direct.GbBatteryFrame
 import com.bydcollector.collector.diagnostics.OperationalEventJournal
 import com.bydcollector.collector.diagnostics.DiagnosticShareSanitizer
 import com.bydcollector.collector.maintenance.DeferredEnergyArchive
 import com.bydcollector.collector.data.normalized.NormalizedObservation
+import com.bydcollector.collector.data.normalized.GbBatteryFields
+import com.bydcollector.collector.data.normalized.NormalizedFieldDefinition
 import com.bydcollector.collector.data.normalized.NormalizedFieldCatalog
 import com.bydcollector.collector.data.normalized.NormalizedQuality
 import com.bydcollector.collector.data.normalized.CallbackNormalizationPageResult
@@ -548,6 +551,16 @@ class TelemetryStore(
 
     override fun currentState(categories: Set<String>?): List<StoredNormalizedState> = normalizedCurrentState(categories)
 
+    override fun batteryFrameFields(includeHistory: Boolean): List<NormalizedFieldDefinition> {
+        // Discovery follows the last configured pack. Export must also drain earlier, larger packs.
+        val sql = if (includeHistory) "SELECT MAX(cells), MAX(probes) FROM gb_frame_sessions"
+            else "SELECT cells, probes FROM gb_frame_sessions WHERE cells>0 ORDER BY configured_at DESC LIMIT 1"
+        return helper.readableDatabase.rawQuery(sql, null).use { c ->
+            if (!c.moveToFirst() || c.isNull(0)) emptyList()
+            else GbBatteryFields.fields(c.getInt(0), c.getInt(1))
+        }
+    }
+
     fun dashboardRowCounts(cancellationSignal: CancellationSignal? = null): TelemetryRowCounts {
         val appendOnlyCounts = dashboardRowCountReader.refresh(helper.readableDatabase, cancellationSignal)
         val pollCount = appendOnlyCounts.getValue("polls")
@@ -815,21 +828,28 @@ class TelemetryStore(
         }
         ensureNormalizedCatalogImported()
         val pending = callbackRawStore.pendingNormalization(limit)
-        if (pending.isEmpty()) {
+        val db = helper.writableDatabase
+        val main = businessSourceStream == CallbackRawStore.MAIN_STREAM
+        val resumeGb = main && GbBatteryPage.hasReady(db)
+        if (pending.isEmpty() && !resumeGb) {
             return CallbackNormalizationPageResult(0, emptyList(), emptyNormalizedSummary(), hasMore = false)
         }
         val decodedInputs = pending.map(::callbackEventInput)
-        val db = helper.writableDatabase
+        val gb = if (resumeGb || main && pending.any { GbBatteryFrame.matches(it.device, it.fid) })
+            GbBatteryPage(db, normalizedStore) else null
+        var moreGb = false
         val applied = mutableListOf<NormalizedObservation>()
         var summary = emptyNormalizedSummary()
         var processed = 0
         var latestAppliedSource: NormalizedSourceStamp? = null
         db.beginTransaction()
         try {
-            val cached = loadNormalizedSourceInputs(db)
+            if (resumeGb) gb?.resume()
+            val cached by lazy(LazyThreadSafetyMode.NONE) { loadNormalizedSourceInputs(db) }
             pending.forEachIndexed { index, event ->
                 callbackRawStore.requireMainEventInTransaction(db, event.id)
                 if (!callbackRawStore.isNormalizedInTransaction(db, event.id)) {
+                    if (gb != null && GbBatteryFrame.matches(event.device, event.fid)) gb.accept(event)
                     decodedInputs[index]?.let { input ->
                         if (mergeNormalizedSourceInput(db, cached, input)) {
                             val observations = normalizer.normalizeSparse(cached, setOf(input.reading.rawKey))
@@ -843,6 +863,16 @@ class TelemetryStore(
                     processed += 1
                 }
             }
+            if (gb != null) {
+                moreGb = gb.finish(limit)
+                if (gb.observations.isNotEmpty()) {
+                    summary += normalizedStore.applyObservationsInTransaction(db, gb.observations, keepNewerCurrent = true)
+                    applied += gb.observations
+                    gb.observations.last().sourceStamp?.let { stamp ->
+                        latestAppliedSource = latestAppliedSource?.let { newerSource(it, stamp) } ?: stamp
+                    }
+                }
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -851,9 +881,9 @@ class TelemetryStore(
             processedCount = processed,
             appliedObservations = applied,
             summary = summary,
-            hasMore = pending.size == limit,
+            hasMore = pending.size == limit || moreGb,
             latestAppliedSource = latestAppliedSource,
-            oldestPageReceivedWallMs = pending.minOf { it.receivedWallMs }
+            oldestPageReceivedWallMs = pending.minOfOrNull { it.receivedWallMs }
         )
     }
 

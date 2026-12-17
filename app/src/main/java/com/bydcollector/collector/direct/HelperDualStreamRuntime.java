@@ -131,7 +131,9 @@ final class HelperDualStreamRuntime implements AutoCloseable {
             callbackPlatform = new HelperCallbackController.Platform(connection, vendor);
             noteError("callback platform unavailable: " + describe(error));
         }
-        this.callbacks = new HelperCallbackController(bootId, helperGeneration, mainRows, secondaryRows,
+        boolean canFd = com.bydcollector.collector.data.debug.DirectDebugParameterAsset.SOURCE_VERSION
+            .equals(secondaryCatalogVersion);
+        this.callbacks = new HelperCallbackController(bootId, helperGeneration, mainRows, secondaryRows, canFd,
             callbackPlatform, new HelperCallbackController.Host() {
                 @Override public boolean appOwns(int stream) { return callbackUsesLiveMemory(stream); }
                 @Override public boolean captureAllowed(int stream) {

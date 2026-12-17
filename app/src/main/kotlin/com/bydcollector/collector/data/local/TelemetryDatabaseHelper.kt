@@ -33,6 +33,7 @@ class TelemetryDatabaseHelper(
     override fun onCreate(db: SQLiteDatabase) {
         executeSqlAsset(db, COMPACT_SCHEMA_ASSET)
         CallbackRawSchema.create(db)
+        GbBatteryPage.createSchema(db)
         createPollGetLineage(db)
         BusinessInputSchema.create(db)
         createCollectorEvents(db)
@@ -45,6 +46,7 @@ class TelemetryDatabaseHelper(
         val compactV2 = isCompactV2(db)
         executeSqlAsset(db, if (compactV2) COMPACT_SCHEMA_ASSET else LEGACY_SCHEMA_ASSET)
         CallbackRawSchema.create(db)
+        GbBatteryPage.createSchema(db)
         createPollGetLineage(db)
         if (oldVersion < 17) BusinessInputSchema.migrateToV17(db)
         BusinessInputSchema.create(db)
@@ -519,7 +521,7 @@ class TelemetryDatabaseHelper(
 
     companion object {
         val DATABASE_NAME: String = BuildConfig.COLLECTOR_DATABASE_NAME
-        const val DATABASE_VERSION = 22
+        const val DATABASE_VERSION = 23
         const val LEGACY_SCHEMA_ASSET = "schema.sql"
         const val COMPACT_SCHEMA_ASSET = "schema_v2.sql"
         const val LEGACY_STORAGE_FORMAT = 1

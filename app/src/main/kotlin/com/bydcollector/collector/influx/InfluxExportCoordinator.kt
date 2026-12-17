@@ -129,7 +129,7 @@ class InfluxExportCoordinator(
             diagnosticValidationGate(it)
             return it
         }
-        val fieldKeys = influxEffectiveFields(config)
+        val fieldKeys = store.withBatteryFrames(influxEffectiveFields(config))
         store.ensureInfluxCursors(fieldKeys)
         val pending = pendingSummary(fieldKeys)
         val state = store.influxExportState()
@@ -193,7 +193,7 @@ class InfluxExportCoordinator(
         cancelInFlight()
         return try {
             val config = liveConfigProvider()
-            val fieldKeys = influxEffectiveFields(config)
+            val fieldKeys = store.withBatteryFrames(influxEffectiveFields(config))
             store.ensureInfluxCursors(fieldKeys)
             val pending = pendingSummary(fieldKeys)
             val state = store.influxExportState()
@@ -288,7 +288,7 @@ class InfluxExportCoordinator(
             return it
         }
         val state = store.influxExportState()
-        val fieldKeys = influxEffectiveFields(config)
+        val fieldKeys = store.withBatteryFrames(influxEffectiveFields(config))
         if (fieldKeys.isEmpty()) {
             diagnosticGate("no_categories")
             store.updateInfluxExportState(

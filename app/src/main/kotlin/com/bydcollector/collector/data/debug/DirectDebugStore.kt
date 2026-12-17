@@ -187,6 +187,7 @@ class DirectDebugStore(
                 catalogVersionIdsBySource[catalogVersion] = catalogVersionId
                 listOf(
                     DirectDebugParameterAsset.SOURCE_VERSION,
+                    DirectDebugParameterAsset.CANFD_V3_SOURCE_VERSION,
                     DirectDebugParameterAsset.PREVIOUS_SOURCE_VERSION,
                     DirectDebugParameterAsset.LEGACY_SOURCE_VERSION
                 ).filterNot { it == catalogVersion }.forEach { source ->
@@ -211,6 +212,10 @@ class DirectDebugStore(
                 candidateIdsByCatalogVersion[catalogVersion] = parameters.map { candidateIdsByKey.getValue(it.key) }
                 candidateIdsByCatalogVersion[DirectDebugParameterAsset.SOURCE_VERSION] =
                     currentParameters.map { candidateIdsByKey.getValue(it.key) }
+                candidateIdsByCatalogVersion[DirectDebugParameterAsset.CANFD_V3_SOURCE_VERSION] =
+                    checkNotNull(DirectDebugParameterAsset.parametersForCatalog(
+                        DirectDebugParameterAsset.CANFD_V3_SOURCE_VERSION, definitions
+                    )).map { candidateIdsByKey.getValue(it.key) }
                 candidateIdsByCatalogVersion[DirectDebugParameterAsset.PREVIOUS_SOURCE_VERSION] =
                     previousParameters.map { candidateIdsByKey.getValue(it.key) }
                 candidateIdsByCatalogVersion[DirectDebugParameterAsset.LEGACY_SOURCE_VERSION] =

@@ -2,6 +2,7 @@ package com.bydcollector.collector.influx
 
 import com.bydcollector.collector.ha.HaEndpointProfile
 import com.bydcollector.collector.data.normalized.NormalizedFieldCatalog
+import com.bydcollector.collector.data.normalized.NormalizedCategory
 
 data class InfluxConfig(
     val enabled: Boolean,
@@ -80,3 +81,11 @@ internal fun influxEffectiveFields(config: InfluxConfig): Set<String> =
         .filter { field -> config.isCategoryEnabled(field.category.mqttKey) }
         .map { field -> field.fieldKey }
         .toSet()
+
+/** Resolve only on the DB worker, including the dashboard's bounded queue refresh. */
+internal fun InfluxExportStore.withBatteryFrames(selected: Set<String>): Set<String> {
+    if (NormalizedFieldCatalog.fields.none { it.category == NormalizedCategory.BATTERY && it.fieldKey in selected })
+        return selected
+    val fields = batteryFrameFields(includeHistory = true)
+    return if (fields.isEmpty()) selected else fields.mapTo(selected.toMutableSet()) { it.fieldKey }
+}

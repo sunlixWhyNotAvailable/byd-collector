@@ -76,7 +76,8 @@ class NormalizedStateStore(
     internal fun applyObservationsInTransaction(
         db: SQLiteDatabase,
         observations: List<NormalizedObservation>,
-        keepNewerLocationCurrent: Boolean = false
+        keepNewerLocationCurrent: Boolean = false,
+        keepNewerCurrent: Boolean = false
     ): NormalizedWriteSummary {
         check(db.inTransaction()) { "normalized callback writes require an active transaction" }
         if (observations.isEmpty()) return NormalizedWriteSummary(0, 0, 0)
@@ -95,7 +96,7 @@ class NormalizedStateStore(
                         val next = observation.toStoredState()
                         val previous = currentByKey[next.fieldKey]
                         // GPS callbacks can commit while the durable business page awaits Telegram.
-                        if (keepNewerLocationCurrent && observation.field.category == NormalizedCategory.LOCATION &&
+                        if ((keepNewerCurrent || keepNewerLocationCurrent && observation.field.category == NormalizedCategory.LOCATION) &&
                             previous != null && parseIso(next.observedAt)?.let { at ->
                                 parseIso(previous.observedAt)?.isAfter(at)
                             } == true) {
@@ -229,7 +230,7 @@ class NormalizedStateStore(
         }
     }
 
-    private fun upsertCatalogField(db: SQLiteDatabase, field: NormalizedFieldDefinition) {
+    internal fun upsertCatalogField(db: SQLiteDatabase, field: NormalizedFieldDefinition) {
         deleteIncompatibleCurrentRow(db, field)
         val now = clock.nowIso()
         //keeps discovery/export metadata in sqlite next to the current values that use it

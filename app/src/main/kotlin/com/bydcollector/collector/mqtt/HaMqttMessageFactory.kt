@@ -5,9 +5,15 @@ import com.bydcollector.collector.util.diagnosticDetail
 import com.bydcollector.collector.data.local.Clock
 import com.bydcollector.collector.data.local.SystemClockAdapter
 import com.bydcollector.collector.data.normalized.StoredNormalizedState
+import com.bydcollector.collector.data.normalized.NormalizedFieldCatalog
+import com.bydcollector.collector.data.normalized.NormalizedFieldDefinition
+import com.bydcollector.collector.data.normalized.NormalizedCategory
 
 sealed class MqttMessageBuildResult {
-    data class Success(val messages: List<HaMqttMessage>) : MqttMessageBuildResult()
+    data class Success(
+        val messages: List<HaMqttMessage>,
+        val batteryFields: List<NormalizedFieldDefinition> = emptyList()
+    ) : MqttMessageBuildResult()
     data class Failure(val category: String, val message: String) : MqttMessageBuildResult()
 }
 
@@ -24,8 +30,16 @@ class HaMqttMessageFactory(
     fun discoveryMessages(configOverride: HaMqttConfig): MqttMessageBuildResult {
         val config = configOverride
         config.validateIdentity()?.let { return MqttMessageBuildResult.Failure("mqtt_identity_invalid", it) }
-        return MqttMessageBuildResult.Success(HaDiscoveryBuilder.discoveryMessages(config))
+        return runCatching {
+            val indexed = batteryFields(config.enabledCategories)
+            MqttMessageBuildResult.Success(
+                HaDiscoveryBuilder.discoveryMessages(config, NormalizedFieldCatalog.fields + indexed), indexed)
+        }.getOrElse { stateError(it) }
     }
+
+    private fun batteryFields(categories: Set<String>) =
+        if (NormalizedCategory.BATTERY.mqttKey in categories) normalizedProvider.batteryFrameFields(includeHistory = false)
+        else emptyList()
 
     fun fullResyncMessages(): MqttMessageBuildResult {
         return fullResyncMessages(configProvider())
@@ -35,15 +49,13 @@ class HaMqttMessageFactory(
         val config = configOverride
         return runCatching {
             //filters at publish time so changing categories does not require rewriting normalized storage
-            val rows = HaMqttFieldFilter.publishableRows(normalizedProvider.currentState(config.enabledCategories), config)
-            buildList {
+            val indexed = batteryFields(config.enabledCategories)
+            val rows = HaMqttFieldFilter.publishableRows(normalizedProvider.currentState(config.enabledCategories), config, indexed)
+            MqttMessageBuildResult.Success(buildList {
                 add(status?.let { buildStatusMessage(config, it) } ?: onlineStatusMessage(config, rows))
                 addAll(categoryStateMessages(config, rows, config.enabledCategories))
-            }
-        }.fold(
-            onSuccess = { MqttMessageBuildResult.Success(it) },
-            onFailure = { stateError(it) }
-        )
+            }, indexed)
+        }.getOrElse { stateError(it) }
     }
 
     fun statusMessage(status: HaMqttStatus): MqttMessageBuildResult {
@@ -65,12 +77,10 @@ class HaMqttMessageFactory(
         if (enabledChanged.isEmpty()) return MqttMessageBuildResult.Success(emptyList())
 
         return runCatching {
-            val rows = HaMqttFieldFilter.publishableRows(normalizedProvider.currentState(enabledChanged), config)
-            categoryStateMessages(config, rows, enabledChanged)
-        }.fold(
-            onSuccess = { MqttMessageBuildResult.Success(it) },
-            onFailure = { stateError(it) }
-        )
+            val indexed = batteryFields(enabledChanged)
+            val rows = HaMqttFieldFilter.publishableRows(normalizedProvider.currentState(enabledChanged), config, indexed)
+            MqttMessageBuildResult.Success(categoryStateMessages(config, rows, enabledChanged), indexed)
+        }.getOrElse { stateError(it) }
     }
 
     fun offlineMessage(): HaMqttMessage = offlineMessage(configProvider())

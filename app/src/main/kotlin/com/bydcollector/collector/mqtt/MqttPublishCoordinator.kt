@@ -6,6 +6,8 @@ import android.database.sqlite.SQLiteDatabaseLockedException
 import android.database.sqlite.SQLiteTableLockedException
 import com.bydcollector.collector.data.local.Clock
 import com.bydcollector.collector.data.local.SystemClockAdapter
+import com.bydcollector.collector.data.normalized.NormalizedCategory
+import com.bydcollector.collector.data.normalized.NormalizedFieldDefinition
 import com.bydcollector.collector.ha.HaEndpointProfile
 import com.bydcollector.collector.util.diagnosticDetail
 import java.util.concurrent.CancellationException
@@ -29,6 +31,10 @@ class MqttPublishCoordinator(
 ) {
     private var sessionConnection: HaMqttConfig? = null
     private var sessionToken: String? = null
+    private data class BatteryDiscovery(
+        val destination: String, val revision: Long, val fields: List<NormalizedFieldDefinition>
+    )
+    private var queuedBatteryDiscovery: BatteryDiscovery? = null
     @Volatile
     private var currentRoute: HaEndpointProfile? = null
     private val storageRetryLock = Any()
@@ -137,6 +143,7 @@ class MqttPublishCoordinator(
         get() = if (client.isConnected) currentRoute else null
 
     private fun beginSession(config: HaMqttConfig) {
+        queuedBatteryDiscovery = null
         sessionConnection = config.copy(enabledCategories = config.enabledCategories.toSet())
         sessionToken = MqttPublicationGate.registerSession(
             config.normalizedDeviceId(),
@@ -270,13 +277,17 @@ class MqttPublishCoordinator(
             return MqttActionResult.ok("mqtt backoff active")
         }
 
-        val snapshot = if (force) {
-            outbox.pendingMessages(PUBLISH_LIMIT)
-        } else {
-            outbox.dueMessages(clock.nowIso(), PUBLISH_LIMIT)
-        }
-        val destinationKey = MqttDestinationIdentity.destinationKey(config, publicationJournal)
-        val pending = snapshot.filter { message ->
+        // A single battery discovery now spans multiple pages. Bound this pass to
+        // the original backlog even if state keeps changing during publication.
+        var remaining = outbox.pendingCount()
+        var attempted = false
+        while (remaining > 0L) {
+            val limit = minOf(remaining, PUBLISH_LIMIT.toLong()).toInt()
+            val snapshot = if (force) outbox.pendingMessages(limit) else outbox.dueMessages(clock.nowIso(), limit)
+            if (snapshot.isEmpty()) break
+            remaining -= snapshot.size
+            val destinationKey = MqttDestinationIdentity.destinationKey(config, publicationJournal)
+            val pending = snapshot.filter { message ->
                 MqttPublicationGate.withLock {
                     if (!outbox.isCurrent(message.targetKey, message.payloadHash, message.destinationKey)) false
                     else if (message.destinationKey != destinationKey) {
@@ -284,12 +295,33 @@ class MqttPublishCoordinator(
                         false
                     } else permitted(message, config)
                 }
+            }
+            if (pending.isNotEmpty()) {
+                attempted = true
+                val result = publishPage(config, pending, startingRetryState, transfer)
+                if (!result.ok) return result
+            }
+            if (snapshot.size < limit) break
         }
-        if (pending.isEmpty()) {
+        if (!attempted) {
             if (startingRetryState.failureCount == 0) transfer(HaTransferEvent.EMPTY)
             return MqttActionResult.ok("nothing pending")
         }
 
+        val hadPreviousFailure = startingRetryState.failureCount > 0 || startingRetryState.lastError != null
+        retryStateStore.recordRetrySuccess(clock.nowIso())
+        if (hadPreviousFailure && allowFullResyncAfterSuccess) {
+            //after reconnect, resync everything because retained topics may have gone stale during outage
+            return enqueueBuildResult(messageFactory.fullResyncMessages(runtimeConfig(), synchronized(storageRetryLock) { latestStatus }), STATE_PRIORITY, config)
+                ?: flushPendingInternal(force = true, allowFullResyncAfterSuccess = false, transfer)
+        }
+        return MqttActionResult.ok()
+    }
+
+    private fun publishPage(
+        config: HaMqttConfig, pending: List<PendingMqttMessage>, startingRetryState: MqttRetryState,
+        transfer: (HaTransferEvent) -> Unit
+    ): MqttActionResult {
         val attemptedRoutes = mutableSetOf<HaEndpointProfile>()
         val connect = connectRuntime(config, attemptedRoutes = attemptedRoutes)
         if (!connect.ok) {
@@ -347,13 +379,6 @@ class MqttPublishCoordinator(
             }
         }
 
-        val hadPreviousFailure = startingRetryState.failureCount > 0 || startingRetryState.lastError != null
-        retryStateStore.recordRetrySuccess(clock.nowIso())
-        if (hadPreviousFailure && allowFullResyncAfterSuccess) {
-            //after reconnect, resync everything because retained topics may have gone stale during outage
-            return enqueueBuildResult(messageFactory.fullResyncMessages(runtimeConfig(), synchronized(storageRetryLock) { latestStatus }), STATE_PRIORITY, config)
-                ?: flushPendingInternal(force = true, allowFullResyncAfterSuccess = false, transfer)
-        }
         return MqttActionResult.ok()
     }
 
@@ -365,8 +390,7 @@ class MqttPublishCoordinator(
         if (topic.startsWith(prefix)) return topic.removePrefix(prefix)
             .takeIf { it in com.bydcollector.collector.ha.HaIntegrationCategories.visible }
         val fieldKey = topic.substringBeforeLast('/').substringAfterLast('/')
-        val field = com.bydcollector.collector.data.normalized.NormalizedFieldCatalog.fields
-            .singleOrNull { it.fieldKey == fieldKey } ?: return null
+        val field = HaMqttFieldFilter.definition(fieldKey) ?: return null
         val expected = "${config.normalizedDiscoveryPrefix()}/${field.entityPlatform}/${config.normalizedDeviceId()}/${field.fieldKey}/config"
         return field.category.mqttKey.takeIf { field.mqttDefaultEnabled && topic == expected }
     }
@@ -475,8 +499,17 @@ class MqttPublishCoordinator(
                         )
                     } else {
                         val destinationKey = MqttDestinationIdentity.destinationKey(config, publicationJournal)
+                        val battery = buildResult.batteryFields.takeIf { it.isNotEmpty() && config.discoveryEnabled }
+                            ?.let { BatteryDiscovery(destinationKey,
+                                config.categoryRevisions[NormalizedCategory.BATTERY.mqttKey] ?: 0L, it) }
+                        // A live session can begin before the first 0x43A. Register its
+                        // sensors once, before the first retained state using those keys.
+                        val messages = if (fallbackPriority != DISCOVERY_PRIORITY &&
+                            battery != null && battery != queuedBatteryDiscovery) {
+                            HaDiscoveryBuilder.discoveryMessages(config, battery.fields) + buildResult.messages
+                        } else buildResult.messages
                         //Upsert each topic atomically with the exact destination generation.
-                        buildResult.messages.forEach { message ->
+                        messages.forEach { message ->
                             val category = category(message, config)
                             outbox.upsertPending(
                                 message = message.copy(category = category, permissionRevision = config.categoryRevisions[category] ?: 0L),
@@ -485,6 +518,7 @@ class MqttPublishCoordinator(
                                 destinationKey = destinationKey
                             )
                         }
+                        if (battery != null || fallbackPriority == DISCOVERY_PRIORITY) queuedBatteryDiscovery = battery
                         null
                     }
                 }

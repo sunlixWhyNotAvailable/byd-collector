@@ -13,6 +13,7 @@ import com.bydcollector.collector.ha.HaIntegrationCategories
 import com.bydcollector.collector.influx.InfluxConfig
 import com.bydcollector.collector.influx.InfluxPendingSummary
 import com.bydcollector.collector.influx.influxEffectiveFields
+import com.bydcollector.collector.influx.withBatteryFrames
 import com.bydcollector.collector.service.CollectorSettings
 import com.bydcollector.collector.ui.DashboardRowCounts
 import com.bydcollector.collector.ui.DashboardUiStateStore
@@ -247,7 +248,7 @@ internal class DashboardMetricsWorker(
             val reads = application.tryTelemetryStoreRead { store ->
                 MainMetricsRead(
                     mqtt = runCatching { store.refreshMqttPendingCount(cancellation) },
-                    influx = runCatching { store.refreshInfluxPendingSummary(categories.fields, cancellation) },
+                    influx = runCatching { store.refreshInfluxPendingSummary(store.withBatteryFrames(categories.fields), cancellation) },
                     counts = if (includeRowCounts) runCatching { store.dashboardRowCounts(cancellation) } else null
                 )
             } ?: return DashboardMetricsPassDisposition.DEFERRED

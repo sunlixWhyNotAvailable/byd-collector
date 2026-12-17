@@ -56,7 +56,7 @@ interface MqttClientFacade {
     fun disconnect(gracefulMessage: HaMqttMessage?): MqttActionResult
 }
 
-interface NormalizedStateProvider {
+interface NormalizedStateProvider : com.bydcollector.collector.data.normalized.BatteryFrameCatalog {
     fun currentState(categories: Set<String>? = null): List<StoredNormalizedState>
 }
 

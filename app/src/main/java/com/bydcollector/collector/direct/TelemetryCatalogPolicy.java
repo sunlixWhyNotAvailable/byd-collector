@@ -7,9 +7,12 @@ import java.security.NoSuchAlgorithmException;
 /** Shared read-only runtime selection policy for APP and app_process helper catalogs. */
 public final class TelemetryCatalogPolicy {
     public static final int SECONDARY_DEFINITION_COUNT = 23_083;
-    public static final int SECONDARY_ACTIVE_COUNT = 23_020;
-    public static final int SECONDARY_ACTIVE_KEY_COUNT = 11_569;
+    public static final int SECONDARY_ACTIVE_COUNT = 23_010;
+    public static final int SECONDARY_ACTIVE_KEY_COUNT = 11_564;
     public static final String SECONDARY_ACTIVE_FINGERPRINT =
+        "319B74803E2BB43B3CD30044E3DF268F6206A96D77CBE74B7AF859491136D8BA";
+    public static final int SECONDARY_CANFD_V3_COUNT = 23_020;
+    public static final String SECONDARY_CANFD_V3_FINGERPRINT =
         "1E774AB0A7F8228663C3B63397FE21A5B5891AA513FAB3967D3C472C85B103F7";
     public static final int SECONDARY_PREVIOUS_ACTIVE_COUNT = 23_069;
     public static final int SECONDARY_PREVIOUS_ACTIVE_KEY_COUNT = 11_588;
@@ -66,6 +69,14 @@ public final class TelemetryCatalogPolicy {
     }
 
     public static boolean isSecondaryRuntimeSelected(int device, int fid, int tx) {
+        // The 0x43D slots are not scalar cell readings. Keep both read types
+        // in the historical catalog so old spool ordinals remain stable.
+        if (device == 1005 && (fid == 1137704968 || fid == 1137704976 || fid == 1137704992 ||
+            fid == 1137705008 || fid == 1137705024)) return false;
+        return isCanFdV3Selected(device, fid, tx);
+    }
+
+    public static boolean isCanFdV3Selected(int device, int fid, int tx) {
         if (!isRuntimeSelected(device, fid)) return false;
         for (int[] mapping : CANFD_SECONDARY_CALLBACKS) {
             if (mapping[2] == fid && (mapping[0] == device || mapping[1] == device)) {

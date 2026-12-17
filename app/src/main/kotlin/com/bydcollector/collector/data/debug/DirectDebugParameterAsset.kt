@@ -55,7 +55,8 @@ object DirectDebugParameterAsset {
     const val PREVIOUS_PARAMETER_COUNT = TelemetryCatalogPolicy.SECONDARY_PREVIOUS_ACTIVE_COUNT
     const val LEGACY_SOURCE_VERSION = "fid-catalog-20260908-main95-roundrobin23083-both-read-tx-v1"
     const val PREVIOUS_SOURCE_VERSION = "fid-catalog-20260922-main95-roundrobin23069-exclusions7-v2"
-    const val SOURCE_VERSION = "fid-catalog-20261027-sl07-canfd-callback-addresses-v3"
+    const val CANFD_V3_SOURCE_VERSION = "fid-catalog-20261027-sl07-canfd-callback-addresses-v3"
+    const val SOURCE_VERSION = "fid-catalog-20261217-canfd-gb-battery-v4"
     const val ACTIVE_FINGERPRINT = TelemetryCatalogPolicy.SECONDARY_ACTIVE_FINGERPRINT
     const val PREVIOUS_ACTIVE_FINGERPRINT = TelemetryCatalogPolicy.SECONDARY_PREVIOUS_ACTIVE_FINGERPRINT
     private val CANFD_SECONDARY_WINDOW = DirectDebugParameter(
@@ -85,6 +86,7 @@ object DirectDebugParameterAsset {
         val definitions = loadDefinitions(context)
         return when (catalogVersion) {
             SOURCE_VERSION -> currentParameters(definitions)
+            CANFD_V3_SOURCE_VERSION -> currentParameters(definitions, v3 = true)
             PREVIOUS_SOURCE_VERSION -> previousParameters(definitions)
             else -> throw IllegalArgumentException("Unsupported secondary catalog: $catalogVersion")
         }
@@ -103,6 +105,7 @@ object DirectDebugParameterAsset {
 
     fun parameterCountForCatalog(catalogVersion: String): Int? = when (catalogVersion) {
         SOURCE_VERSION -> TOTAL_PARAMETER_COUNT
+        CANFD_V3_SOURCE_VERSION -> TelemetryCatalogPolicy.SECONDARY_CANFD_V3_COUNT
         PREVIOUS_SOURCE_VERSION -> PREVIOUS_PARAMETER_COUNT
         else -> null
     }
@@ -113,19 +116,24 @@ object DirectDebugParameterAsset {
         active: List<DirectDebugParameter>? = null
     ): List<DirectDebugParameter>? = when (catalogVersion) {
         SOURCE_VERSION -> active ?: currentParameters(definitions)
+        CANFD_V3_SOURCE_VERSION -> currentParameters(definitions, v3 = true)
         PREVIOUS_SOURCE_VERSION -> previousParameters(definitions)
         LEGACY_SOURCE_VERSION -> definitions
         else -> null
     }
 
-    private fun currentParameters(definitions: List<DirectDebugParameter>): List<DirectDebugParameter> =
-        definitions.filter(::isRuntimeSelected).toMutableList().apply {
+    private fun currentParameters(definitions: List<DirectDebugParameter>, v3: Boolean = false): List<DirectDebugParameter> =
+        definitions.filterTo(mutableListOf()) {
+            if (v3) TelemetryCatalogPolicy.isCanFdV3Selected(it.dev, it.fid, it.tx) else isRuntimeSelected(it)
+        }.apply {
             require(none { it.dev == CANFD_SECONDARY_WINDOW.dev && it.fid == CANFD_SECONDARY_WINDOW.fid &&
                 it.tx == CANFD_SECONDARY_WINDOW.tx }) { "CAN-FD window address already exists in secondary catalog" }
             add(CANFD_SECONDARY_WINDOW)
         }.also { rows ->
-            require(rows.size == TOTAL_PARAMETER_COUNT) { "Unexpected active debug catalog size: ${rows.size}" }
-            require(fingerprint(rows) == ACTIVE_FINGERPRINT) { "Unexpected active debug catalog fingerprint" }
+            val count = if (v3) TelemetryCatalogPolicy.SECONDARY_CANFD_V3_COUNT else TOTAL_PARAMETER_COUNT
+            val digest = if (v3) TelemetryCatalogPolicy.SECONDARY_CANFD_V3_FINGERPRINT else ACTIVE_FINGERPRINT
+            require(rows.size == count) { "Unexpected CAN-FD catalog size: ${rows.size}, expected $count" }
+            require(fingerprint(rows) == digest) { "Unexpected CAN-FD catalog fingerprint for $count rows" }
         }
 
     private fun previousParameters(definitions: List<DirectDebugParameter>): List<DirectDebugParameter> =

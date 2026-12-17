@@ -92,7 +92,7 @@ data class InfluxCursor(
     val lastExportedHistoryId: Long
 )
 
-interface InfluxExportStore {
+interface InfluxExportStore : com.bydcollector.collector.data.normalized.BatteryFrameCatalog {
     fun ensureInfluxCursors(fieldKeys: Set<String>)
     fun pendingInfluxSummary(fieldKeys: Set<String>): InfluxPendingSummary
     fun pendingInfluxRows(fieldKeys: Set<String>, limit: Int): List<InfluxPendingHistoryRow>

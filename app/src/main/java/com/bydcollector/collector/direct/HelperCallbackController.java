@@ -35,6 +35,7 @@ import java.util.function.LongSupplier;
 final class HelperCallbackController implements AutoCloseable {
     static final long IDLE_CONTROL_WAKE_MS = 1_000L;
     static final long SECONDARY_EXCEPTION_POLL_MS = 500L;
+    private static final NativeKey GB_BATTERY = new NativeKey(GbBatteryFrame.DEVICE, GbBatteryFrame.FID);
     private static final Set<CollectorHelperDaemon.Address> KPI_FIELD_SOURCES = kpiSources(NormalizedFieldCatalog.INSTANCE.getKpiSourceKeys());
     private static final CollectorHelperDaemon.Address KPI_POWER_SOURCE = registryAddress("bodywork_power_level");
     private static final CollectorHelperDaemon.Address TRIP_GEAR_SOURCE = registryAddress("gearbox_1011_555745336_5");
@@ -170,22 +171,23 @@ final class HelperCallbackController implements AutoCloseable {
 
     HelperCallbackController(String bootId, String generation,
         List<CollectorHelperDaemon.Address> mainRows, List<CollectorHelperDaemon.Address> secondaryRows,
-        Platform platform, Host host) {
+        boolean canFd, Platform platform, Host host) {
         this(bootId, generation, mainRows, secondaryRows, platform, host,
-            SystemClock::elapsedRealtime, System::currentTimeMillis);
+            SystemClock::elapsedRealtime, System::currentTimeMillis,
+            HelperCallbackController::sendBinderInvalidation, canFd);
     }
 
     HelperCallbackController(String bootId, String generation,
         List<CollectorHelperDaemon.Address> mainRows, List<CollectorHelperDaemon.Address> secondaryRows,
         Platform platform, Host host, LongSupplier elapsedClock, LongSupplier wallClock) {
         this(bootId, generation, mainRows, secondaryRows, platform, host, elapsedClock, wallClock,
-            HelperCallbackController::sendBinderInvalidation);
+            HelperCallbackController::sendBinderInvalidation, false);
     }
 
     HelperCallbackController(String bootId, String generation,
         List<CollectorHelperDaemon.Address> mainRows, List<CollectorHelperDaemon.Address> secondaryRows,
         Platform platform, Host host, LongSupplier elapsedClock, LongSupplier wallClock,
-        KpiInvalidationSender kpiInvalidationSender) {
+        KpiInvalidationSender kpiInvalidationSender, boolean canFd) {
         this.bootId = bootId;
         this.generation = generation;
         this.platform = platform;
@@ -200,7 +202,10 @@ final class HelperCallbackController implements AutoCloseable {
         long initialDue = Math.max(0L, elapsedClock.getAsLong());
         this.mainDue = new HelperDueAddressSchedule(this.mainRows.size(), initialDue);
         this.secondaryDue = new HelperDueAddressSchedule(this.secondaryRows.size(), initialDue);
-        this.mainKeys = nativeKeys(this.mainRows);
+        // A byte stream has no scalar GET, ordinal, seed or recovery poll.
+        Set<NativeKey> mainSubscriptions = new LinkedHashSet<>(nativeKeys(this.mainRows));
+        if (canFd) mainSubscriptions.add(GB_BATTERY);
+        this.mainKeys = Collections.unmodifiableSet(mainSubscriptions);
         this.secondaryKeys = nativeKeys(this.secondaryRows);
         Set<CollectorHelperDaemon.Address> required = kpiSources(
             com.bydcollector.collector.data.input.BusinessSourceCatalog.INSTANCE.getKeys());
@@ -1487,16 +1492,22 @@ final class HelperCallbackController implements AutoCloseable {
     }
 
     private void onCallback(int dev, int fid, int type, int rawBits, byte[] bytes, long binding) {
+        boolean gb = GbBatteryFrame.matches(dev, fid);
+        int gbId = gb ? GbBatteryFrame.selectedId(bytes) : 0;
+        // Ignore unrelated CAN traffic before assigning a record sequence or touching KPI.
+        if (gb && (gbId == 0 || !mainKeys.contains(GB_BATTERY))) return;
         callbacksAcquiring.incrementAndGet();
         try {
         long wall = wallClock.getAsLong();
         long elapsed = nowElapsed();
-        captureKpi(dev, fid, type, rawBits, bytes, wall, elapsed, binding);
+        if (!gb) captureKpi(dev, fid, type, rawBits, bytes, wall, elapsed, binding);
         synchronized (lock) {
             if (closed || !currentBinding(binding)) return;
             callbacksReceived++;
             NativeKey key = new NativeKey(dev, fid);
-            String quality = scalarUsable(key, type, rawBits) ? "callback" :
+            String quality = gb ? (type != TelemetryCallbackBatch.TYPE_BYTES ? "type_mismatch" :
+                gbId > 0 ? "callback" : "invalid_gb_length") :
+                scalarUsable(key, type, rawBits) ? "callback" :
                 type == TelemetryCallbackBatch.TYPE_FLOAT && !Float.isFinite(Float.intBitsToFloat(rawBits))
                     ? "non_finite" : scalarTypeMatches(key, type) ? "invalid_sentinel" : "type_mismatch";
             if ("callback".equals(quality) && platform.accepts(key) && autoservice != null) {
@@ -1931,7 +1942,9 @@ final class HelperCallbackController implements AutoCloseable {
         if (autoservice != null && !autoservice.available()) {
             throw new android.os.DeadObjectException(autoservice.failureDetail());
         }
-        if (platform.available() && platform.failedCount() > 0) {
+        String gbFailure = platform.gbFailure;
+        if (gbFailure != null) host.noteContext("gb_subscription_rejected", gbFailure);
+        if (platform.available() && platform.failedCount() > (gbFailure == null ? 0 : 1)) {
             synchronized (lock) { retryReason = "native callback registration rejected one or more keys"; }
             scheduleRegistration(RETRY_MS[Math.min(retryIndex++, RETRY_MS.length - 1)], false);
         } else {
@@ -2395,6 +2408,7 @@ final class HelperCallbackController implements AutoCloseable {
         private volatile int acceptedCount;
         private volatile int failedCount;
         private volatile int targetCount;
+        private volatile String gbFailure;
 
         Platform(Object manager, HelperDualStreamRuntime.VendorReadScheduler vendor) throws Exception {
             this(manager, vendor, null);
@@ -2432,6 +2446,7 @@ final class HelperCallbackController implements AutoCloseable {
             if (manager == null) { refreshDiagnosticCounts(); return; }
             try {
                 passFailed = false;
+                if (!target.contains(GB_BATTERY)) gbFailure = null;
                 failed.retainAll(target);
                 if (!target.isEmpty() && !registered) register();
                 Map<Integer, LinkedHashSet<Integer>> byDevice = new LinkedHashMap<>();
@@ -2460,6 +2475,7 @@ final class HelperCallbackController implements AutoCloseable {
 
         synchronized void restartListener() throws Throwable {
             if (manager == null) return;
+            gbFailure = null;
             List<Integer> devices = new ArrayList<>(accepted.keySet());
             accepted.clear();
             refreshDiagnosticCounts();
@@ -2520,10 +2536,38 @@ final class HelperCallbackController implements AutoCloseable {
 
         private void addDevice(int dev, LinkedHashSet<Integer> wanted, LinkedHashSet<Integer> have) throws Throwable {
             List<Integer> additions = new ArrayList<>();
-            for (int fid : wanted) if (!have.contains(fid)) additions.add(fid);
+            for (int fid : wanted) if (!have.contains(fid) && !GbBatteryFrame.matches(dev, fid)) additions.add(fid);
             for (int offset = 0; offset < additions.size(); offset += MAX_ADDITION) {
                 subscribe(dev, additions.subList(offset, Math.min(additions.size(), offset + MAX_ADDITION)), have);
                 if (offset + MAX_ADDITION < additions.size()) Thread.sleep(40L);
+            }
+            // Keep a rejected optional FID out of the scalar subscription and its retry loop.
+            if (dev != GbBatteryFrame.DEVICE || !wanted.contains(GbBatteryFrame.FID) ||
+                have.contains(GbBatteryFrame.FID) || gbFailure != null) return;
+            LinkedHashSet<Integer> request = new LinkedHashSet<>(have);
+            request.add(GbBatteryFrame.FID);
+            String operation = "enableDevice dev=" + dev + " fid=" + GbBatteryFrame.FID;
+            try {
+                int rc = callInt(enable, dev, request.stream().mapToInt(Integer::intValue).toArray());
+                if (rc == 0) {
+                    have.add(GbBatteryFrame.FID);
+                    failed.remove(GB_BATTERY);
+                    return;
+                }
+                gbFailure = operation + " rc=" + rc;
+            } catch (SecurityException denied) {
+                gbFailure = operation + " " + describe(denied);
+                denied.printStackTrace(System.err);
+            }
+            failed.add(GB_BATTERY);
+            if (!have.isEmpty()) {
+                try {
+                    int restored = callInt(enable, dev, have.stream().mapToInt(Integer::intValue).toArray());
+                    if (restored != 0) throw new IllegalStateException("restore_rc=" + restored);
+                } catch (Throwable failure) {
+                    have.clear();
+                    throw new IllegalStateException(gbFailure + " scalar restore failed: " + describe(failure), failure);
+                }
             }
         }
 
