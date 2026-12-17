@@ -17,6 +17,41 @@ internal object BusinessRuntimeStorage {
             arrayOf(System.currentTimeMillis()))
     }
 
+    // A replacement owner may fail partway through migration. Invalidate the old proof first.
+    fun invalidateMainHandoff(main: TelemetryStore) {
+        val db = main.businessDatabase()
+        if (db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='main_business_handoff'", null)
+                .use { it.moveToFirst() }) db.execSQL("DELETE FROM main_business_handoff")
+    }
+
+    // Main may run without BUSINESS only after both migration barriers committed for this Main.
+    // A readable owner always supersedes any previously witnessed handoff.
+    fun confirmMainHandoff(main: TelemetryStore, business: TelemetryStore?): Boolean {
+        val db = main.businessDatabase()
+        db.execSQL("""CREATE TABLE IF NOT EXISTS main_business_handoff (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), main_generation TEXT NOT NULL,
+            owner_generation TEXT NOT NULL, cutover_ms INTEGER NOT NULL)""")
+        val generation = main.businessInputGeneration()
+        if (business != null) {
+            val cutover = business.businessDatabase().rawQuery("""SELECT completed_at_ms
+                FROM business_runtime_cutover WHERE singleton=1 AND EXISTS
+                (SELECT 1 FROM business_legacy_replay WHERE singleton=1)""", null).use {
+                if (it.moveToFirst()) it.getLong(0) else null
+            }
+            if (cutover == null) {
+                db.execSQL("DELETE FROM main_business_handoff")
+                return false
+            }
+            db.execSQL("INSERT OR REPLACE INTO main_business_handoff VALUES(1,?,?,?)",
+                arrayOf(generation, business.businessInputGeneration(), cutover))
+        }
+        val confirmed = db.rawQuery("""SELECT 1 FROM main_business_handoff
+            WHERE main_generation=? AND owner_generation<>'' AND cutover_ms>0""", arrayOf(generation))
+            .use { it.moveToFirst() }
+        if (confirmed) main.useExternalBusinessOwner()
+        return confirmed
+    }
+
     fun open(context: Context, journal: OperationalEventJournal, migrateFromMain: (SQLiteDatabase) -> Unit): TelemetryStore {
         val result = TelemetryStore(context, TelemetryDatabaseHelper(context, DATABASE_NAME),
             operationalEventJournal = journal, businessSourceStream = CollectorHelperProtocol.STREAM_BUSINESS)

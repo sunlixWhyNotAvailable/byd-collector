@@ -431,22 +431,39 @@ class BusinessInputStore(
         val continuity: Map<String, BusinessInputContinuity>)
 
     /** Use a closed checkpoint strictly before ON. A newer cut can contain future readings. */
-    internal fun replaySeedBefore(onId: Long?): ReplaySeed {
+    internal fun replaySeedBefore(onId: Long?, firstInput: Long): ReplaySeed {
         val db = database()
+        val savedFloor = db.rawQuery("""SELECT after_id FROM business_telegram_history
+            WHERE after_id<? AND through_id>=? ORDER BY after_id LIMIT 1""",
+            arrayOf(firstInput.toString(), firstInput.toString())).use { if (it.moveToFirst()) it.getLong(0) else null }
+        if (savedFloor != null) {
+            val key = -savedFloor - 1
+            return ReplaySeed(savedFloor, loadSourceCheckpoint(db, "cut_$SOURCE_CHECKPOINTS", key),
+                loadContinuityCheckpoint(db, "cut_$CONTINUITY_CHECKPOINTS", key))
+        }
         val cut = onId?.let {
             db.rawQuery("SELECT MAX(frontier) FROM business_cuts WHERE frontier < ?", arrayOf(it.toString()))
                 .use { row -> check(row.moveToFirst()); row.getNullableLong(0) }
-        } ?: return ReplaySeed(0L, loadBusinessInputInitialCheckpoint(), initialContinuity())
+        } ?: return ReplaySeed(db.rawQuery("SELECT retired_input_id FROM $META WHERE singleton=1", null)
+            .use { check(it.moveToFirst()); it.getLong(0) }, loadBusinessInputInitialCheckpoint(), initialContinuity())
         return ReplaySeed(cut, loadSourceCheckpoint(db, "cut_$SOURCE_CHECKPOINTS", cut),
             loadContinuityCheckpoint(db, "cut_$CONTINUITY_CHECKPOINTS", cut))
     }
+
+    // The caller already holds the seed for this finite page. The global floor can be newer.
+    internal fun telegramHistory(boot: String, elapsed: Long, after: Long, through: Long): List<BusinessInputRef> =
+        database().rawQuery("""SELECT ${REF_COLUMNS.joinToString(", ")} FROM $JOURNAL j NOT INDEXED
+            WHERE j.id>? AND j.id<=? AND j.source_boot_id=? AND j.acquired_elapsed_ms BETWEEN 0 AND ?
+            ORDER BY j.id LIMIT 512""", arrayOf(after.toString(), through.toString(), boot, elapsed.toString()))
+            .use { c -> buildList { while (c.moveToNext()) add(c.toBusinessInputRef()) } }
 
     private fun loadContinuityCheckpoint(db: SQLiteDatabase, table: String = CONTINUITY_CHECKPOINTS,
         cut: Long? = null): Map<String, BusinessInputContinuity> = db.rawQuery(
         "SELECT source_key, state, source_kind, source_identity, source_boot_id, source_generation, source_stream, " +
             "source_epoch, source_sequence, source_wall_ms, source_elapsed_ms, seed_kind, seed_identity, " +
             "seed_record_sequence, seed_valid, reason, diagnostic, raw_boundary_id " +
-        "FROM $table " + (if (cut == null) "" else "WHERE frontier=? ") + "ORDER BY source_key",
+        // CREATE TABLE AS SELECT 0 AS frontier has no affinity. rawQuery binds strings.
+        "FROM $table " + (if (cut == null) "" else "WHERE frontier=CAST(? AS INTEGER) ") + "ORDER BY source_key",
         if (cut == null) emptyArray() else arrayOf(cut.toString())
     ).use { cursor ->
         buildMap {
@@ -491,7 +508,7 @@ class BusinessInputStore(
     private fun loadSourceCheckpoint(db: SQLiteDatabase, table: String, cut: Long? = null): Map<String, NormalizedSourceInput> = db.rawQuery(
         "SELECT source_key, raw_value, desc_value, source_kind, source_identity, source_boot_id, " +
             "source_generator_id, source_sequence, source_epoch, source_wall_ms, source_elapsed_ms, source_poll_id " +
-            "FROM $table " + (if (cut == null) "" else "WHERE frontier=? ") + "ORDER BY source_key",
+            "FROM $table " + (if (cut == null) "" else "WHERE frontier=CAST(? AS INTEGER) ") + "ORDER BY source_key",
         if (cut == null) emptyArray() else arrayOf(cut.toString())
     ).use { cursor ->
         buildMap {

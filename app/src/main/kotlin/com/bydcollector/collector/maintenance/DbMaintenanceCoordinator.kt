@@ -306,6 +306,13 @@ class DbMaintenanceCoordinator(
             }.getOrDefault(false)) {
             warnings += inspectionWarning("checkpoint")
         }
+        val generation = try {
+            application.mainGenerationForMaintenance()
+        } catch (error: Exception) {
+            application.maintenanceDiagnostics.error(error, "archive source generation")
+            warnings += inspectionWarning("generation", error)
+            null
+        }
         application.maintenanceDiagnostics.runPhase("old_database_close") {
             application.closeTelemetryStoreForMaintenance()
         }
@@ -345,7 +352,8 @@ class DbMaintenanceCoordinator(
             sourceNames = sourceNames,
             sourceDatabaseName = databaseFile.name,
             targetDatabaseName = databaseFile.name,
-            pendingEnergyCount = pendingEnergyCount
+            pendingEnergyCount = pendingEnergyCount,
+            sourceMainGeneration = generation
         )
         if (!runCatching {
                 application.maintenanceDiagnostics.runPhase("persist_cutover_journal") {
@@ -411,7 +419,7 @@ class DbMaintenanceCoordinator(
         }.exceptionOrNull()
         if (createFailure != null) rollbackMain(databaseFile, archive, createFailure, manual = true)
 
-        if (!runCatching { settings.clearStorageCutoverJournal() }.getOrDefault(false)) {
+        if (!settings.clearStorageCutoverJournal(completedMainGeneration = journal.sourceMainGeneration)) {
             throw TerminalArchiveFailure("Cannot clear database cutover journal after successful archive")
         }
         return DbMaintenanceResult(

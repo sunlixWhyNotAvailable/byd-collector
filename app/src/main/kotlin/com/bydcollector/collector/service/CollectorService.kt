@@ -69,6 +69,8 @@ import com.bydcollector.collector.data.direct.DirectAutoserviceSnapshot
 import com.bydcollector.collector.data.direct.DirectVehicleHelperClient
 import com.bydcollector.collector.data.direct.DirectCallbackSourceLoss
 import com.bydcollector.collector.data.local.TelemetryStore
+import com.bydcollector.collector.data.local.BusinessRuntimeStorage
+import com.bydcollector.collector.data.local.DeferredMainWindows
 import com.bydcollector.collector.data.local.EcCurrentMeanProvider
 import com.bydcollector.collector.data.local.EcMeanStatus
 import com.bydcollector.collector.data.local.EC_MEAN_MAX_AGE_MS
@@ -169,6 +171,11 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.UUID
 
+// Start/Stop persist their intent before dispatch. A service start for other channels is not a Main request.
+internal fun CollectorSettings.mainStatusAfterInitFailure(): RuntimeActionStatus =
+    if (!isUserShutdownRequested() && !isMainManuallyStopped() && (isPollingEnabled() || runtimeDemand().main))
+        RuntimeActionStatus.ERROR else RuntimeActionStatus.STOPPED
+
 //owns the runtime lifecycle so collection, exports, and keep-alive can continue without an open activity
 class CollectorService : Service() {
     private var historicalEnergyGeneration = 0L
@@ -235,6 +242,9 @@ class CollectorService : Service() {
     private val legacyTransferLock = Any()
     private val legacyStartPending = AtomicBoolean()
     @Volatile private var businessLegacyReady = false
+    @Volatile private var mainHandoffConfirmed = false
+    private val deferredMainWindows = DeferredMainWindows()
+    private val mainOwnerReady get() = businessLegacyReady || (businessUnavailable != null && mainHandoffConfirmed)
     private lateinit var businessWorker: CallbackNormalizationWorker
     @Volatile private var lastBusinessProgressMs = 0L
     private val mainPollFailure = java.util.concurrent.atomic.AtomicReference<PollCycleResult?>(null)
@@ -572,6 +582,7 @@ class CollectorService : Service() {
             val business = openRuntimeStore("business_store_open") { CollectorSettings(app).bindBusinessBoot(); openBusiness(app) }
             businessUnavailable = business.exceptionOrNull()
             business.getOrNull()?.let { (db, ready) -> businessStore = db; businessLegacyReady = ready }
+            if (mainUnavailable == null) refreshMainHandoff(business.getOrNull()?.first)
             tripsUnavailable = openRuntimeStore("trips_store_open") { BydCollectorApplication.trips(app) }.exceptionOrNull()
             mainHandler.post {
                 if (serviceDestroyed.get()) return@post
@@ -584,8 +595,13 @@ class CollectorService : Service() {
                     if (commands.isNotEmpty()) startupCollectionGate.commandsHandled()
                     openRuntimeStore("optional_startup") { startOptionalStartupWork() }
                 } catch (error: Exception) {
-                    recordStartupEvent("runtime_start_error", error.diagnosticDetail("stage=initializeRuntime"))
                     running.set(false)
+                    try {
+                        setMainRuntime(CollectorSettings(applicationContext).mainStatusAfterInitFailure())
+                    } catch (reportingFailure: Exception) {
+                        if (reportingFailure !== error) error.addSuppressed(reportingFailure)
+                    }
+                    recordStartupEvent("runtime_start_error", error.diagnosticDetail("stage=initializeRuntime"))
                     getSharedPreferences(CollectorSettings.PREFS_NAME, Context.MODE_PRIVATE)
                         .unregisterOnSharedPreferenceChangeListener(collectionPolicyListener)
                     if (::tripRuntime.isInitialized) tripRuntime.close()
@@ -607,7 +623,13 @@ class CollectorService : Service() {
     }
 
     private fun openBusiness(app: BydCollectorApplication) = app.businessStore().let {
-        it to com.bydcollector.collector.data.local.BusinessRuntimeStorage.legacyReplayComplete(it)
+        it to BusinessRuntimeStorage.legacyReplayComplete(it)
+    }
+
+    private fun refreshMainHandoff(owner: TelemetryStore?) {
+        mainHandoffConfirmed = openRuntimeStore("main_business_handoff") {
+            BusinessRuntimeStorage.confirmMainHandoff(store, owner)
+        }.getOrDefault(false)
     }
 
     private fun executeStartCommand(intent: Intent?): Int = try {
@@ -652,12 +674,21 @@ class CollectorService : Service() {
                     if (mainUnavailable == null && detached !== main) openRuntimeStore("main_detach") { detached.close() }
                 }
                 if (business != null) {
-                    businessStore = business.first
-                    businessLegacyReady = business.second
-                    businessUnavailable = null
+                    if (mainUnavailable == null) refreshMainHandoff(business.first)
+                    val attached = openRuntimeStore("business_attach_main") {
+                        deferredMainWindows.attach(business.first.mainBusinessProjections)
+                    }
+                    if (attached.isSuccess) {
+                        businessStore = business.first
+                        businessLegacyReady = business.second
+                        businessUnavailable = null
+                    }
                 }
                 if ((trips || business != null) && businessUnavailable == null && !::tripRuntime.isInitialized) {
                     tripsUnavailable = openRuntimeStore("trips_bind") { bindTrips() }.exceptionOrNull()
+                    if (tripsUnavailable == null && telegramCoordinator == null) {
+                        telegramCoordinator = openRuntimeStore("telegram_rebind") { createTelegramCoordinator() }.getOrNull()
+                    }
                     if (tripsUnavailable == null && !deferredEnergyWorker.isRunning()) {
                         openRuntimeStore("energy_restart") { deferredEnergyWorker.start() }
                     }
@@ -1566,10 +1597,16 @@ class CollectorService : Service() {
                     val app = applicationContext as BydCollectorApplication
                     val trips = BydCollectorApplication.trips(applicationContext)
                     val telegram = app.telegramStoreOrNull()
-                    val detector = telegram?.let { TelegramEventState.fromJson(it.telegramRuntimeState()) }
+                    val telegramDisabled = !settings.isTelegramEnabled()
+                    val backlog = businessStore.businessTelegram.hasPending()
+                    val detector = telegram?.takeUnless { telegramDisabled && backlog }
+                        ?.let { TelegramEventState.fromJson(it.telegramRuntimeState()) }
                     val energy = energyCoordinator.runtimeStatus()
                     val db = businessStore.businessDatabase()
                     val openTrip = trips.loadOpenSession() != null
+                    val archived = if (mainUnavailable == null) app.tryDatabaseRead {
+                        settings.archivedMainGenerations() - store.businessInputGeneration()
+                    }.orEmpty() else emptySet()
                     val mode = when {
                         detector?.chargingActive == true -> "charging"
                         openTrip -> "trip"
@@ -1581,15 +1618,14 @@ class CollectorService : Service() {
                             trips.pendingCompletions(Long.MAX_VALUE, 1).isNotEmpty() -> "trips"
                         energy.active || energyCoordinator.pendingProjection() != null ||
                             businessStore.hasDeferredEnergy() -> "energy"
-                        telegram == null || telegramPageQueued.get() || businessStore.businessTelegram.hasPending() -> "telegram"
+                        telegram == null || telegramPageQueued.get() || (!telegramDisabled && backlog) -> "telegram"
                         detector?.chargingActive == true || detector?.chargingSessionId != null -> "charging"
                         detector?.tripId != null || detector?.powerSession != null ||
                             detector?.pendingPowerOffLocationTripId != null -> "telegram_session"
                         businessStore.nextPendingBusinessInput() != null -> "pending_inputs"
-                        db.rawQuery("SELECT 1 FROM business_main_projections LIMIT 1", null)
-                            .use { it.moveToFirst() } -> "main"
+                        BusinessRetention.hasBlockingProjection(db, archived) -> "main"
                         !app.businessHistoryReviewed(businessStore.historicalBusinessInputSource()) -> "history"
-                        else -> telegram.retentionDependency()
+                        else -> telegram.retentionDependency(telegramDisabled)
                     }
                     val now = System.currentTimeMillis()
                     BusinessRetention.sample(db, now, mode, dependency)
@@ -1599,7 +1635,8 @@ class CollectorService : Service() {
                             val store = businessStore
                             check(store.businessDatabase() === db) { "BUSINESS store changed during retention" }
                             val isolated = checkNotNull(telegram).isolatedBusinessInputs(store.businessInputGeneration())
-                            BusinessRetention.advance(db, now, isolated)
+                            if (telegramDisabled && (settings.isTelegramEnabled() || telegramPageQueued.get())) 60_000L
+                            else BusinessRetention.advance(db, now, isolated, archived, telegramDisabled)
                         } ?: 60_000L
                     }
                 } catch (e: Exception) {
@@ -1657,7 +1694,12 @@ class CollectorService : Service() {
                     // The business owner prevents a new handoff while both durable frontiers are checked.
                     check(selectedStore.businessInputGeneration() == generation)
                     if (!maintenanceDrain) scheduleBusinessRetention()
-                    if (!selectedStore.businessTelegram.hasPending()) trips.maintainEnergyBoundaries()
+                    val lastPage = selectedStore.businessTelegram.lastPendingInput()
+                    if (lastPage == null) trips.maintainEnergyBoundaries()
+                    else if (!settings.isTelegramEnabled() && !telegramPageQueued.get()) {
+                        trips.maintainEnergyBoundaries(
+                            com.bydcollector.collector.data.trips.TripEnergyBoundaries.PendingPages(generation, lastPage))
+                    }
                     businessCleanupFailure = null
                     nextBusinessCleanupElapsedMs = SystemClock.elapsedRealtime() + 30_000L
                 } catch (error: Exception) {
@@ -2027,7 +2069,7 @@ class CollectorService : Service() {
                 checkHistoryOwner()
                 application.withBusinessDatabaseRead {
                     check(selectedStore.businessInputGeneration() == generation) { "Telegram history generation changed" }
-                    selectedStore.telegramReplaySeedBefore(onId)
+                    selectedStore.telegramReplaySeedBefore(onId, page.entries.first().inputId)
                 }
             }
         ) { boot, throughElapsed, afterId ->
@@ -2040,8 +2082,7 @@ class CollectorService : Service() {
                         check(businessStore === selectedStore && selectedStore.businessInputGeneration() == generation) {
                             "Main businessStore changed during Telegram history recovery"
                         }
-                        selectedStore.historicalBusinessInputPage(boot, 0L, throughElapsed, after, 512)
-                            .inputs.filter { it.id <= frontier }
+                        selectedStore.telegramHistory(boot, throughElapsed, after, frontier)
                             .map(selectedStore::loadBusinessInputDelta)
                     }
                     if (history.isEmpty()) break
@@ -2584,7 +2625,8 @@ class CollectorService : Service() {
                     }
                 }
             }
-            com.bydcollector.collector.data.local.BusinessRuntimeStorage.completeLegacyReplay(businessStore)
+            BusinessRuntimeStorage.completeLegacyReplay(businessStore)
+            refreshMainHandoff(businessStore)
         }
         businessLegacyReady = true
         businessNormalizer.signal()
@@ -2628,10 +2670,10 @@ class CollectorService : Service() {
         val userShutdown = settings.isUserShutdownRequested()
         DirectStreamController.configureDesired(
             main = !userShutdown && mainUnavailable == null && settings.isPollingEnabled() && !settings.isMainManuallyStopped() &&
-                businessLegacyReady,
+                mainOwnerReady,
             secondary = !userShutdown && settings.isDebugPollingEnabled() && !settings.isDebugManuallyStopped(),
             mainAutonomous = !userShutdown && mainUnavailable == null && settings.isAutoStartEnabled() && !settings.isMainManuallyStopped() &&
-                businessLegacyReady,
+                mainOwnerReady,
             secondaryAutonomous = !userShutdown && settings.isDebugAutoStartEnabled() && !settings.isDebugManuallyStopped(),
             business = !userShutdown && (settings.isTripHistoryEnabled() || settings.isTelegramEnabled())
         )
@@ -2737,11 +2779,11 @@ class CollectorService : Service() {
     }
 
     private fun startMainIfNeeded() {
-        if (mainUnavailable != null || businessUnavailable != null && !businessLegacyReady) {
+        if (mainUnavailable != null || businessUnavailable != null && !mainOwnerReady) {
             setMainRuntime(RuntimeActionStatus.ERROR)
             return
         }
-        if (!businessLegacyReady) {
+        if (!mainOwnerReady) {
             if (settings.runtimeDemand().business) reconcileBusinessRuntime()
             else if (legacyStartPending.compareAndSet(false, true)) startupExecutor.execute {
                 try {
@@ -2797,17 +2839,21 @@ class CollectorService : Service() {
                         runOnRuntimeOwnerBlocking {
                             if (mainStartStillCurrent(startGeneration)) {
                                 sessionId = opened
-                        if (businessUnavailable == null) {
-                            businessStore.mainBusinessProjections.beginSession(LivePollSource.liveBootId,
-                                SystemClock.elapsedRealtime(), openedProjectionGeneration, opened)
-                            projectionWindowKnownClosed = false
-                        }
+                                val boot = LivePollSource.liveBootId
+                                val start = SystemClock.elapsedRealtime()
+                                if (businessUnavailable == null) {
+                                    businessStore.mainBusinessProjections.beginSession(boot, start, openedProjectionGeneration, opened)
+                                } else {
+                                    deferredMainWindows.begin(boot, start, openedProjectionGeneration, opened)
+                                }
+                                projectionWindowKnownClosed = false
                                 check(callbackNormalizer.start()) { "Main previous normalizer has not stopped" }
                                 check(mainCallbackIntake.start()) { "Main previous callback consumer has not stopped" }
                                 check(poller.start(opened)) { "Main previous worker has not stopped" }
                                 accepted = true
                                 mainPollingRunning.set(true)
-                                if (!mainBusinessProjectionWorker.isRunning()) check(mainBusinessProjectionWorker.start())
+                                if (businessUnavailable == null && !mainBusinessProjectionWorker.isRunning())
+                                    check(mainBusinessProjectionWorker.start())
                                 (applicationContext as BydCollectorApplication)
                                     .historicalEnergyCandidatesChanged(historicalEnergyGeneration)
                                 setMainRuntime(RuntimeActionStatus.RUNNING)
@@ -3549,7 +3595,12 @@ class CollectorService : Service() {
     }
 
     private fun closeMainProjectionWindow() {
-        if (projectionWindowKnownClosed || businessUnavailable != null || !::businessStore.isInitialized) return
+        if (projectionWindowKnownClosed) return
+        if (businessUnavailable != null || !::businessStore.isInitialized) {
+            deferredMainWindows.end(SystemClock.elapsedRealtime())
+            projectionWindowKnownClosed = true
+            return
+        }
         businessStore.mainBusinessProjections.endSession(LivePollSource.liveBootId, SystemClock.elapsedRealtime())
         projectionWindowKnownClosed = true
     }
@@ -4898,6 +4949,7 @@ class CollectorService : Service() {
         store = newStore
         projectionWindowKnownClosed = true
         store.useExternalBusinessOwner()
+        refreshMainHandoff(if (businessUnavailable == null) businessStore else null)
         settings = CollectorSettings(applicationContext, store)
         dashboardStateProvider = DashboardStateProvider(applicationContext, { store }, settings)
         keepAliveSupervisor.shutdown()

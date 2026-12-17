@@ -21,6 +21,8 @@ import com.bydcollector.collector.telegram.TelegramCommands
 import com.bydcollector.collector.telegram.TelegramTemplateLanguage
 import com.bydcollector.collector.data.direct.DirectFidRegistry
 import com.bydcollector.collector.data.input.BusinessInputProjection
+import com.bydcollector.collector.data.input.BusinessPage
+import com.bydcollector.collector.data.input.BusinessPageEntry
 import com.bydcollector.collector.data.input.BusinessInputReducer
 import com.bydcollector.collector.data.normalized.NormalizedSourceInput
 import com.bydcollector.collector.data.input.BusinessInputContinuity
@@ -330,6 +332,69 @@ class BusinessRuntimeMigrationTest {
         }
     }
 
+    @Test fun disabledTelegramReplaysOriginalSeedAndPageAfterIndependentRowsExpire() {
+        val context = RuntimeEnvironment.getApplication()
+        val name = "retention-main.db"
+        val journal = OperationalEventJournal(context)
+        fun open() = BusinessRuntimeStorage.open(context, journal) {
+            BusinessRuntimeStorage.migrate(it, context.getDatabasePath(name).absolutePath)
+        }
+        fun TelemetryStore.receive(sequence: Long, queue: Boolean = false): Long {
+            val batch = batch(4, sequence, 558 + sequence.toInt())
+            assertIs<CallbackImportResult.Committed>(importCallbackBatch(batch,
+                TelemetryCallbackBatch.digest(batch.encode()), CallbackDelivery.REPLAY))
+            normalizePendingCallbackPage(VehicleStateNormalizer(), 64)
+            val refs = pendingBusinessInputs()
+            val delta = loadBusinessInputDelta(refs.single())
+            val page = BusinessPage(businessInputGeneration(), "boot", refs.map {
+                BusinessPageEntry(it.id, it.sourceIdentity, null, false, null)
+            })
+            completeBusinessPage(page.generation, refs, BusinessInputProjection.incoming(delta),
+                delta.continuityUpdates, emptyList(), telegramWork = BusinessTelegramQueue.Work(
+                    page, emptyList(), if (queue) "enabled-before-stop" else BusinessTelegramQueue.OFF))
+            return refs.single().id
+        }
+        fun expire(store: TelemetryStore, disabled: Boolean) = BusinessRetention.advance(store.businessDatabase(),
+            System.currentTimeMillis() + BusinessRetention.TTL + 1, telegramDisabled = disabled)
+        try {
+            TelemetryDatabaseHelper(context, name).use { it.writableDatabase }
+            val original = open().use { store ->
+                BusinessRuntimeStorage.completeLegacyReplay(store)
+                store.receive(1)
+                expire(store, false)
+                val prefix = store.receive(2)
+                val first = store.receive(3, queue = true)
+                store.receive(4)
+                assertEquals(first, store.businessTelegram.lastPendingInput())
+                val seed = store.telegramReplaySeedBefore(null, first)
+                assertTrue(seed.inputs.isNotEmpty())
+                expire(store, false)
+                assertEquals(3, store.businessInputEventHistory().size)
+                expire(store, true)
+                assertEquals(listOf(prefix, first), store.businessInputEventHistory().map { it.id })
+                seed
+            }
+            open().use { store ->
+                val page = assertNotNull(store.businessTelegram.next()).page
+                val first = page.entries.first().inputId
+                val seed = store.telegramReplaySeedBefore(null, first)
+                assertEquals(original, seed)
+                val prefix = store.telegramHistory("boot", 1000, seed.afterId, first - 1)
+                assertEquals(560, store.loadBusinessInputDelta(prefix.single()).callbackEvent?.rawBits)
+                val refs = store.businessInputEventHistory(first - 1, 1)
+                page.requireReferences(refs)
+                assertEquals(561, store.loadBusinessInputDelta(refs.single()).callbackEvent?.rawBits)
+                store.businessTelegram.acknowledge(page.key)
+                assertNull(store.businessTelegram.lastPendingInput())
+                expire(store, false)
+                assertTrue(store.businessInputEventHistory().isEmpty())
+            }
+        } finally {
+            context.deleteDatabase(name)
+            context.deleteDatabase(BusinessRuntimeStorage.DATABASE_NAME)
+        }
+    }
+
     @Test fun cutoverPreservesPendingIdentitiesAndNewEventsWithoutRecordingSession() {
         val context = RuntimeEnvironment.getApplication()
         val sourceName = "business-source.db"
@@ -384,7 +449,10 @@ class BusinessRuntimeMigrationTest {
                     BusinessRetention.prepare(db)
                     reopened.businessTelegram.prepare()
                     reopened.mainBusinessProjections.prepare()
+                    assertFalse(BusinessRuntimeStorage.confirmMainHandoff(source, reopened))
+                    assertFalse(BusinessRuntimeStorage.confirmMainHandoff(source, null))
                     BusinessRuntimeStorage.completeLegacyReplay(reopened)
+                    assertTrue(BusinessRuntimeStorage.confirmMainHandoff(source, reopened))
                     val expiry = db.rawQuery("SELECT MAX(completed_at_ms) FROM business_input_receipts", null)
                         .use { it.moveToFirst(); it.getLong(0) } + BusinessRetention.TTL
                     BusinessRetention.advance(db, expiry - 1)
@@ -395,6 +463,11 @@ class BusinessRuntimeMigrationTest {
                     assertEquals(callback, reopened.loadBusinessInputDelta(pending.last()).callbackEvent)
                 }
                 open(targetName, 4).use { reopened ->
+                    open(sourceName).use { main ->
+                        assertTrue(BusinessRuntimeStorage.confirmMainHandoff(main, null))
+                        BusinessRuntimeStorage.invalidateMainHandoff(main)
+                        assertFalse(BusinessRuntimeStorage.confirmMainHandoff(main, null))
+                    }
                     val db = reopened.businessDatabase()
                     BusinessRetention.advance(db, System.currentTimeMillis() + BusinessRetention.TTL)
                     assertTrue(reopened.businessInputEventHistory().isEmpty())

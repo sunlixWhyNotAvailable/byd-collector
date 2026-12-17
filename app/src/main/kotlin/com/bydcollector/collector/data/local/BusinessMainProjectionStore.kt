@@ -44,6 +44,27 @@ internal data class MainBusinessProjection(val destinationGeneration: String, va
     }
 }
 
+/** Only used while BUSINESS is unavailable, on the runtime owner thread. */
+internal class DeferredMainWindows {
+    private data class Window(val boot: String, val start: Long, val generation: String, val session: Long,
+                              var stop: Long? = null)
+    private val windows = ArrayDeque<Window>()
+
+    fun begin(boot: String, elapsed: Long, generation: String, session: Long) {
+        windows.addLast(Window(boot, elapsed, generation, session))
+    }
+
+    fun end(elapsed: Long) { windows.lastOrNull()?.stop = elapsed }
+
+    fun attach(target: BusinessMainProjectionStore) {
+        while (windows.isNotEmpty()) {
+            val window = windows.first()
+            target.beginSession(window.boot, window.start, window.generation, window.session, window.stop)
+            windows.removeFirst()
+        }
+    }
+}
+
 /** Durable handoff; Main failure cannot own the business-event acknowledgement. */
 internal class BusinessMainProjectionStore(private val database: () -> SQLiteDatabase) {
     @Volatile private var configured: SQLiteDatabase? = null
@@ -68,13 +89,13 @@ internal class BusinessMainProjectionStore(private val database: () -> SQLiteDat
         return db
     }
 
-    fun beginSession(boot: String, elapsed: Long, generation: String, session: Long) {
+    fun beginSession(boot: String, elapsed: Long, generation: String, session: Long, stop: Long? = null) {
         val db = prepare()
         db.beginTransaction()
         try {
             endSession(boot, elapsed)
-            db.execSQL("INSERT INTO business_main_windows(boot,start_ms,generation,main_session) VALUES (?,?,?,?)",
-                arrayOf(boot, elapsed, generation, session))
+            db.execSQL("INSERT INTO business_main_windows(boot,start_ms,generation,main_session,stop_ms) VALUES (?,?,?,?,?)",
+                arrayOf(boot, elapsed, generation, session, stop))
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
     }

@@ -117,5 +117,6 @@ data class StorageCutoverJournal(
     /** Exact filename opened after the archive operation. */
     val targetDatabaseName: String = sourceDatabaseName,
     /** -1 means unreadable source; older journals drained the queue before cutover. */
-    val pendingEnergyCount: Long = 0L
+    val pendingEnergyCount: Long = 0L,
+    val sourceMainGeneration: String? = null
 )

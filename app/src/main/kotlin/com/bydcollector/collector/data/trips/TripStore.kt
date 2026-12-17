@@ -144,17 +144,18 @@ class TripStore(private val helper: TripDatabaseHelper) : AutoCloseable, EnergyR
     internal fun energyBoundarySignature(): Pair<Long, Long> = TripEnergyBoundaries.signature(readableDb)
 
     private var boundaryPruneNeeded = true
+    private var lastProtectedPages: TripEnergyBoundaries.PendingPages? = null
 
     @Synchronized
-    internal fun maintainEnergyBoundaries() {
-        if (!boundaryPruneNeeded || pendingBusinessPage() != null) return
+    internal fun maintainEnergyBoundaries(pending: TripEnergyBoundaries.PendingPages? = null) {
+        if ((!boundaryPruneNeeded && lastProtectedPages == pending) || pendingBusinessPage() != null) return
         val db = writableDb
         var primary: Throwable? = null
         try {
             db.beginTransaction()
             try {
-            pruneEnergyBoundaries(db)
-            db.setTransactionSuccessful()
+                pruneEnergyBoundaries(db, pending)
+                db.setTransactionSuccessful()
             } catch (error: Throwable) { primary = error; throw error }
             finally {
                 try { db.endTransaction() }
@@ -164,10 +165,11 @@ class TripStore(private val helper: TripDatabaseHelper) : AutoCloseable, EnergyR
         } catch (error: Throwable) { boundaryPruneNeeded = true; throw error }
     }
 
-    private fun pruneEnergyBoundaries(db: SQLiteDatabase) {
+    private fun pruneEnergyBoundaries(db: SQLiteDatabase, pending: TripEnergyBoundaries.PendingPages?) {
         if (db.rawQuery("SELECT 1 FROM trip_completion_outbox LIMIT 1", null).use { it.moveToFirst() }) return
         val state = readEnergyRuntimeRow()?.let { EnergyStateCodec.decodeState(it.stateJson) }
-        TripEnergyBoundaries.prune(db, state?.takeIf { it.active }?.powerSessionId)
+        TripEnergyBoundaries.prune(db, state?.takeIf { it.active }?.powerSessionId, pending)
+        lastProtectedPages = pending
         boundaryPruneNeeded = false
     }
 

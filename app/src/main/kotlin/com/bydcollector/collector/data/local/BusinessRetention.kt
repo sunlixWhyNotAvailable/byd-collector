@@ -26,6 +26,8 @@ internal object BusinessRetention {
         db.execSQL("CREATE TABLE IF NOT EXISTS business_retention(id INTEGER PRIMARY KEY CHECK(id=1), scanned INTEGER NOT NULL, removed INTEGER NOT NULL)")
         db.execSQL("INSERT OR IGNORE INTO business_retention VALUES(1,0,0)")
         db.execSQL("CREATE TABLE IF NOT EXISTS business_cuts(frontier INTEGER PRIMARY KEY, completed INTEGER NOT NULL)")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS business_telegram_history(
+            after_id INTEGER PRIMARY KEY, through_id INTEGER NOT NULL)""")
         snapshots.forEach { (source, _) ->
             db.execSQL("CREATE TABLE IF NOT EXISTS cut_$source AS SELECT 0 AS frontier, * FROM $source WHERE 0")
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_cut_$source ON cut_$source(frontier)")
@@ -51,12 +53,45 @@ internal object BusinessRetention {
         db.execSQL("DELETE FROM business_usage WHERE id <= (SELECT MAX(id) FROM business_usage)-768")
     }
 
+    // Archived projections already contain the complete payload. They remain in BUSINESS for diagnosis.
+    fun hasBlockingProjection(db: SQLiteDatabase, archived: Set<String>): Boolean =
+        db.rawQuery("SELECT DISTINCT destination_generation FROM business_main_projections", null).use { cursor ->
+            while (cursor.moveToNext()) if (cursor.getString(0) !in archived) return@use true
+            false
+        }
+
+    // Initial detector recovery reads the history preceding a page. Keep its original replay
+    // floor and both seeds even when the normal 48-hour frontier moves beyond that page.
+    private fun protectTelegramHistory(db: SQLiteDatabase, floor: Long) {
+        val through = db.scalar("""SELECT COALESCE(MAX(last_input),0) FROM business_telegram_pages
+            WHERE activation IS NOT NULL""")
+        if (through <= floor || through <= db.scalar(
+                "SELECT COALESCE(MAX(through_id),0) FROM business_telegram_history")) return
+        db.execSQL("INSERT INTO business_telegram_history VALUES(?,?)", arrayOf(floor, through))
+        // Non-negative frontiers belong to regular snapshots. Zero is a valid initial floor.
+        for ((source, seed) in snapshots) {
+            db.execSQL("INSERT INTO cut_$source SELECT ${-floor - 1},* FROM $seed")
+        }
+    }
+
+    private fun releaseAcknowledgedHistory(db: SQLiteDatabase) {
+        val released = db.rawQuery("""SELECT after_id FROM business_telegram_history h
+            WHERE NOT EXISTS (SELECT 1 FROM business_telegram_pages p WHERE p.activation IS NOT NULL
+                AND p.first_input>h.after_id AND p.first_input<=h.through_id) ORDER BY after_id LIMIT 1""", null)
+            .use { if (it.moveToFirst()) it.getLong(0) else return }
+        // Revisit skipped rows through the same bounded, receipt-checked sweep.
+        db.execSQL("UPDATE business_retention SET scanned=MIN(scanned,$released)")
+        snapshots.keys.forEach { db.execSQL("DELETE FROM cut_$it WHERE frontier=${-released - 1}") }
+        db.execSQL("DELETE FROM business_telegram_history WHERE after_id=$released")
+    }
+
     /** Only called at a closed, fully consumed frontier with exclusive access to history. */
-    fun advance(db: SQLiteDatabase, now: Long, isolatedInputs: List<LongRange> = emptyList()): Long {
+    fun advance(db: SQLiteDatabase, now: Long, isolatedInputs: List<LongRange> = emptyList(),
+                archived: Set<String> = emptySet(), telegramDisabled: Boolean = false): Long {
         db.beginTransactionNonExclusive()
         var primary: Throwable? = null
         try {
-            val result = step(db, now, isolatedInputs)
+            val result = step(db, now, isolatedInputs, archived, telegramDisabled)
             db.setTransactionSuccessful()
             return result
         } catch (error: Throwable) {
@@ -67,14 +102,16 @@ internal object BusinessRetention {
         }
     }
 
-    private fun step(db: SQLiteDatabase, now: Long, isolatedInputs: List<LongRange>): Long {
+    private fun step(db: SQLiteDatabase, now: Long, isolatedInputs: List<LongRange>, archived: Set<String>,
+                     telegramDisabled: Boolean): Long {
         check(db.scalar("SELECT COUNT(*) FROM business_legacy_replay") == 1L)
         val completed = db.scalar("SELECT completed_input_id FROM business_input_meta")
         if (completed <= 0) return TTL
         if (db.scalar("SELECT EXISTS(SELECT 1 FROM business_input_journal WHERE id>$completed)") != 0L ||
-            db.scalar("SELECT EXISTS(SELECT 1 FROM business_telegram_pages WHERE activation IS NOT NULL)") != 0L ||
-            db.scalar("SELECT EXISTS(SELECT 1 FROM business_main_projections)") != 0L) return 60_000L
+            (!telegramDisabled && db.scalar("SELECT EXISTS(SELECT 1 FROM business_telegram_pages WHERE activation IS NOT NULL)") != 0L) ||
+            hasBlockingProjection(db, archived)) return 60_000L
 
+        releaseAcknowledgedHistory(db)
         var floor = db.scalar("SELECT retired_input_id FROM business_input_meta")
         val scanned = db.scalar("SELECT scanned FROM business_retention")
         check(scanned <= floor && floor <= completed)
@@ -99,13 +136,14 @@ internal object BusinessRetention {
                 return if (oldest == 0L) TTL else (oldest + TTL - now).coerceIn(1L, TTL)
             }
             check(eligible in (floor + 1)..completed)
+            if (telegramDisabled) protectTelegramHistory(db, floor)
             for ((source, target) in snapshots) {
                 val columns = db.rawQuery("PRAGMA table_info($target)", null).use { c ->
                     buildList { while (c.moveToNext()) add(c.getString(1)) }.joinToString(",")
                 }
                 db.execSQL("DELETE FROM $target")
                 db.execSQL("INSERT INTO $target($columns) SELECT $columns FROM cut_$source WHERE frontier=$eligible")
-                db.execSQL("DELETE FROM cut_$source WHERE frontier<=$eligible")
+                db.execSQL("DELETE FROM cut_$source WHERE frontier BETWEEN 0 AND $eligible")
             }
             db.execSQL("UPDATE business_input_meta SET retired_input_id=$eligible")
             db.execSQL("DELETE FROM business_cuts WHERE frontier<=$eligible")
@@ -129,6 +167,8 @@ internal object BusinessRetention {
             FROM business_input_journal j LEFT JOIN raw_callback_events e ON e.id=j.raw_ref_id
             WHERE $range AND j.ok=1 AND j.error_category IS NULL AND
             (j.input_kind='timer' OR (j.input_kind='callback' AND e.raw_bytes IS NULL AND e.id IS NOT NULL))
+            AND NOT EXISTS(SELECT 1 FROM business_telegram_history h
+                WHERE j.id>h.after_id AND j.id<=h.through_id)
             AND NOT EXISTS(SELECT 1 FROM business_telegram_pages p
                 WHERE j.id BETWEEN p.first_input AND p.last_input)""", null).use { cursor ->
             val pinned = isolatedInputs.filter { it.last > scanned && it.first <= to }

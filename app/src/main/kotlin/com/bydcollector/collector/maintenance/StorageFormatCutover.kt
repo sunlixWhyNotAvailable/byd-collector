@@ -388,7 +388,8 @@ internal class StorageFormatCutoverCoordinator(
                         archivePath = journal.archivePath), synchronous = true)) return false
             }
             if (runCatching { settings.setCutoverArchiveStoragePending(true) }.isFailure) return false
-            return runCatching { settings.clearStorageCutoverJournal() }.getOrDefault(false)
+            val completed = journal.sourceMainGeneration.takeIf { family == MAIN_FAMILY && journal.manual }
+            return settings.clearStorageCutoverJournal(completedMainGeneration = completed)
         }
         if (recoveryAction != StorageCutoverRecovery.Action.RESTORE_ARCHIVE || archivedFiles.isEmpty()) return false
         return StorageCutoverRecovery.execute(

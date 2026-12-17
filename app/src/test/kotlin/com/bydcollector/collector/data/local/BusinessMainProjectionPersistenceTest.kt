@@ -30,12 +30,13 @@ class BusinessMainProjectionPersistenceTest {
                 NormalizedObservation(NormalizedFieldCatalog.locationLongitude, NormalizedValue(NormalizedValueType.NUMBER, number = 30.4),
                     NormalizedQuality.OK, null, "android_gps", "2026-12-10T12:00:00Z")
             )
-            val routes = business.mainBusinessProjections
-            routes.beginSession("boot", 100L, destination, 1L)
-            routes.endSession("boot", 200L)
             business.close()
+            val waiting = DeferredMainWindows()
+            waiting.begin("boot", 100L, destination, 1L)
+            waiting.end(200L)
+            waiting.begin("boot", 300L, destination, 2L)
             business = open(names[0], 4)
-            business.mainBusinessProjections.beginSession("boot", 300L, destination, 2L)
+            waiting.attach(business.mainBusinessProjections)
             // A delayed mixed page. Only the first pair belongs to a running session.
             business.applyBusinessObservations(listOf(100L, 200L, 299L).flatMap { time ->
                 observations.map { it.copy(acquisitionBoot = "boot", acquisitionElapsedMs = time) }
@@ -46,6 +47,10 @@ class BusinessMainProjectionPersistenceTest {
             val retained = assertNotNull(business.mainBusinessProjections.next(destination))
             assertEquals(observations, retained.observations())
             open(names[2]).use { other ->
+                val db = business.businessDatabase()
+                assertTrue(BusinessRetention.hasBlockingProjection(db, setOf(other.businessInputGeneration())))
+                assertFalse(BusinessRetention.hasBlockingProjection(db, setOf(destination)))
+                assertEquals(retained, business.mainBusinessProjections.next(destination))
                 assertNull(business.mainBusinessProjections.next(other.businessInputGeneration()))
                 assertFailsWith<IllegalStateException> { other.applyMainBusinessProjection(retained) }
                 assertEquals(0L, history(other))

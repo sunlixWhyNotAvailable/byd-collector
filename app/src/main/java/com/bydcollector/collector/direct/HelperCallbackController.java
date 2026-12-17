@@ -732,10 +732,10 @@ final class HelperCallbackController implements AutoCloseable {
                         TelemetryCallbackBatch.Event seed = new TelemetryCallbackBatch.Event(lineage.recordSequence,
                             row.dev, row.fid, row.tx == CollectorHelperProtocol.AUTO_TX_FLOAT ? 2 : 1,
                             actual.raw, null, readCompletedWallMs, readCompletedElapsedMs, null, "usable");
-                        TelemetryCallbackQueue.OfferResult offered = queues[stream].offerDetailed(seed, epochs[stream],
-                            inFlightBytes[stream] + host.liveBytes(stream));
-                        if (offered != TelemetryCallbackQueue.OfferResult.ACCEPTED) {
-                            scheduleSeedRetry(stream, row, state, readCompletedElapsedMs);
+                        if (!state.offerBusinessSeed(queues[stream], seed, epochs[stream],
+                            inFlightBytes[stream] + host.liveBytes(stream), reason)) {
+                            scheduleAddress(stream, row, state.nextDueElapsedMs);
+                            nextDue = Math.min(nextDue, state.nextDueElapsedMs);
                             continue;
                         }
                         scheduleFlushLocked(stream, 0L);
@@ -878,11 +878,7 @@ final class HelperCallbackController implements AutoCloseable {
     private void scheduleSeedRetry(
         int stream, CollectorHelperDaemon.Address row, AcquisitionState state, long nowElapsedMs
     ) {
-        if (state.seedAttempts <= 0 || state.seedAttempts > SEED_RETRY_DELAYS_MS.length) {
-            state.nextDueElapsedMs = Long.MAX_VALUE;
-        } else {
-            state.nextDueElapsedMs = saturatedAdd(nowElapsedMs, SEED_RETRY_DELAYS_MS[state.seedAttempts - 1]);
-        }
+        state.nextDueElapsedMs = state.retryDeadline(nowElapsedMs);
         scheduleAddress(stream, row, state.nextDueElapsedMs);
     }
 
@@ -2829,7 +2825,21 @@ final class HelperCallbackController implements AutoCloseable {
         }
     }
 
-    private static final class AcquisitionState {
+    static final class AcquisitionState {
+        private long retryDeadline(long now) {
+            return seedAttempts <= 0 || seedAttempts > SEED_RETRY_DELAYS_MS.length
+                ? Long.MAX_VALUE : saturatedAdd(now, SEED_RETRY_DELAYS_MS[seedAttempts - 1]);
+        }
+
+        boolean offerBusinessSeed(TelemetryCallbackQueue queue, TelemetryCallbackBatch.Event seed,
+                                  long epoch, long reserved, String reason) {
+            if (queue.offerDetailed(seed, epoch, reserved) == TelemetryCallbackQueue.OfferResult.ACCEPTED) return true;
+            if (seedAttempts <= SEED_RETRY_DELAYS_MS.length) seedAttempts++;
+            nextSeedReason = seedReason(this);
+            nextDueElapsedMs = "trip_boundary_seed".equals(reason) ? Long.MAX_VALUE : retryDeadline(seed.receivedElapsedMs);
+            return false;
+        }
+
         boolean sourceAvailable;
         boolean seededOnce;
         int seedAttempts;

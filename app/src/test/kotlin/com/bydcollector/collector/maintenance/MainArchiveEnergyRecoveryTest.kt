@@ -21,6 +21,12 @@ class MainArchiveEnergyRecoveryTest {
         val context = RuntimeEnvironment.getApplication()
         val source = context.getDatabasePath(TelemetryDatabaseHelper.DATABASE_NAME)
         val settings = CollectorSettings(context)
+        val generation = TelemetryDatabaseHelper(context).use { helper ->
+            helper.writableDatabase.rawQuery("SELECT generation FROM business_input_meta", null).use {
+                assertTrue(it.moveToFirst())
+                it.getString(0)
+            }
+        }
         val expected = TelemetryDatabaseHelper(context).use { helper ->
             listOf(receipt(10), receipt(20, nullableInput = true))
                 .forEach { helper.writableDatabase.insertOrThrow(TABLE, null, it) }
@@ -35,14 +41,16 @@ class MainArchiveEnergyRecoveryTest {
         val journal = StorageCutoverJournal(TelemetryDatabaseHelper.SCHEMA_FAMILY,
             archived.archiveDirectory.absolutePath, StorageCutoverRecovery.PHASE_CREATING,
             StorageFormat.COMPACT_V2, manual = true, sourceNames = sourceNames,
-            sourceDatabaseName = source.name, pendingEnergyCount = 2L)
+            sourceDatabaseName = source.name, pendingEnergyCount = 2L, sourceMainGeneration = generation)
         assertTrue(settings.setStorageCutoverJournal(journal))
         assertEquals(journal, settings.storageCutoverJournal())
+        assertTrue(settings.archivedMainGenerations().isEmpty())
         TelemetryDatabaseHelper(context).use { it.writableDatabase }
 
         // Durable CREATING input is what a process restart sees before receipt import.
         assertTrue(StorageFormatCutoverCoordinator(context, settings).ensureMainReady())
         assertNull(settings.storageCutoverJournal())
+        assertEquals(setOf(generation), CollectorSettings(context).archivedMainGenerations())
         TelemetryDatabaseHelper(context).use { helper ->
             assertEquals(expected, rows(helper.readableDatabase))
             DeferredEnergyArchive.restore(oldFile, helper.writableDatabase, 2L)
@@ -90,6 +98,7 @@ class MainArchiveEnergyRecoveryTest {
         assertTrue(StorageFormatCutoverCoordinator(context, settings).ensureMainReady())
         assertNull(settings.storageCutoverJournal())
         assertEquals(DeferredEnergyArchive.UNVERIFIED_WARNING, CollectorSettings(context).dbMaintenanceStatus().warning)
+        assertTrue(settings.archivedMainGenerations().isEmpty())
         assertContentEquals(oldBytes, oldFile.readBytes())
         assertEquals(0L, DeferredEnergyArchive.count(source))
     }

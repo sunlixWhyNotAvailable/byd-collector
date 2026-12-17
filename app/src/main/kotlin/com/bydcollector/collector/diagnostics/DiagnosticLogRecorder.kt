@@ -776,7 +776,8 @@ object DiagnosticLogRecorder {
                 }
                 val projectionsExist = db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='business_main_projections'", null).use { it.moveToFirst() }
                 if (projectionsExist) db.rawQuery("SELECT page_key,destination_generation FROM business_main_projections ORDER BY rowid LIMIT 64", null).use { cursor ->
-                    while (cursor.moveToNext()) lines += "pending_main_projection=${cursor.getString(0)} destination=${cursor.getString(1)}"
+                    val archived = CollectorSettings(context).archivedMainGenerations()
+                    while (cursor.moveToNext()) lines += "pending_main_projection=${cursor.getString(0)} destination=${cursor.getString(1)} archived=${cursor.getString(1) in archived}"
                 }
                 "ok"
             }

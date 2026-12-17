@@ -103,8 +103,19 @@ internal object TripEnergyBoundaries {
         )
     }
 
-    fun prune(db: SQLiteDatabase, activeSession: String?) {
-        if (activeSession == null) db.delete(TABLE, null, null)
+    data class PendingPages(val generation: String, val through: Long)
+
+    fun prune(db: SQLiteDatabase, activeSession: String?, pending: PendingPages?) {
+        if (pending != null) {
+            // Only a session that started strictly after the last queued input is independent.
+            // Older sessions, legacy IDs and other generations remain available for replay.
+            val prefix = "energy:business:${pending.generation}:"
+            for (session in sessions(db)) {
+                if (session == activeSession || !session.startsWith(prefix)) continue
+                val started = session.removePrefix(prefix).toLongOrNull() ?: continue
+                if (started > pending.through) db.delete(TABLE, "session_id=?", arrayOf(session))
+            }
+        } else if (activeSession == null) db.delete(TABLE, null, null)
         else db.delete(TABLE, "session_id<>?", arrayOf(activeSession))
     }
 

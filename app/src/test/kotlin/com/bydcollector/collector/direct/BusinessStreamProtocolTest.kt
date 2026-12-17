@@ -7,6 +7,25 @@ import kotlin.test.assertTrue
 import com.bydcollector.collector.direct.CollectorHelperProtocol as P
 
 class BusinessStreamProtocolTest {
+    @Test fun saturatedBusinessQueueConsumesSeedBudgetAndLeavesBoundaryOneShot() {
+        val queue = TelemetryCallbackQueue(4, "boot", "generation", 7)
+        fun offer(state: HelperCallbackController.AcquisitionState, at: Long, reason: String) {
+            val value = TelemetryCallbackBatch.Event(at, 1009, 1145045000, 1, 558, null, at, at, null, "usable")
+            assertEquals(false, state.offerBusinessSeed(queue, value, 3, TelemetryCallbackQueue.MAX_RETAINED_BYTES, reason))
+        }
+        val state = HelperCallbackController.AcquisitionState()
+        offer(state, 100, "initial_seed")
+        assertEquals(600L, state.nextDueElapsedMs)
+        offer(state, 600, "initial_seed")
+        assertEquals(2100L, state.nextDueElapsedMs)
+        offer(state, 2100, "initial_seed")
+        assertEquals(Long.MAX_VALUE, state.nextDueElapsedMs)
+        assertEquals(3, state.seedAttempts)
+        val boundary = HelperCallbackController.AcquisitionState()
+        offer(boundary, 2200, "trip_boundary_seed")
+        assertEquals(Long.MAX_VALUE, boundary.nextDueElapsedMs)
+    }
+
     @Test fun measuredBusinessReadsHaveTheirOwnDiagnosticWindow() {
         // Clock values are calculation inputs; this checks stream accounting, not CPU measurement.
         val window = com.bydcollector.collector.diagnostics.BoundedProcessWindow({ 1000L }, { 0L })

@@ -1235,7 +1235,8 @@ class CollectorSettings(
             KEY_STORAGE_CUTOVER_JOURNAL_SOURCE_NAMES,
             KEY_STORAGE_CUTOVER_JOURNAL_SOURCE_DATABASE_NAME,
             KEY_STORAGE_CUTOVER_JOURNAL_TARGET_DATABASE_NAME,
-            KEY_STORAGE_CUTOVER_JOURNAL_PENDING_ENERGY_COUNT
+            KEY_STORAGE_CUTOVER_JOURNAL_PENDING_ENERGY_COUNT,
+            KEY_STORAGE_CUTOVER_JOURNAL_MAIN_GENERATION
         )
         if (runCatching { journalKeys.none(prefs::contains) }.getOrDefault(false)) return null
         fun journalString(key: String): String? = runCatching { prefs.getString(key, null) }.getOrNull()
@@ -1260,7 +1261,8 @@ class CollectorSettings(
             sourceDatabaseName = journalString(KEY_STORAGE_CUTOVER_JOURNAL_SOURCE_DATABASE_NAME).orEmpty(),
             targetDatabaseName = journalString(KEY_STORAGE_CUTOVER_JOURNAL_TARGET_DATABASE_NAME).orEmpty(),
             pendingEnergyCount = runCatching { prefs.getLong(KEY_STORAGE_CUTOVER_JOURNAL_PENDING_ENERGY_COUNT, 0L) }
-                .getOrDefault(Long.MIN_VALUE)
+                .getOrDefault(Long.MIN_VALUE),
+            sourceMainGeneration = journalString(KEY_STORAGE_CUTOVER_JOURNAL_MAIN_GENERATION)
         )
     }
 
@@ -1274,12 +1276,20 @@ class CollectorSettings(
             putString(KEY_STORAGE_CUTOVER_JOURNAL_SOURCE_DATABASE_NAME, journal.sourceDatabaseName)
             putString(KEY_STORAGE_CUTOVER_JOURNAL_TARGET_DATABASE_NAME, journal.targetDatabaseName)
             putLong(KEY_STORAGE_CUTOVER_JOURNAL_PENDING_ENERGY_COUNT, journal.pendingEnergyCount)
+            putString(KEY_STORAGE_CUTOVER_JOURNAL_MAIN_GENERATION, journal.sourceMainGeneration)
             journal.archivePath?.let { putString(KEY_STORAGE_CUTOVER_JOURNAL_ARCHIVE_PATH, it) }
                 ?: remove(KEY_STORAGE_CUTOVER_JOURNAL_ARCHIVE_PATH)
         }.commit()
 
-    fun clearStorageCutoverJournal(): Boolean =
-        prefs.edit()
+    fun archivedMainGenerations(): Set<String> = prefs.getStringSet(KEY_ARCHIVED_MAIN_GENERATIONS, emptySet()).orEmpty()
+
+    fun clearStorageCutoverJournal(completedMainGeneration: String? = null): Boolean =
+        prefs.edit().apply {
+            if (!completedMainGeneration.isNullOrBlank()) {
+                putStringSet(KEY_ARCHIVED_MAIN_GENERATIONS, archivedMainGenerations() + completedMainGeneration)
+            }
+        }
+            .remove(KEY_STORAGE_CUTOVER_JOURNAL_MAIN_GENERATION)
             .remove(KEY_STORAGE_CUTOVER_JOURNAL_FAMILY)
             .remove(KEY_STORAGE_CUTOVER_JOURNAL_ARCHIVE_PATH)
             .remove(KEY_STORAGE_CUTOVER_JOURNAL_PHASE)
@@ -1869,6 +1879,8 @@ class CollectorSettings(
         const val KEY_STORAGE_CUTOVER_JOURNAL_SOURCE_DATABASE_NAME = "storageCutoverJournalSourceDatabaseName"
         const val KEY_STORAGE_CUTOVER_JOURNAL_TARGET_DATABASE_NAME = "storageCutoverJournalTargetDatabaseName"
         const val KEY_STORAGE_CUTOVER_JOURNAL_PENDING_ENERGY_COUNT = "storageCutoverJournalPendingEnergyCount"
+        private const val KEY_STORAGE_CUTOVER_JOURNAL_MAIN_GENERATION = "storageCutoverJournalMainGeneration"
+        private const val KEY_ARCHIVED_MAIN_GENERATIONS = "archivedMainGenerations"
         const val KEY_STORAGE_CUTOVER_ARCHIVE_PENDING = "storageCutoverArchivePending"
         const val DB_MAINTENANCE_RECOVERY_GRACE_MS = 15_000L
         const val DEFAULT_ARCHIVE_STORAGE_LIMIT_GB = 2

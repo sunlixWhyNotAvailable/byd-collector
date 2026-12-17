@@ -617,7 +617,9 @@ class TelemetryStore(
 
     internal fun initialBusinessContinuity() = businessInputStore.initialContinuity()
 
-    internal fun telegramReplaySeedBefore(onId: Long?) = businessInputStore.replaySeedBefore(onId)
+    internal fun telegramReplaySeedBefore(onId: Long?, firstInput: Long) = businessInputStore.replaySeedBefore(onId, firstInput)
+    internal fun telegramHistory(boot: String, elapsed: Long, after: Long, through: Long) =
+        businessInputStore.telegramHistory(boot, elapsed, after, through)
 
     fun loadBusinessInputContinuityCheckpoint(): Map<String, BusinessInputContinuity> =
         businessInputStore.loadBusinessInputContinuityCheckpoint()

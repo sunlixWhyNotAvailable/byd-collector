@@ -192,10 +192,23 @@ class TripEnergyRuntimeMirrorTest {
                         candidate.syncEnergyBoundariesFrom(store) {}
                         assertEquals(retained, candidate.energyAtBoundary(aId, "boot", 2_500L, 3_000L))
                         store.acknowledgeBusinessPage(assertNotNull(store.pendingBusinessPage()).key)
+                        val pending = TripEnergyBoundaries.PendingPages("multi", 3L)
+                        store.maintainEnergyBoundaries(pending)
+                        assertEquals(retained, store.energyAtBoundary(aId, "boot", 2_500L, 3_000L))
+                        assertNotNull(store.energyAtBoundary(bId, "boot", 4_500L, 5_000L))
+                        val coordinator = EnergySessionCoordinator(store)
+                        val stop = assertNotNull(coordinator.process(receipt(6, false)).snapshot)
+                        assertTrue(coordinator.confirmProjected(stop.snapshotId))
+                        store.maintainEnergyBoundaries(pending)
+                        assertEquals(retained, store.energyAtBoundary(aId, "boot", 2_500L, 3_000L))
+                        assertNull(store.energyAtBoundary(bId, "boot", 4_500L, 5_000L))
+                        candidate.syncEnergyBoundariesFrom(store) {}
+                        assertEquals(retained, candidate.energyAtBoundary(aId, "boot", 2_500L, 3_000L))
+                        assertNull(candidate.energyAtBoundary(bId, "boot", 4_500L, 5_000L))
                         store.maintainEnergyBoundaries()
                         candidate.syncEnergyBoundariesFrom(store) {}
                         assertNull(candidate.energyAtBoundary(aId, "boot", 2_500L, 3_000L))
-                        assertNotNull(candidate.energyAtBoundary(bId, "boot", 4_500L, 5_000L))
+                        assertNull(candidate.energyAtBoundary(bId, "boot", 4_500L, 5_000L))
                     }
                 } finally { context.deleteDatabase(candidateName) }
             }

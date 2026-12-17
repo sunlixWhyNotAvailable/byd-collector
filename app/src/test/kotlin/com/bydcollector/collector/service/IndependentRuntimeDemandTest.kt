@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import com.bydcollector.collector.data.direct.DirectHelperOwnerMode
 import com.bydcollector.collector.data.remote.DirectTelemetryClient
+import com.bydcollector.collector.ui.RuntimeActionStatus
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -14,6 +15,25 @@ import kotlin.test.*
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class)
 class IndependentRuntimeDemandTest {
+    @Test fun startupFailureRespectsTheLatestPersistedMainRequest() {
+        val context = RuntimeEnvironment.getApplication()
+        val settings = CollectorSettings(context)
+        fun status() = CollectorSettings(context).mainStatusAfterInitFailure()
+        settings.setAutoStartEnabled(false)
+        settings.setTripHistoryEnabled(true)
+        assertEquals(RuntimeActionStatus.STOPPED, status())
+        settings.setPollingEnabled(true)
+        assertEquals(RuntimeActionStatus.ERROR, status())
+        settings.setMainManuallyStopped(true)
+        settings.setPollingEnabled(false)
+        settings.setAutoStartEnabled(true)
+        assertEquals(RuntimeActionStatus.STOPPED, status())
+        settings.setMainManuallyStopped(false)
+        assertEquals(RuntimeActionStatus.ERROR, status())
+        assertTrue(settings.setUserShutdownRequested(true))
+        assertEquals(RuntimeActionStatus.STOPPED, status())
+    }
+
     @Test fun featureDemandAndShutdownPersistIndependentlyOfRecordingSwitches() {
         val context = RuntimeEnvironment.getApplication()
         val preferences = context.getSharedPreferences(CollectorSettings.PREFS_NAME, Context.MODE_PRIVATE)

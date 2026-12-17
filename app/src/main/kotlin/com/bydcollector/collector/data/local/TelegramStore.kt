@@ -317,12 +317,12 @@ class TelegramStore(
     }
 
     /** Called at the serialized business frontier, never before the durable Main/Trips ACK. */
-    internal fun retentionDependency(): String? {
+    internal fun retentionDependency(telegramDisabled: Boolean = false): String? {
         val db = helper.readableDatabase
         if (db.rawQuery("SELECT 1 FROM telegram_unconfirmed_business_recovery " +
                 "WHERE status NOT IN ('resolved','source_unavailable') LIMIT 1",
                 null).use { it.moveToFirst() }) return "telegram_recovery"
-        if (db.rawQuery("SELECT 1 FROM telegram_outbox LIMIT 1", null).use { it.moveToFirst() } ||
+        if ((!telegramDisabled && db.rawQuery("SELECT 1 FROM telegram_outbox LIMIT 1", null).use { it.moveToFirst() }) ||
             activeTelegramDeliveryAttempt() != null) return "telegram_delivery"
         return null
     }

@@ -70,7 +70,7 @@ class BydCollectorApplication : Application() {
             ) { target ->
                 // Acquire Main only for the initial copy. Never ATTACH a missing/unopened file.
                 withTelemetryStoreRead { source ->
-                    source.businessDatabase()
+                    com.bydcollector.collector.data.local.BusinessRuntimeStorage.invalidateMainHandoff(source)
                     com.bydcollector.collector.data.local.BusinessRuntimeStorage.migrate(
                         target, source.databaseFile().absolutePath)
                 }
@@ -671,6 +671,8 @@ class BydCollectorApplication : Application() {
             )
         }
     }
+
+    internal fun mainGenerationForMaintenance(): String? = telemetryStore?.businessInputGeneration()
 
     @Synchronized
     fun closeTelemetryStoreForMaintenance() {

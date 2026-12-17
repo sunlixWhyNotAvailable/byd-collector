@@ -48,6 +48,11 @@ internal class BusinessTelegramQueue(private val database: () -> SQLiteDatabase)
         "SELECT 1 FROM business_telegram_pages WHERE activation IS NOT NULL LIMIT 1", null
     ).use { it.moveToFirst() }
 
+    // Ordered pages never overlap. No need to decode the backlog to bound its energy dependencies.
+    fun lastPendingInput(): Long? = database().rawQuery(
+        "SELECT last_input FROM business_telegram_pages WHERE activation IS NOT NULL ORDER BY first_input DESC LIMIT 1", null
+    ).use { if (it.moveToFirst()) it.getLong(0) else null }
+
     fun next(): Work? = database().rawQuery(
         "SELECT page_key,payload,completions,activation FROM business_telegram_pages " +
             "WHERE activation IS NOT NULL ORDER BY first_input LIMIT 1", null
