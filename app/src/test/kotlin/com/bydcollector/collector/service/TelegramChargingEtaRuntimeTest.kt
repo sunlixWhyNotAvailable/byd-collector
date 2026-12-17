@@ -7,9 +7,13 @@ import com.bydcollector.collector.data.input.BusinessInputContinuity
 import com.bydcollector.collector.data.normalized.VehicleStateNormalizer
 import com.bydcollector.collector.data.polling.PollOrigin
 import com.bydcollector.collector.data.polling.PollSampleSource
+import com.bydcollector.collector.telegram.TelegramCommand
+import com.bydcollector.collector.telegram.TelegramCommandReports
+import com.bydcollector.collector.telegram.TelegramCommands
 import com.bydcollector.collector.telegram.TelegramEventType
 import com.bydcollector.collector.telegram.TelegramTemplateLanguage
 import com.bydcollector.collector.telegram.ChargingEtaSelection
+import com.bydcollector.collector.telegram.renderTelegramPayload
 import java.time.Instant
 import java.util.Date
 import java.util.Locale
@@ -56,6 +60,58 @@ class TelegramChargingEtaRuntimeTest {
             currentAmps = 0.0, qualified = true)
         assertEquals(false, stopped.state.chargingActive)
         assertEquals(WALL_BASE + 16 * SAMPLE_INTERVAL_MS, stopped.state.confirmedChargingObservedAtMs)
+    }
+
+    @Test fun firstChargingReportShowsOnlySessionThenRestoresStepAfterRestart() {
+        for (language in TelegramTemplateLanguage.entries) {
+            val config = config().copy(language = language, commandReportsEnabled = true)
+            val uk = language == TelegramTemplateLanguage.UK
+            val step = if (uk) "За крок" else "This step"
+            val duration = if (uk) "Час кроку" else "Step time"
+            val total = if (uk) "За сесію" else "Session total"
+            fun checkBlocks(text: String, both: Boolean) {
+                assertEquals(both, step in text, text)
+                assertEquals(both, duration in text, text)
+                assertTrue(total in text && (if (uk) "Час сесії" else "Session time") in text, text)
+                assertTrue("\n\n\n" !in text)
+            }
+            fun command(engine: TelegramEventEngine, soc: Double, custom: String? = null) =
+                TelegramCommandReports.render(TelegramCommand.CHARGING, custom, language, TelegramCommands.defaults(),
+                    emptyList(), null, engine.commandChargingReport(soc, 20.0, 20.0, language), emptyMap(),
+                    null, 0, chargingActive = true)
+
+            val engine = TelegramEventEngine()
+            poll(engine, config, 0, 51.0)
+            checkBlocks(command(engine, 52.0), both = false)
+            val custom = "🔋 {charge_step_added_percent}% / {charge_added_percent}%"
+            assertEquals("🔋 1% / 1%", command(engine, 52.0, custom))
+            val first = poll(engine, config, 1, 55.0).events.single()
+            checkBlocks(assertNotNull(renderTelegramPayload(first, null, language).text), both = false)
+            assertEquals("🔋 4% / 4%", renderTelegramPayload(first, custom, language).text)
+            val resumed = TelegramEventEngine(TelegramEventState.fromJson(engine.state.toJson()))
+            checkBlocks(command(resumed, 56.0), both = true)
+            val second = poll(resumed, config, 2, 60.0).events.single()
+            val text = assertNotNull(renderTelegramPayload(second, null, language).text)
+            checkBlocks(text, both = true)
+            assertTrue("$step: +5%" in text && "$total: +9%" in text, text)
+        }
+    }
+
+    @Test fun disabledProgressDoesNotConsumeFirstReportAndNewChargeStartsOver() {
+        val engine = TelegramEventEngine()
+        val config = config()
+        val disabled = config.copy(enabledEvents = emptySet(), commandReportsEnabled = true)
+        poll(engine, disabled, 0, 50.0)
+        assertTrue(poll(engine, disabled, 1, 55.0).events.isEmpty())
+        val resumed = TelegramEventEngine(TelegramEventState.fromJson(engine.state.toJson()))
+        val first = poll(resumed, config, 2, 60.0).events.single()
+        assertTrue(first.omitCurrent)
+        assertEquals("10", first.variables["charge_added_percent"])
+        assertEquals("5", first.variables["charge_step_added_percent"])
+        for (i in 3L..5L) poll(resumed, config, i, 60.0, bmsState = 2, currentAmps = 0.0)
+        assertNull(resumed.state.chargingSessionId)
+        for (i in 6L..8L) poll(resumed, config, i, 60.0)
+        assertTrue(poll(resumed, config, 9, 65.0).events.single().omitCurrent)
     }
 
     @Test fun commandBlocksUseRealSessionBaselinesKeepZeroAndDisappearWhenInactive() {

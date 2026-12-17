@@ -140,6 +140,7 @@ data class TelegramEventState(
     val chargingProgressBaselineSoc: Double? = null,
     val chargingProgressBaselineEnergyKwh: Double? = null,
     val chargingStepStartedAtMs: Long? = null,
+    val chargingProgressCreatedInSession: Boolean = false,
     val lastProgressThreshold: Int? = null,
     val fullCandidateCount: Int = 0,
     val fullSent: Boolean = false,
@@ -256,6 +257,7 @@ data class TelegramEventState(
         putNullable("chargingProgressBaselineSoc", chargingProgressBaselineSoc)
         putNullable("chargingProgressBaselineEnergyKwh", chargingProgressBaselineEnergyKwh)
         putNullable("chargingStepStartedAtMs", chargingStepStartedAtMs)
+        put("chargingProgressCreatedInSession", chargingProgressCreatedInSession)
         putNullable("lastProgressThreshold", lastProgressThreshold)
         put("fullCandidateCount", fullCandidateCount)
         put("fullSent", fullSent)
@@ -347,6 +349,9 @@ data class TelegramEventState(
                     add(key)
                 }
             }
+            val chargeStart = json.optLongOrNull("chargingStartedAtMs")
+            val stepStart = json.optLongOrNull("chargingStepStartedAtMs")
+                ?: json.optLongOrNull("chargingProgressStartedAtMs") ?: chargeStart
             return TelegramEventState(
                     initialized = json.optBoolean("initialized", false),
                     //legacy semantic charging fields are accepted but intentionally discarded
@@ -371,15 +376,16 @@ data class TelegramEventState(
                     gearCandidateCount = json.optInt("gearCandidateCount"),
                     awaitingInitialTripGear = json.optBoolean("awaitingInitialTripGear", false),
                     chargingSessionId = json.optStringOrNull("chargingSessionId"),
-                    chargingStartedAtMs = json.optLongOrNull("chargingStartedAtMs"),
+                    chargingStartedAtMs = chargeStart,
                     chargingStartBoundary = json.optJSONObject("chargingStartBoundary")?.let(TelegramRawSourceCursor::stampFromJson),
                     chargingStartSoc = json.optDoubleOrNull("chargingStartSoc"),
                     chargingStartEnergyKwh = json.optDoubleOrNull("chargingStartEnergyKwh"),
                     chargingProgressBaselineSoc = json.optDoubleOrNull("chargingProgressBaselineSoc"),
                     chargingProgressBaselineEnergyKwh = json.optDoubleOrNull("chargingProgressBaselineEnergyKwh"),
-                    chargingStepStartedAtMs = json.optLongOrNull("chargingStepStartedAtMs")
-                        ?: json.optLongOrNull("chargingProgressStartedAtMs")
-                        ?: json.optLongOrNull("chargingStartedAtMs"),
+                    chargingStepStartedAtMs = stepStart,
+                    // Pre-upgrade sessions only recorded whether the step baseline had advanced.
+                    chargingProgressCreatedInSession = json.optBoolean("chargingProgressCreatedInSession",
+                        chargeStart != null && stepStart != null && stepStart > chargeStart),
                     lastProgressThreshold = json.optIntOrNull("lastProgressThreshold"),
                     fullCandidateCount = json.optInt("fullCandidateCount"),
                     fullSent = json.optBoolean("fullSent"),
@@ -1817,6 +1823,7 @@ class TelegramEventEngine(
             chargingProgressBaselineSoc = null,
             chargingProgressBaselineEnergyKwh = null,
             chargingStepStartedAtMs = null,
+            chargingProgressCreatedInSession = false,
             lastProgressThreshold = null,
             fullCandidateCount = 0,
             fullSent = full,
@@ -2002,6 +2009,7 @@ class TelegramEventEngine(
             chargingProgressBaselineSoc = state.chargingProgressBaselineSoc ?: startSoc,
             chargingProgressBaselineEnergyKwh = state.chargingProgressBaselineEnergyKwh ?: startEnergy,
             chargingStepStartedAtMs = state.chargingStepStartedAtMs ?: startedAtMs,
+            chargingProgressCreatedInSession = false,
             lastProgressThreshold = startSoc?.let { (floor(it / step) * step).toInt() },
             fullCandidateCount = 0,
             fullSent = fullAlreadySent
@@ -2196,6 +2204,7 @@ class TelegramEventEngine(
             .toMutableMap()
         val uk = language == TelegramTemplateLanguage.UK
         val activeSession = confirmed == true && state.chargingSessionId != null
+        values["omit_current"] = (!state.chargingProgressCreatedInSession).toString()
         fun section(percentKey: String, energyKey: String, durationKey: String, started: Long?, title: String, durationTitle: String): String {
             if (!activeSession || started == null) {
                 // Automatic progress can fall back to session time. A command needs an actual baseline.
@@ -2461,13 +2470,14 @@ class TelegramEventEngine(
         if (type in config.enabledEvents) {
             val fullTripSummary = type == TelegramEventType.TRIP_SUMMARY && !locationOnly
             val firstSummary = fullTripSummary && !state.tripSummaryCreatedInPowerSession
+            val firstProgress = type == TelegramEventType.CHARGING_PROGRESS && !state.chargingProgressCreatedInSession
             val hideCurrent = fullTripSummary && (omitCurrent || firstSummary)
             events += TelegramDetectedEvent(
                 type = type,
                 dedupeKey = dedupeKey,
                 variables = variables,
                 textSuffix = textSuffix,
-                omitCurrent = hideCurrent,
+                omitCurrent = hideCurrent || firstProgress,
                 locationOnly = locationOnly,
                 waitsForSummaryKey = waitsForSummaryKey,
                 occurredAtMs = occurredAtMs,
@@ -2484,6 +2494,7 @@ class TelegramEventEngine(
                         else -> "current_and_total"
                     })
             )
+            if (firstProgress) state = state.copy(chargingProgressCreatedInSession = true)
             if (fullTripSummary) state = state.copy(tripSummaryCreatedInPowerSession = true,
                 detectorTiming = state.detectorTiming.copy(reportedPowerSessionId =
                     state.powerSession?.id ?: state.tripPowerSessionId ?: state.powerEnergyPoint?.powerSessionId

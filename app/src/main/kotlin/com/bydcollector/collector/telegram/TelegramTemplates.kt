@@ -426,6 +426,11 @@ object TelegramTemplateCatalog {
         omitCurrent: Boolean,
         variables: Map<String, String> = emptyMap()
     ): String {
+        if (event == TelegramEventType.CHARGING_PROGRESS && omitCurrent) {
+            val match = TelegramBuiltInTemplates.classify(event, template) ?: return template
+            return defaultTemplate(event, match.language).split("\n\n")
+                .filterNot { "{charge_step_duration}" in it }.joinToString("\n\n")
+        }
         if (event != TelegramEventType.TRIP_SUMMARY) return template
         if (!omitCurrent && variables["trip_partial"] != "true" && variables["total_partial"] != "true") return template
         val match = TelegramBuiltInTemplates.classify(event, template) ?: return template

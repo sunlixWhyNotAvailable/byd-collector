@@ -155,7 +155,7 @@ object TelegramCommands {
         }
     }
 
-    // The editor shows every field. Only stock replies omit missing measurements.
+    // The editor shows every field. Only stock replies omit missing data and the first step.
     internal fun chargingTemplate(language: TelegramTemplateLanguage, active: Boolean? = true,
         values: Map<String, String>? = null): String {
         val uk = language == TelegramTemplateLanguage.UK
@@ -196,7 +196,9 @@ object TelegramCommands {
         return buildList {
             add(header.joinToString("\n"))
             if (active == true) {
-                add(progress(if (uk) "📈 За крок" else "📈 This step", if (uk) "⏱️ Час кроку" else "⏱️ Step time", "charge_step"))
+                if (values?.get("omit_current") != "true") {
+                    add(progress(if (uk) "📈 За крок" else "📈 This step", if (uk) "⏱️ Час кроку" else "⏱️ Step time", "charge_step"))
+                }
                 add(progress(if (uk) "📊 За сесію" else "📊 Session total", if (uk) "⏱️ Час сесії" else "⏱️ Session time", "charge"))
             }
             add(timing.joinToString("\n"))
