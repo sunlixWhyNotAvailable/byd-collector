@@ -11,7 +11,10 @@ import com.bydcollector.collector.telegram.TelegramCommand
 import com.bydcollector.collector.telegram.TelegramCommandReports
 import com.bydcollector.collector.telegram.TelegramCommands
 import com.bydcollector.collector.telegram.TelegramEventType
+import com.bydcollector.collector.telegram.TelegramTemplateCatalog
 import com.bydcollector.collector.telegram.TelegramTemplateLanguage
+import com.bydcollector.collector.telegram.TelegramTemplateParser
+import com.bydcollector.collector.telegram.TelegramTemplateToken
 import com.bydcollector.collector.telegram.ChargingEtaSelection
 import com.bydcollector.collector.telegram.renderTelegramPayload
 import java.time.Instant
@@ -94,6 +97,36 @@ class TelegramChargingEtaRuntimeTest {
             val text = assertNotNull(renderTelegramPayload(second, null, language).text)
             checkBlocks(text, both = true)
             assertTrue("$step: +5%" in text && "$total: +9%" in text, text)
+        }
+    }
+
+    @Test fun lateSocSurvivesRestartAsStepWithoutInventingSessionGains() {
+        val config = config().copy(commandReportsEnabled = true)
+        val engine = TelegramEventEngine()
+        val charging = setOf("charging_1009_876609560_5", "charging_1009_876609586_5")
+        val soc = "statistic_1014_1145045040_5"
+        poll(engine, config, 0, 51.0, qualified = true, onlyKeys = charging)
+        assertNotNull(engine.state.chargingSessionId)
+        val noGains = engine.commandChargingReport(null, null, null, config.language)
+        poll(engine, config, 1, 51.0, qualified = true, onlyKeys = charging + soc)
+        val resumed = TelegramEventEngine(TelegramEventState.fromJson(engine.state.toJson()))
+        val before = resumed.commandChargingReport(51.0, null, null, config.language)
+        assertEquals("0", before["charge_step_added_percent"])
+        val first = poll(resumed, config, 2, 55.0, qualified = true, onlyKeys = charging + soc).events.single()
+        assertTrue(first.omitCurrent)
+        assertEquals("4", first.variables["charge_step_added_percent"])
+        val fields = setOf("charge_step_added_percent", "charge_step_added_kwh", "charge_step_duration",
+            "charge_added_percent", "charge_added_kwh", "charge_duration")
+        fun selected(template: String) = TelegramTemplateParser.parse(template).tokens
+            .filterIsInstance<TelegramTemplateToken.Variable>().map { it.name }.intersect(fields)
+        val measured = setOf("charge_step_added_percent", "charge_step_duration", "charge_duration")
+        for (language in TelegramTemplateLanguage.entries) {
+            assertEquals(setOf("charge_duration"), selected(TelegramCommands.chargingTemplate(language, true, noGains)))
+            assertEquals(measured, selected(TelegramCommands.chargingTemplate(language, true, before)))
+            val stock = TelegramTemplateCatalog.defaultTemplate(first.type, language)
+            assertEquals(measured, selected(TelegramTemplateCatalog.templateForRendering(
+                first.type, stock, language, first.omitCurrent, first.variables)))
+            assertNotNull(renderTelegramPayload(first, null, language).text)
         }
     }
 

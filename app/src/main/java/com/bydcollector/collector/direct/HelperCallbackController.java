@@ -263,6 +263,7 @@ final class HelperCallbackController implements AutoCloseable {
                 onCallback(dev, fid, type, rawBits, bytes, binding);
             }
             @Override public void error(int code, String message, long binding) { onListenerError(code, message, binding); }
+            @Override public void subscriptionsInterrupted() { refreshRegistrationState(); }
         });
     }
 
@@ -2380,6 +2381,7 @@ final class HelperCallbackController implements AutoCloseable {
     interface Listener {
         void changed(int dev, int fid, int type, int rawBits, byte[] bytes, long binding);
         void error(int code, String message, long binding);
+        void subscriptionsInterrupted();
     }
 
     /** Reflection is isolated here so host tests can exercise registration without vendor classes. */
@@ -2405,6 +2407,7 @@ final class HelperCallbackController implements AutoCloseable {
         private volatile int failedCount;
         private volatile int targetCount;
         private volatile String gbFailure;
+        private LinkedHashSet<Integer> pendingGbRestore;
 
         Platform(Object manager, HelperDualStreamRuntime.VendorReadScheduler vendor) throws Exception {
             this(manager, vendor, null);
@@ -2442,7 +2445,7 @@ final class HelperCallbackController implements AutoCloseable {
             if (manager == null) { refreshDiagnosticCounts(); return; }
             try {
                 passFailed = false;
-                if (!target.contains(GB_BATTERY)) gbFailure = null;
+                if (!target.contains(GB_BATTERY) && pendingGbRestore == null) gbFailure = null;
                 failed.retainAll(target);
                 if (!target.isEmpty() && !registered) register();
                 Map<Integer, LinkedHashSet<Integer>> byDevice = new LinkedHashMap<>();
@@ -2453,6 +2456,11 @@ final class HelperCallbackController implements AutoCloseable {
                 for (int dev : allDevices) {
                     LinkedHashSet<Integer> wanted = byDevice.getOrDefault(dev, new LinkedHashSet<>());
                     LinkedHashSet<Integer> have = accepted.computeIfAbsent(dev, unused -> new LinkedHashSet<>());
+                    if (dev == GbBatteryFrame.DEVICE && pendingGbRestore != null) {
+                        pendingGbRestore.retainAll(wanted);
+                        restoreAfterGbFailure(have, null);
+                        if (!wanted.contains(GbBatteryFrame.FID)) gbFailure = null;
+                    }
                     try {
                         if (!wanted.containsAll(have)) resetDevice(dev, wanted);
                         else addDevice(dev, wanted, have);
@@ -2472,6 +2480,7 @@ final class HelperCallbackController implements AutoCloseable {
         synchronized void restartListener() throws Throwable {
             if (manager == null) return;
             gbFailure = null;
+            pendingGbRestore = null;
             List<Integer> devices = new ArrayList<>(accepted.keySet());
             accepted.clear();
             refreshDiagnosticCounts();
@@ -2543,6 +2552,8 @@ final class HelperCallbackController implements AutoCloseable {
             LinkedHashSet<Integer> request = new LinkedHashSet<>(have);
             request.add(GbBatteryFrame.FID);
             String operation = "enableDevice dev=" + dev + " fid=" + GbBatteryFrame.FID;
+            boolean denied;
+            Exception enableError = null;
             try {
                 int rc = callInt(enable, dev, request.stream().mapToInt(Integer::intValue).toArray());
                 if (rc == 0) {
@@ -2551,19 +2562,49 @@ final class HelperCallbackController implements AutoCloseable {
                     return;
                 }
                 gbFailure = operation + " rc=" + rc;
-            } catch (SecurityException denied) {
-                gbFailure = operation + " " + describe(denied);
-                denied.printStackTrace(System.err);
+                denied = rc == PERMISSION_DENIED;
+            } catch (Exception error) {
+                if (error instanceof android.os.DeadObjectException || error instanceof InterruptedException ||
+                    (connection != null && !connection.available())) throw error;
+                // SL07 throws this exact message for a pre-mutation PERMISSION_DENIED.
+                denied = error instanceof SecurityException &&
+                    "[enableDevice, with featrue(s)] permission deny!".equals(error.getMessage());
+                enableError = error;
+                gbFailure = operation + (denied ? " rc=" + PERMISSION_DENIED : "") + " " + describe(error);
+                error.printStackTrace(System.err);
             }
             failed.add(GB_BATTERY);
-            if (!have.isEmpty()) {
-                try {
-                    int restored = callInt(enable, dev, have.stream().mapToInt(Integer::intValue).toArray());
-                    if (restored != 0) throw new IllegalStateException("restore_rc=" + restored);
-                } catch (Throwable failure) {
-                    have.clear();
-                    throw new IllegalStateException(gbFailure + " scalar restore failed: " + describe(failure), failure);
+            if (denied) return;
+            // enableDevice is additive. An already registered set (rc=1) cannot undo a partial change.
+            pendingGbRestore = new LinkedHashSet<>(have);
+            have.clear();
+            restoreAfterGbFailure(have, enableError);
+        }
+
+        private void restoreAfterGbFailure(LinkedHashSet<Integer> have, Exception enableError) {
+            assert have.isEmpty() && !pendingGbRestore.contains(GbBatteryFrame.FID);
+            String stage = "disableDevice";
+            try {
+                int rc = callInt(disable, GbBatteryFrame.DEVICE);
+                if (rc != 0) throw new IllegalStateException("disable_rc=" + rc);
+                stage = "disable_rc=0";
+                if (!pendingGbRestore.isEmpty()) {
+                    // Publish the gap before enabling callbacks again, even if the restore succeeds.
+                    refreshDiagnosticCounts();
+                    sink.subscriptionsInterrupted();
+                    stage = "disable_rc=0 restore";
+                    rc = callInt(enable, GbBatteryFrame.DEVICE, pendingGbRestore.stream().mapToInt(Integer::intValue).toArray());
+                    if (rc != 0) throw new IllegalStateException("restore_rc=" + rc);
+                    have.addAll(pendingGbRestore);
+                    stage = "disable_rc=0 restore_rc=0";
                 }
+                gbFailure += " " + stage;
+                pendingGbRestore = null;
+            } catch (Throwable failure) {
+                IllegalStateException problem = new IllegalStateException(
+                    gbFailure + " " + stage + " failed: " + describe(failure), enableError == null ? failure : enableError);
+                if (enableError != null) problem.addSuppressed(failure);
+                throw problem;
             }
         }
 
@@ -2644,6 +2685,8 @@ final class HelperCallbackController implements AutoCloseable {
                 }
                 accepted.clear();
                 failed.clear();
+                pendingGbRestore = null;
+                gbFailure = null;
                 acceptedCount = failedCount = targetCount = 0;
                 registered = false;
                 proxy = null;

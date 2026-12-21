@@ -155,26 +155,10 @@ object TelegramCommands {
         }
     }
 
-    // The editor shows every field. Only stock replies omit missing data and the first step.
+    // The editor shows every field. Only stock replies omit unavailable data.
     internal fun chargingTemplate(language: TelegramTemplateLanguage, active: Boolean? = true,
         values: Map<String, String>? = null): String {
         val uk = language == TelegramTemplateLanguage.UK
-        fun present(key: String) = values == null || values[key]?.let {
-            it.isNotBlank() && it != "n/a" && it != "—"
-        } == true
-        fun progress(label: String, durationLabel: String, prefix: String): String {
-            val percent = "${prefix}_added_percent"
-            val energy = "${prefix}_added_kwh"
-            val duration = "${prefix}_duration"
-            val added = buildList {
-                if (present(percent)) add("+{$percent}%")
-                if (present(energy)) add("+{$energy} ${if (uk) "кВт·год" else "kWh"}")
-            }
-            return buildList {
-                if (added.isNotEmpty()) add("$label: ${added.joinToString(" / ")}")
-                if (present(duration)) add("$durationLabel: {$duration}")
-            }.joinToString("\n")
-        }
         val header = buildList {
             add(when (active) {
                 true -> if (uk) "🔌 Тип заряджання: {charge_type}" else "🔌 Charging type: {charge_type}"
@@ -187,7 +171,7 @@ object TelegramCommands {
                 add(if (uk) "⚡ Потужність: +{battery_power_kw} кВт" else "⚡ Power: +{battery_power_kw} kW")
         }
         val timing = buildList {
-            if (active == true && present("charge_time_to_full") && present("charge_full_time")) {
+            if (active == true && values.hasChargeValue("charge_time_to_full") && values.hasChargeValue("charge_full_time")) {
                 add(if (uk) "⏳ Заряд до 100%: {charge_time_to_full}" else "⏳ Time to 100%: {charge_time_to_full}")
                 add(if (uk) "🏁 Повний заряд об: {charge_full_time}" else "🏁 Full charge at: {charge_full_time}")
             }
@@ -196,13 +180,10 @@ object TelegramCommands {
         return buildList {
             add(header.joinToString("\n"))
             if (active == true) {
-                if (values?.get("omit_current") != "true") {
-                    add(progress(if (uk) "📈 За крок" else "📈 This step", if (uk) "⏱️ Час кроку" else "⏱️ Step time", "charge_step"))
-                }
-                add(progress(if (uk) "📊 За сесію" else "📊 Session total", if (uk) "⏱️ Час сесії" else "⏱️ Session time", "charge"))
+                addAll(TelegramBuiltInTemplates.chargingProgressBlocks(language, values, values?.get("omit_current") == "true"))
             }
             add(timing.joinToString("\n"))
-        }.filter { it.isNotEmpty() }.joinToString("\n\n")
+        }.joinToString("\n\n")
     }
 
     private fun tripCommandTemplate(summary: String) = "🚗 {trip_status}\n" + summary.substringAfter('\n')

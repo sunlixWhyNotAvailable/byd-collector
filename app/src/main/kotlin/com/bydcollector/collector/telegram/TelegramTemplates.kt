@@ -36,8 +36,8 @@ data class TelegramBuiltInTemplateMatch(
 object TelegramBuiltInTemplates {
     const val CHARGING_STARTED_UK = "⚡ Заряджання розпочато\n🔋 SOC: {soc}%\n🕒 Час: {time}"
     const val CHARGING_STARTED_EN = "⚡ Charging started\n🔋 SOC: {soc}%\n🕒 Time: {time}"
-    const val CHARGING_PROGRESS_UK = "🔌 Тип заряджання: {charge_type}\n🔋 Заряд: {soc}%\n⚡ Потужність: {battery_power_kw} кВт\n\n📈 За крок: +{charge_step_added_percent}% / +{charge_step_added_kwh} кВт·год\n⏱️ Час кроку: {charge_step_duration}\n\n📊 За сесію: +{charge_added_percent}% / +{charge_added_kwh} кВт·год\n⏱️ Час сесії: {charge_duration}\n\n⏳ Заряд до 100%: {charge_time_to_full}\n🏁 Повний заряд об: {charge_full_time}\n🕒 Час: {time}"
-    const val CHARGING_PROGRESS_EN = "🔌 Charging type: {charge_type}\n🔋 Charge: {soc}%\n⚡ Power: {battery_power_kw} kW\n\n📈 This step: +{charge_step_added_percent}% / +{charge_step_added_kwh} kWh\n⏱️ Step time: {charge_step_duration}\n\n📊 Session total: +{charge_added_percent}% / +{charge_added_kwh} kWh\n⏱️ Session time: {charge_duration}\n\n⏳ Time to 100%: {charge_time_to_full}\n🏁 Full charge at: {charge_full_time}\n🕒 Time: {time}"
+    val CHARGING_PROGRESS_UK = chargingProgressTemplate(TelegramTemplateLanguage.UK)
+    val CHARGING_PROGRESS_EN = chargingProgressTemplate(TelegramTemplateLanguage.EN)
     private const val PRE_ETA_CHARGING_PROGRESS_UK = "🔋 Заряд: {soc}%\n⚡ Потужність: {battery_power_kw} кВт\n📈 За крок: +{charge_step_added_percent}% / +{charge_step_added_kwh} кВт·год\n⏱️ Час кроку: {charge_step_duration}\n📊 За сесію: +{charge_added_percent}% / +{charge_added_kwh} кВт·год\n⏱️ Час сесії: {charge_duration}\n🕒 Час: {time}"
     private const val PRE_ETA_CHARGING_PROGRESS_EN = "🔋 Charge: {soc}%\n⚡ Power: {battery_power_kw} kW\n📈 This step: +{charge_step_added_percent}% / +{charge_step_added_kwh} kWh\n⏱️ Step time: {charge_step_duration}\n📊 Session total: +{charge_added_percent}% / +{charge_added_kwh} kWh\n⏱️ Session time: {charge_duration}\n🕒 Time: {time}"
     const val CHARGED_TO_100_UK = "✅ Авто заряджено до 100%\n📈 Заряджено: {charge_added_percent}% / {charge_added_kwh} кВт·год\n⏱️ Час заряджання: {charge_start_time} → {charge_end_time} ({charge_duration_hhmm})\n🔋 Енергія: {remaining_energy_kwh} кВт·год\n🛣️ Запас ходу: {range_km} км"
@@ -278,6 +278,45 @@ object TelegramBuiltInTemplates {
         return result
     }
 
+    internal fun chargingProgressTemplate(
+        language: TelegramTemplateLanguage, values: Map<String, String>? = null, first: Boolean = false
+    ): String {
+        val uk = language == TelegramTemplateLanguage.UK
+        return buildList {
+            add(if (uk) "🔌 Тип заряджання: {charge_type}\n🔋 Заряд: {soc}%\n⚡ Потужність: {battery_power_kw} кВт"
+                else "🔌 Charging type: {charge_type}\n🔋 Charge: {soc}%\n⚡ Power: {battery_power_kw} kW")
+            addAll(chargingProgressBlocks(language, values, first))
+            add(if (uk) "⏳ Заряд до 100%: {charge_time_to_full}\n🏁 Повний заряд об: {charge_full_time}\n🕒 Час: {time}"
+                else "⏳ Time to 100%: {charge_time_to_full}\n🏁 Full charge at: {charge_full_time}\n🕒 Time: {time}")
+        }.joinToString("\n\n")
+    }
+
+    internal fun chargingProgressBlocks(
+        language: TelegramTemplateLanguage, values: Map<String, String>?, first: Boolean
+    ): List<String> {
+        val uk = language == TelegramTemplateLanguage.UK
+        fun gains(prefix: String) = buildList {
+            val percent = "${prefix}_added_percent"
+            val energy = "${prefix}_added_kwh"
+            if (values.hasChargeValue(percent)) add("+{$percent}%")
+            if (values.hasChargeValue(energy)) add("+{$energy} ${if (uk) "кВт·год" else "kWh"}")
+        }
+        fun block(added: List<String>, label: String, timeLabel: String, duration: String) = buildList {
+            if (added.isNotEmpty()) add("$label: ${added.joinToString(" / ")}")
+            if (values.hasChargeValue(duration)) add("$timeLabel: {$duration}")
+        }.joinToString("\n")
+        val step = gains("charge_step")
+        val session = gains("charge")
+        return buildList {
+            if (!first || (session.isEmpty() && step.isNotEmpty())) {
+                add(block(step, if (uk) "📈 За крок" else "📈 This step",
+                    if (uk) "⏱️ Час кроку" else "⏱️ Step time", "charge_step_duration"))
+            }
+            add(block(session, if (uk) "📊 За сесію" else "📊 Session total",
+                if (uk) "⏱️ Час сесії" else "⏱️ Session time", "charge_duration"))
+        }.filter(String::isNotEmpty)
+    }
+
     fun classify(type: TelegramEventType, template: String): TelegramBuiltInTemplateMatch? {
         // Whitespace and line endings can be deliberate user edits.
         current[type]?.entries?.firstOrNull { it.value == template }?.let {
@@ -426,10 +465,9 @@ object TelegramTemplateCatalog {
         omitCurrent: Boolean,
         variables: Map<String, String> = emptyMap()
     ): String {
-        if (event == TelegramEventType.CHARGING_PROGRESS && omitCurrent) {
+        if (event == TelegramEventType.CHARGING_PROGRESS) {
             val match = TelegramBuiltInTemplates.classify(event, template) ?: return template
-            return defaultTemplate(event, match.language).split("\n\n")
-                .filterNot { "{charge_step_duration}" in it }.joinToString("\n\n")
+            return TelegramBuiltInTemplates.chargingProgressTemplate(match.language, variables, omitCurrent)
         }
         if (event != TelegramEventType.TRIP_SUMMARY) return template
         if (!omitCurrent && variables["trip_partial"] != "true" && variables["total_partial"] != "true") return template
@@ -445,6 +483,10 @@ object TelegramTemplateCatalog {
     fun isKnownBuiltIn(event: TelegramEventType, template: String): Boolean =
         TelegramBuiltInTemplates.isKnownBuiltIn(event, template)
 }
+
+// A null map is the template editor. A measured zero is present.
+internal fun Map<String, String>?.hasChargeValue(key: String): Boolean =
+    this == null || this[key]?.let { it.isNotBlank() && it != "n/a" && it != "—" } == true
 
 sealed interface TelegramTemplateToken {
     data class Text(val value: String) : TelegramTemplateToken
