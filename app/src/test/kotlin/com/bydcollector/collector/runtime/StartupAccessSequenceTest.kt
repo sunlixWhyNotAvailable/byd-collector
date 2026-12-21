@@ -40,6 +40,14 @@ class StartupAccessSequenceTest {
         owner.authorizationLost()
         assertTrue(owner.canRequestAccess)
         assertFalse(owner.canLaunchClient)
+        assertTrue(owner.beginReminder())
+        assertFalse(owner.beginReminder())
+        owner.completeReminder(owner.flow, authorized = false)
+        assertTrue(owner.canRequestAccess)
+        assertFalse(owner.canLaunchClient)
+        assertTrue(owner.beginReminder())
+        owner.completeReminder(owner.flow, authorized = true)
+        assertTrue(owner.canLaunchClient)
     }
 
     @Test fun onlyNewVisibilityConfirmsFirstLaunchAndInstalledUiNeedsNoAdb() {
@@ -47,6 +55,7 @@ class StartupAccessSequenceTest {
         owner.reset("startup", missingClient = false)
         while (owner.flow.step != Step.COMPLETE) owner.complete(owner.flow.step)
         assertTrue(owner.canLaunchClient)
+        assertFalse(owner.beginReminder()) // Installed UI presents its own reminder.
         assertFalse(owner.clientConfirmed(7))
         owner.awaitingClient = 7
         assertFalse(owner.clientConfirmed(7))

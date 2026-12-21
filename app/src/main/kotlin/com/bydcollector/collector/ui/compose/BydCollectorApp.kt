@@ -170,6 +170,8 @@ fun BydCollectorApp(
     updateHintEnabled: Boolean = true,
     updateHintAppearance: UpdateHintAppearance = UpdateHintAppearance(),
     updateUiState: UpdateUiState = UpdateUiState.Hidden,
+    adbReminder: String? = null,
+    onConfirmAdb: (String) -> Unit = {},
     releaseNotesHistory: ReleaseNotesHistory? = null,
     onUpdateOfferPresented: () -> Unit = {},
     databaseMaintenanceUiState: DbMaintenanceUiState? = null,
@@ -384,7 +386,44 @@ fun BydCollectorApp(
                         onCancel = actions::onCancelUpdateDownload
                     )
                 }
+                if (adbReminder != null && updateUiState == UpdateUiState.Hidden && !backgroundSetupPromptVisible &&
+                    databaseMaintenanceUiState == null && pendingArchiveDeleteIds.isEmpty() &&
+                    !showSupportDialog && !showUpdateHintSettings && !showClearLogsDialog && !showMqttCleanup &&
+                    !showTripsCompressionConfirm && !tripsCompression.running && !tripsCompression.completed &&
+                    tripsCompression.error == null) {
+                    AdbReminderDialog(language, darkTheme) { onConfirmAdb(adbReminder) }
+                }
             }
+    }
+}
+
+@Composable
+internal fun AdbReminderDialog(language: UiLanguage, dark: Boolean, onConfirm: () -> Unit) {
+    val uk = language == UiLanguage.UK
+    val p = LocalBydPalette.current
+    BackHandler {}
+    Box(
+        Modifier.fillMaxSize().background(Color.Black.copy(alpha = if (dark) 0.48f else 0.32f)),
+        contentAlignment = Alignment.Center
+    ) {
+        ModalInputBlocker()
+        Column(
+            Modifier.width(560.dp).clip(Rounded8).background(p.surface)
+                .border(1.dp, p.borderStrong, Rounded8).padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(if (uk) "Необхідна повторна авторизація ADB" else "ADB authorization required again",
+                color = p.text, fontWeight = FontWeight.Bold, fontSize = 22.sp)
+            Text(buildAnnotatedString {
+                append(if (uk) "Доступ ADB втрачено.\nУ наступному системному вікні встановіть прапорець "
+                    else "ADB access was lost.\nIn the next system dialog, select ")
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                    append(if (uk) "«Завжди\u00a0дозволяти»" else "“Always\u00a0allow”")
+                }
+                append(if (uk) " та підтвердьте авторизацію." else " and confirm authorization.")
+            }, color = p.text, fontSize = 16.sp, lineHeight = 23.sp)
+            ActionButton(if (uk) "ОК" else "OK", onConfirm, primary = true, modifier = Modifier.fillMaxWidth())
+        }
     }
 }
 

@@ -13,7 +13,6 @@ import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.KeyPair
-import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.Signature
 import java.security.interfaces.RSAPublicKey
@@ -31,7 +30,8 @@ class AdbLocalClient(
     private val endpoints: List<AdbEndpoint> = LOCAL_ADB_ENDPOINTS,
     private val cancellation: AdbCancellation = AdbCancellation(),
     /** Manual Grant: admitted before background ADB work that has not started yet. */
-    private val manualPriority: Boolean = false
+    private val manualPriority: Boolean = false,
+    private val confirmation: String? = null
 ) {
     @Volatile private var lastSessionUse: AdbSessionUse? = null
 
@@ -157,7 +157,7 @@ class AdbLocalClient(
             var lastResult: AdbAuthorizationResult? = null
             for (endpoint in endpoints) {
                 val result = checkAuthorization(endpoint, allowAuthorizationPrompt, timeoutMessage, readOnly)
-                if (!shouldTryNextEndpoint(result.category) || endpoint == endpoints.last()) return result
+                if (publicKeySendStarted || !shouldTryNextEndpoint(result.category) || endpoint == endpoints.last()) return result
                 lastResult = result
             }
             lastResult ?: AdbAuthorizationResult(
@@ -311,9 +311,7 @@ class AdbLocalClient(
     fun keyFingerprint(): String {
         check(tryAcquireAuthLock()) { "ADB auth lock timeout" }
         try {
-            val publicKey = loadIdentity().pair.public.encoded
-            val digest = MessageDigest.getInstance("SHA-256").digest(publicKey)
-            return digest.joinToString(separator = "") { byte -> "%02x".format(byte.toInt() and 0xff) }
+            return AdbKeyHistory.fingerprint(loadIdentity().pair.public)
         } finally {
             AUTH_LOCK.release()
         }
@@ -443,6 +441,7 @@ class AdbLocalClient(
         keyPair: KeyPair
     ): AdbAuthorizationResult {
         cancellation.throwIfCancelled()
+        val history = checkNotNull(keyHistory)
         writePacket(output, COMMAND_CNXN, ADB_VERSION, ADB_MAX_DATA, ADB_BANNER.toByteArray())
         eventSink?.invoke(
             "adb_cnxn_sent",
@@ -481,6 +480,9 @@ class AdbLocalClient(
             }
 
             if (response.command == COMMAND_CNXN) {
+                cancellation.throwIfCancelled()
+                history.connected(signed = signatureSent)
+                AdbReminder.observe(null)
                 val authMode = when {
                     publicKeySent -> "public_key"
                     signatureSent -> "signature"
@@ -513,11 +515,16 @@ class AdbLocalClient(
             }
 
             if (!publicKeySent) {
-                if (!allowAuthorizationPrompt) {
+                cancellation.throwIfCancelled()
+                history.signatureRejected()
+                AdbReminder.observe(history)
+                if (!allowAuthorizationPrompt || (history.rejected && !manualPriority) ||
+                    (confirmation != null && !AdbReminder.stillCurrent(confirmation))) {
                     return AdbAuthorizationResult(
                         category = "adb_authorization_required",
                         message = "ADB key is not authorized; request authorization from the app UI first",
-                        detail = response.summary()
+                        detail = response.summary(),
+                        reauthorizationRequired = history.rejected
                     )
                 }
                 val publicKeyPayload = androidAdbPublicKey(keyPair.public as RSAPublicKey)
@@ -706,17 +713,30 @@ class AdbLocalClient(
     private fun loadIdentity(readOnly: Boolean = false, verifiedDigest: ByteArray? = null): AdbKeyStore.Identity {
         check(AUTH_LOCK.isHeldByCurrentThread)
         cancellation.throwIfCancelled()
-        val keys = AdbKeyStore(keyDir, cancellation).load(readOnly, verifiedDigest)
+        val keys = try {
+            AdbKeyStore(keyDir, cancellation).load(readOnly || confirmation != null, verifiedDigest)
+        } catch (error: AdbKeyFailure) {
+            AdbReminder.observe(null)
+            throw error
+        }
+        if (keys == null) AdbReminder.observe(null)
+        val identity = keys
             ?: throw AdbAuthorizationFailed(AdbAuthorizationResult(
                 category = "adb_authorization_required",
                 message = "ADB key is not available; request authorization from the app UI first",
                 detail = "no existing ADB private key"
             ))
         cancellation.throwIfCancelled()
-        if (keys.migrated) eventSink?.invoke(
+        if (verifiedDigest == null || !verifiedDigest.contentEquals(identity.digest)) {
+            val fingerprint = AdbKeyHistory.fingerprint(identity.pair.public)
+            val history = keyHistory?.takeIf { it.directory == keyDir && it.fingerprint == fingerprint }
+                ?: AdbKeyHistory(keyDir, fingerprint).also { keyHistory = it }
+            AdbReminder.observe(history)
+        }
+        if (identity.migrated) eventSink?.invoke(
             "adb_key_migrated", "Migrated legacy ADB private key", "source=bydhud_adb_private.pk8"
         )
-        return keys
+        return identity
     }
 
     private fun signToken(privateKey: PrivateKey, token: ByteArray): ByteArray {
@@ -844,6 +864,7 @@ class AdbLocalClient(
         private val AUTH_LOCK = AdbAuthGate()
         // Owned by this process, guarded by AUTH_LOCK; no Activity, sink or operation token is retained.
         private var retainedSession: AdbSession? = null
+        private var keyHistory: AdbKeyHistory? = null
         private var nextUseId = 0L
         private val LOCAL_ADB_ENDPOINTS = listOf(
             AdbEndpoint("127.0.0.1", 5555)
@@ -978,7 +999,8 @@ data class AdbEndpoint(
 data class AdbAuthorizationResult(
     val category: String,
     val message: String,
-    val detail: String?
+    val detail: String?,
+    val reauthorizationRequired: Boolean = false
 )
 
 data class AdbShellResult(

@@ -42,22 +42,42 @@ object AdbAuthorizationManager {
     @Volatile
     private var runtimeSnapshot = AccessRuntimeSnapshot()
 
+    internal fun initializeReminder(app: BydCollectorApplication) {
+        AdbReminder.reportFailure = { stage, error ->
+            recordObservation(app, "adb_history_$stage", error.diagnosticDetail())
+        }
+        AdbReminder.onChange = { rejected ->
+            if (rejected && runtimeSnapshot.adbAuthorized) {
+                runtimeSnapshot = runtimeSnapshot.copy(adbAuthorized = false)
+                BydCollectorApplication.dashboardUiStateStore(app).publishAccessStatus(
+                    permissionsGranted = runtimeSnapshot.permissionsGranted, adbAuthorized = false)
+            }
+            com.bydcollector.collector.runtime.RuntimeEndpoint.changed(app)
+        }
+    }
+
     fun currentSnapshot(): AccessRuntimeSnapshot = if (com.bydcollector.collector.BuildConfig.RUNTIME_CLIENT) {
         val snapshot = com.bydcollector.collector.runtime.RuntimeClient.state
         AccessRuntimeSnapshot(snapshot.getBoolean("accessPermissions"), snapshot.getBoolean("accessAdb"))
     } else runtimeSnapshot
 
     /** Bootstrap must not open telemetry databases or depend on the separate UI APK. */
-    fun requestStartupAccess(context: Context, manual: Boolean, onTerminal: (Boolean) -> Unit) {
+    fun requestStartupAccess(context: Context, manual: Boolean, confirmation: String? = null, onTerminal: (Boolean) -> Unit) {
         val app = context.applicationContext
+        if (!AdbReminder.begin(manual, confirmation)) return onTerminal(false)
         val terminalDelivered = AtomicBoolean(false)
         val connected = AtomicBoolean(false)
-        val terminal = { if (terminalDelivered.compareAndSet(false, true)) onTerminal(connected.get()) }
+        val terminal = {
+            if (terminalDelivered.compareAndSet(false, true)) {
+                AdbReminder.end()
+                onTerminal(connected.get())
+            }
+        }
         val submitted = coordinator.submit(AccessCheckMode.FORCE, onTerminal = terminal) { lease ->
             try {
                 val client = AdbLocalClient(File(app.filesDir, "adb_keys"), cancellation = lease.cancellation,
                     eventSink = { category, message, detail -> recordObservation(app, category, "$message ${detail.orEmpty()}") },
-                    manualPriority = manual)
+                    manualPriority = manual, confirmation = confirmation)
                 val result = automaticPrompt.startup(client, manual)
                 lease.cancellation.throwIfCancelled()
                 val authorized = result.category == "adb_authorization_connected"
@@ -71,7 +91,7 @@ object AdbAuthorizationManager {
                 }
                 lease.cancellation.throwIfCancelled()
                 publishSnapshot(app, lease, AccessRuntimeSnapshot(!RequiredAccessChecker.hasMissingRequiredAccess(app), authorized)) {
-                    connected.set(authorized)
+                    connected.set(it.adbAuthorized)
                 }
             } catch (error: Exception) {
                 recordObservation(app, "startup_error", error.diagnosticDetail())
@@ -93,8 +113,13 @@ object AdbAuthorizationManager {
     ): Boolean {
         val appContext = context.applicationContext
         val terminalDelivered = AtomicBoolean(false)
+        val interactive = mode == AccessCheckMode.COLD_START || mode == AccessCheckMode.FORCE
+        if (interactive) AdbReminder.begin(mode == AccessCheckMode.FORCE)
         val deliverTerminal = {
-            if (terminalDelivered.compareAndSet(false, true)) onTerminal?.invoke()
+            if (terminalDelivered.compareAndSet(false, true)) {
+                if (interactive) AdbReminder.end()
+                onTerminal?.invoke()
+            }
         }
         val submitted = coordinator.submit(mode, onTerminal = deliverTerminal) { lease ->
             runCheck(appContext, store, source, mode, helperOwnerMode, lease, onComplete)
@@ -191,7 +216,7 @@ object AdbAuthorizationManager {
                 adbAuthorized = adbAuthorized
             )
             if (!publishSnapshot(appContext, lease, completed) {
-                    onComplete?.invoke(completed)
+                    onComplete?.invoke(it)
                 }
             ) return
 
@@ -220,7 +245,7 @@ object AdbAuthorizationManager {
                 adbAuthorized = adbAuthorized
             )
             if (publishSnapshot(appContext, lease, failed) {
-                    onComplete?.invoke(failed)
+                    onComplete?.invoke(it)
                 }
             ) {
                 store.recordEvent(
@@ -273,15 +298,19 @@ object AdbAuthorizationManager {
         appContext: Context,
         lease: AdbPipelineLease,
         snapshot: AccessRuntimeSnapshot,
-        onPublished: (() -> Unit)? = null
+        onPublished: ((AccessRuntimeSnapshot) -> Unit)? = null
     ): Boolean = coordinator.publishIfCurrent(lease) {
-        runtimeSnapshot = snapshot
-        BydCollectorApplication.dashboardUiStateStore(appContext).publishAccessStatus(
-            permissionsGranted = snapshot.permissionsGranted,
-            adbAuthorized = snapshot.adbAuthorized
-        )
+        // A stream can reject the key while this check is still collecting Android permissions.
+        val current = synchronized(AdbReminder) {
+            runtimeSnapshot = if (AdbReminder.rejected) snapshot.copy(adbAuthorized = false) else snapshot
+            BydCollectorApplication.dashboardUiStateStore(appContext).publishAccessStatus(
+                permissionsGranted = runtimeSnapshot.permissionsGranted,
+                adbAuthorized = runtimeSnapshot.adbAuthorized
+            )
+            runtimeSnapshot
+        }
         try {
-            onPublished?.invoke()
+            onPublished?.invoke(current)
         } catch (error: RuntimeException) {
             Log.w(TAG, "Access status callback failed", error)
         }
@@ -315,7 +344,7 @@ object AdbAuthorizationManager {
         if (mode == AccessCheckMode.FORCE) return client.requestAuthorization()
 
         val check = client.checkAuthorization()
-        if (check.category != "adb_authorization_required" || mode != AccessCheckMode.COLD_START) {
+        if (check.category != "adb_authorization_required" || check.reauthorizationRequired || mode != AccessCheckMode.COLD_START) {
             return check
         }
 
@@ -415,7 +444,7 @@ internal class AutomaticRsaPromptOnce {
 
     fun startup(client: AdbLocalClient, manual: Boolean): AdbAuthorizationResult {
         val check = client.checkAuthorizationReadOnly()
-        if (check.category != "adb_authorization_required") return check
+        if (check.category != "adb_authorization_required" || (!manual && check.reauthorizationRequired)) return check
         return if (manual) manualPrompt(client) else automatic(client) ?: check
     }
 

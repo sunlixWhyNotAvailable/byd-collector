@@ -481,6 +481,7 @@ class MainActivity : ComponentActivity() {
     private var runtimeInitializationInFlight = false
     private var runtimeSavedInstanceState: Bundle? = null
     private var uiVisibleDelivered = false
+    private var userLeaving = false
     private var uiResumedDelivered = false
     private val runtimeForegroundRecovery = RuntimeForegroundRecovery(
         schedule = { task, delayMs -> handler.postDelayed(task, delayMs) },
@@ -1592,6 +1593,7 @@ class MainActivity : ComponentActivity() {
             Box(Modifier.fillMaxSize()) {
                 val renderedOfferResultId = updateOfferResultId
                 val chromeSnapshot by dashboardUiStateStore.chromeState.collectAsStateWithLifecycle()
+                val adbReminder by RuntimeClient.adbReminder.collectAsStateWithLifecycle()
                 // A different flow must start with its own cached value, not the previous tab's frame.
                 val tabSnapshot = key(activeTab) {
                     val snapshot by dashboardUiStateStore.tabState(activeTab).collectAsStateWithLifecycle()
@@ -1637,6 +1639,10 @@ class MainActivity : ComponentActivity() {
                     updateHintEnabled = updateHintEnabled,
                     updateHintAppearance = updateHintAppearance,
                     updateUiState = updateUiState,
+                    adbReminder = adbReminder.takeIf { foreground && mainWindowHasFocus && runtimeRecoveryUiPhase == null },
+                    onConfirmAdb = { id ->
+                        if (foreground && mainWindowHasFocus && runtimeRecoveryUiPhase == null) RuntimeClient.confirmAdb(id)
+                    },
                     releaseNotesHistory = updateReleaseNotes,
                     onUpdateOfferPresented = {
                         // A frame drawn behind native permission UI is not an offer
@@ -1720,6 +1726,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        userLeaving = false
         if (BuildConfig.RUNTIME_CLIENT) updateRuntimeRecoveryEligibility()
         else if (uiInitialized) resumeUi()
     }
@@ -1911,12 +1918,18 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        userLeaving = true
+    }
+
     override fun onStop() {
         if (BuildConfig.RUNTIME_CLIENT && runtimeObserverRegistered) {
             contentResolver.unregisterContentObserver(runtimeObserver)
             runtimeObserverRegistered = false
         }
         if (uiInitialized && !isChangingConfigurations && !settings.isUserShutdownRequested()) {
+            if (BuildConfig.RUNTIME_CLIENT && (userLeaving || isFinishing)) RuntimeClient.noteUserExit()
             updateRuntime.onUiHidden()
         }
         uiVisibleDelivered = false
@@ -1930,7 +1943,9 @@ class MainActivity : ComponentActivity() {
             contentResolver.unregisterContentObserver(runtimeObserver)
             runtimeObserverRegistered = false
         }
-        if (BuildConfig.RUNTIME_CLIENT) runCatching { RuntimeClient.visibility(ui = false, kpi = false) }
+        if (BuildConfig.RUNTIME_CLIENT) runCatching {
+            if (!isChangingConfigurations) RuntimeClient.visibility(ui = false, kpi = false)
+        }
         else com.bydcollector.collector.service.KpiUiVisibility.update(kpiVisibilityOwner, false)
         if (uiInitialized) {
             updateChecks.removeListener(updateCheckListener)

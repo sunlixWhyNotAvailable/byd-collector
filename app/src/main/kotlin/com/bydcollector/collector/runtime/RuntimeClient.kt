@@ -26,6 +26,30 @@ internal object RuntimeClient {
     @Volatile var historyTarget: UpdateInfo? = null
         private set
     private val token = android.os.Binder()
+    val adbReminder = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+    private var confirmedReminder: String? = null
+
+    @Synchronized
+    fun confirmAdb(id: String) {
+        if (!adbReminder.compareAndSet(id, null)) return
+        confirmedReminder = id
+        executeOwnerAction({
+            control("confirmAdb", Bundle().apply {
+                putBinder("token", token)
+                putString("id", id)
+            })
+        }) { result ->
+            if (result.getOrNull()?.getBoolean("consumed") != true) synchronized(this) {
+                if (confirmedReminder == id) confirmedReminder = null
+            }
+            result.exceptionOrNull()?.let { recordControlFailure("confirmAdb", it) }
+        }
+    }
+
+    // Visibility updates coalesce. Preserve a real exit even on a quick return.
+    private val userExit = java.util.concurrent.atomic.AtomicBoolean()
+    fun noteUserExit() = userExit.set(true)
+
     private var uiVisible = false
     private var kpiVisible = false
     private val lifecycleExecutor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { task ->
@@ -42,9 +66,18 @@ internal object RuntimeClient {
     }
     private val visibilityDelivery = RuntimeVisibilityDelivery(
         schedule = { task, delay -> lifecycleExecutor.schedule(task, delay, java.util.concurrent.TimeUnit.MILLISECONDS); Unit },
-        deliver = { ui, kpi -> control("visibility", Bundle().apply {
-            putBinder("token", token); putBoolean("ui", ui); putBoolean("kpi", kpi)
-        }); Unit },
+        deliver = { ui, kpi ->
+            val exited = userExit.getAndSet(false)
+            try {
+                control("visibility", Bundle().apply {
+                    putBinder("token", token); putBoolean("ui", ui); putBoolean("kpi", kpi)
+                    putBoolean("userExit", exited)
+                })
+            } catch (error: Exception) {
+                if (exited) userExit.set(true)
+                throw error
+            }
+        },
         canRetry = { !com.bydcollector.collector.service.CollectorSettings(context).isUserShutdownRequested() },
         onFailure = { recordControlFailure("visibility", it) }
     )
@@ -82,6 +115,10 @@ internal object RuntimeClient {
     fun refresh() {
         val next = RuntimeEndpoint.call(context, "state")
         state = next
+        // A dashboard read begun before OK can complete after the owner consumed the ID.
+        synchronized(this) {
+            adbReminder.value = next.getString("adbReminder")?.takeUnless { it == confirmedReminder }
+        }
         CollectorService.mqttConnection.displaySnapshot(connection(next, "mqtt"))
         CollectorService.influxConnection.displaySnapshot(connection(next, "influx"))
         @Suppress("DEPRECATION")
@@ -113,6 +150,7 @@ internal object RuntimeClient {
         putBoolean("archive", CollectorService.isArchiveStorageActive())
         putBoolean("accessPermissions", com.bydcollector.collector.adb.AdbAuthorizationManager.currentSnapshot().permissionsGranted)
         putBoolean("accessAdb", com.bydcollector.collector.adb.AdbAuthorizationManager.currentSnapshot().adbAuthorized)
+        putString("adbReminder", com.bydcollector.collector.adb.AdbReminder.pending.value)
         putBoolean("overlay", android.provider.Settings.canDrawOverlays(app))
         putBoolean("installPackages", app.packageManager.canRequestPackageInstalls())
         putBoolean("debugReady", app.isDebugStorageReady())

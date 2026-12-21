@@ -9,6 +9,8 @@ import com.bydcollector.collector.update.UpdateInfo
 import com.bydcollector.collector.ha.HaRunSession
 import com.bydcollector.collector.ha.HaExportChannel
 import kotlinx.coroutines.flow.MutableStateFlow
+import com.bydcollector.collector.adb.AdbAuthorizationManager
+import com.bydcollector.collector.adb.AdbReminder
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 
@@ -17,6 +19,7 @@ internal object RuntimeControl {
     private val main = Handler(Looper.getMainLooper())
     private val observers = mutableMapOf<IBinder, IBinder.DeathRecipient>()
     private val visible = mutableSetOf<IBinder>()
+    internal var accessHandoff = false
     internal val clientVisibleEpoch = MutableStateFlow(0L)
 
     fun call(context: Context, operation: String, args: Bundle): Bundle {
@@ -31,12 +34,21 @@ internal object RuntimeControl {
     private fun onMain(app: BydCollectorApplication, op: String, args: Bundle): Bundle = Bundle().apply {
         val update = app.updateRuntime
         when (op) {
+            "confirmAdb" -> {
+                val token = requireNotNull(args.getBinder("token"))
+                val id = requireNotNull(args.getString("id"))
+                if (token in visible && !CollectorSettings(app).isUserShutdownRequested()) {
+                    AdbAuthorizationManager.requestStartupAccess(app, manual = true, confirmation = id) {}
+                }
+                putBoolean("consumed", AdbReminder.pending.value != id)
+            }
             "accessFlow" -> {
                 val request = requireNotNull(args.getString("request"))
                 require(request in setOf("adb", "overlay", "background", "update"))
                 app.startActivity(android.content.Intent(app, RuntimeLauncherActivity::class.java)
                     .putExtra("accessRequest", request)
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                accessHandoff = true
             }
             "visibility" -> {
                 val token = requireNotNull(args.getBinder("token"))
@@ -48,6 +60,10 @@ internal object RuntimeControl {
                 val wasVisible = visible.isNotEmpty()
                 if (args.getBoolean("ui")) visible += token else visible -= token
                 KpiUiVisibility.update(token, args.getBoolean("kpi"))
+                val userExit = args.getBoolean("userExit")
+                if (!accessHandoff && (userExit || (wasVisible && visible.isEmpty()))) {
+                    AdbReminder.leftApplication(userExit)
+                }
                 if (wasVisible != visible.isNotEmpty()) {
                     if (visible.isEmpty()) update.onUiHidden() else update.onUiVisible()
                 }
@@ -94,7 +110,7 @@ internal object RuntimeControl {
 
     private fun detach(app: BydCollectorApplication, token: IBinder) {
         observers.remove(token)?.let { token.unlinkToDeath(it, 0) }
-        visible.remove(token)
+        if (visible.remove(token) && visible.isEmpty() && !accessHandoff) AdbReminder.leftApplication(userInitiated = true)
         KpiUiVisibility.update(token, false)
         if (visible.isEmpty()) app.updateRuntime.onUiHidden()
     }

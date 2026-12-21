@@ -208,6 +208,7 @@ class BydCollectorApplication : Application() {
             com.bydcollector.collector.runtime.RuntimeClient.initialize(this)
             return
         }
+        com.bydcollector.collector.adb.AdbAuthorizationManager.initializeReminder(this)
         com.bydcollector.collector.ha.tailscale.HaTailscaleRuntime.initialize(this)
         runCatching {
             ProcessExitDiagnostics.install(this, operationalEventJournal) {

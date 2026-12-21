@@ -27,6 +27,7 @@ import androidx.lifecycle.lifecycleScope
 import com.bydcollector.collector.BuildConfig
 import com.bydcollector.collector.BydCollectorApplication
 import com.bydcollector.collector.adb.AdbAuthorizationManager
+import com.bydcollector.collector.adb.AdbReminder
 import com.bydcollector.collector.adb.AdbLocalClient
 import com.bydcollector.collector.service.CollectorSettings
 import com.bydcollector.collector.ui.DashboardStateProvider
@@ -46,6 +47,7 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
     private var darkTheme by mutableStateOf(true)
     private val handler = Handler(Looper.getMainLooper())
     private var resumed by mutableStateOf(false)
+    private var userLeaving = false
     private var focused by mutableStateOf(false)
     private var adbPosted = false
     private val adbStart = Runnable {
@@ -94,6 +96,7 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
         }
         setContent {
             var showSupport by rememberSaveable { mutableStateOf(false) }
+            val reminder by AdbReminder.pending.collectAsStateWithLifecycle()
             LaunchedEffect(model.revision, resumed, focused, model.backgroundVisible) { continueAccess() }
             val dark = darkTheme
             BydCollectorTheme(dark) {
@@ -138,6 +141,9 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
                     if (showSupport) {
                         SupportDialog(LocalBydPalette.current, language, onClose = { showSupport = false })
                     }
+                    reminder?.takeIf { resumed && focused && !showSupport && model.canShowReminder }?.let { id ->
+                        AdbReminderDialog(language, dark) { confirmAdb(id) }
+                    }
                 }
                 BackHandler(enabled = (model.backgroundVisible || (!model.temporaryHome && model.flow.inFlight)) && !showSupport) {
                     if (model.backgroundVisible) completeBackground()
@@ -148,23 +154,35 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
 
     override fun onResume() {
         super.onResume()
+        userLeaving = false
         if (model.clientLeftLauncher && !model.clientConfirmed(RuntimeControl.clientVisibleEpoch.value)) {
             clientLaunchFailed(IllegalStateException("Launcher resumed before Collector UI confirmed visibility"))
         }
         resumed = true
     }
     override fun onPause() { resumed = false; super.onPause() }
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        userLeaving = true
+    }
     override fun onStop() {
         if (!isChangingConfigurations && model.awaitingClient != null) model.clientLeftLauncher = true
+        if (!isChangingConfigurations && (model.canShowReminder || model.confirming)) {
+            AdbReminder.leftApplication(userLeaving || isFinishing)
+        }
         super.onStop()
     }
     override fun onWindowFocusChanged(hasFocus: Boolean) { super.onWindowFocusChanged(hasFocus); focused = hasFocus }
-    override fun onDestroy() { handler.removeCallbacks(adbStart); super.onDestroy() }
+    override fun onDestroy() {
+        if (!isChangingConfigurations) RuntimeControl.accessHandoff = false
+        handler.removeCallbacks(adbStart)
+        super.onDestroy()
+    }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         // singleTask coalesces repeated launcher/manual requests while any access screen is active.
-        if (model.flow.step != Step.COMPLETE || model.installing || model.awaitingClient != null ||
+        if (model.flow.step != Step.COMPLETE || model.installing || model.confirming || model.awaitingClient != null ||
             model.backgroundVisible || model.backgroundSettingsOpen || model.error != null) return
         setIntent(intent)
         resetAccess(intent)
@@ -199,6 +217,15 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
         model.retryAdb()
     }
 
+    private fun confirmAdb(id: String) {
+        if (!resumed || !focused || isFinishing || !model.beginReminder()) return
+        val pending = model
+        val attempt = pending.flow
+        AdbAuthorizationManager.requestStartupAccess(applicationContext, manual = true, confirmation = id) { authorized ->
+            Handler(Looper.getMainLooper()).post { pending.completeReminder(attempt, authorized) }
+        }
+    }
+
     override fun onOpenBackgroundApps() {
         if (model.canRequestAccess) model.backgroundVisible = true
     }
@@ -212,7 +239,7 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
         UiLanguage.fromCode(CollectorSettings(this).uiLanguageCode())
 
     private fun retryClientInstall() {
-        if (model.installing) return
+        if (model.installing || model.confirming) return
         if (model.temporaryHome) {
             model.error = null
             model.revision++
@@ -228,7 +255,7 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
     }
 
     private fun continueAccess() {
-        if (!resumed || !focused || isFinishing || model.error != null || model.flow.inFlight ||
+        if (!resumed || !focused || isFinishing || model.error != null || model.flow.inFlight || model.confirming ||
             model.backgroundVisible || model.backgroundSettingsOpen) return
         val flow = model.flow
         val prefs = getSharedPreferences("startup_setup", MODE_PRIVATE)
@@ -432,7 +459,7 @@ class RuntimeAccessModel : ViewModel() {
     internal var temporaryHome = false
     private var adbAuthorized = false
     internal val canLaunchClient get() = flow.step == Step.COMPLETE && (!temporaryHome || adbAuthorized)
-    internal val canRequestAccess get() = temporaryHome && !installing && !backgroundVisible && !backgroundSettingsOpen &&
+    internal val canRequestAccess get() = temporaryHome && !installing && !confirming && !backgroundVisible && !backgroundSettingsOpen &&
         (flow.step == Step.ADB || (flow.step == Step.COMPLETE && !adbAuthorized))
     internal var error by mutableStateOf<String?>(null)
     internal var manualAdb = false
@@ -441,6 +468,28 @@ class RuntimeAccessModel : ViewModel() {
     internal var clientReady = false
     internal var awaitingClient: Long? = null
     internal var clientLeftLauncher = false
+    internal var confirming = false
+        private set
+    internal val canShowReminder get() = flow.request == "startup" && !flow.inFlight && !backgroundVisible &&
+        !backgroundSettingsOpen && !installing && !confirming && awaitingClient == null &&
+        (error != null || (temporaryHome && flow.step == Step.COMPLETE && !adbAuthorized))
+
+    internal fun beginReminder(): Boolean {
+        if (!canShowReminder) return false
+        confirming = true
+        return true
+    }
+
+    internal fun completeReminder(attempt: StartupAccessSequence, authorized: Boolean) {
+        if (attempt !== flow || !confirming) return
+        confirming = false
+        if (authorized) {
+            adbAuthorized = true
+            error = null
+            repairing = false
+        }
+        revision++
+    }
 
     internal fun clientConfirmed(epoch: Long): Boolean = awaitingClient?.let { epoch > it } == true
 
@@ -455,6 +504,7 @@ class RuntimeAccessModel : ViewModel() {
         adbAuthorized = false
         initialized = true
         manualAdb = request == "adb"
+        confirming = false
         backgroundVisible = false
         error = null
         repairing = false
