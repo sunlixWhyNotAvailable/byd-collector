@@ -7,6 +7,52 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class StartupAccessSequenceTest {
+    @Test fun manualRequestReplacesPendingRsaWithoutAdvancingOnItsLateResult() {
+        val owner = RuntimeAccessModel()
+        owner.reset("startup", missingClient = true)
+        owner.complete(Step.BACKGROUND)
+        val first = owner.flow
+        assertFalse(first.begin(resumed = true, focused = false))
+        assertTrue(first.begin(resumed = true, focused = true))
+        assertTrue(owner.canRequestAccess)
+        owner.retryAdb()
+        assertTrue(owner.manualAdb)
+        assertTrue(owner.flow.begin(resumed = true, focused = true))
+        owner.completeAdb(first, authorized = true)
+        assertFalse(owner.canLaunchClient)
+        assertTrue(owner.flow.inFlight)
+        owner.completeAdb(owner.flow, authorized = false)
+        assertEquals(Step.OVERLAY, owner.flow.step)
+        owner.complete(Step.OVERLAY)
+        owner.complete(Step.INSTALL_SOURCE)
+        owner.complete(Step.LOCATION)
+        assertFalse(owner.canLaunchClient)
+        assertTrue(owner.canRequestAccess)
+        owner.retryAdb()
+        assertTrue(owner.flow.begin(resumed = true, focused = true))
+        owner.completeAdb(owner.flow, authorized = true)
+        assertEquals(Step.OVERLAY, owner.flow.step)
+        assertFalse(owner.canLaunchClient)
+        owner.complete(Step.OVERLAY)
+        owner.complete(Step.INSTALL_SOURCE)
+        owner.complete(Step.LOCATION)
+        assertTrue(owner.canLaunchClient)
+        owner.authorizationLost()
+        assertTrue(owner.canRequestAccess)
+        assertFalse(owner.canLaunchClient)
+    }
+
+    @Test fun onlyNewVisibilityConfirmsFirstLaunchAndInstalledUiNeedsNoAdb() {
+        val owner = RuntimeAccessModel()
+        owner.reset("startup", missingClient = false)
+        while (owner.flow.step != Step.COMPLETE) owner.complete(owner.flow.step)
+        assertTrue(owner.canLaunchClient)
+        assertFalse(owner.clientConfirmed(7))
+        owner.awaitingClient = 7
+        assertFalse(owner.clientConfirmed(7))
+        assertTrue(owner.clientConfirmed(8))
+    }
+
     @Test fun updateRequestAsksInstallSourceThenOverlayAndAdvancesOnDenial() {
         val flow = StartupAccessSequence("update")
         assertEquals(Step.INSTALL_SOURCE, flow.step)

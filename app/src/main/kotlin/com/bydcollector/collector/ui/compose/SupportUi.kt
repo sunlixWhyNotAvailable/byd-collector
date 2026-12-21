@@ -50,17 +50,17 @@ private const val SUPPORT_JAR_URL = "https://send.monobank.ua/jar/bKFV15i9e"
 private const val SUPPORT_JAR_CARD = "4874 1000 3354 3078"
 
 @Composable
-internal fun SupportHeaderAction(language: UiLanguage, onClick: () -> Unit) {
+internal fun SupportHeaderAction(language: UiLanguage, onClick: (() -> Unit)?) {
     val palette = LocalBydPalette.current
     val supportPress = rememberPressFeedback(releaseHoldMillis = VISUAL_PRESS_HOLD_MS)
     Text(if (language == UiLanguage.UK) "Проєкт і підтримка" else "Project and support",
-        color = palette.accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+        color = if (onClick != null) palette.accent else palette.muted, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
         maxLines = 1, overflow = TextOverflow.Ellipsis,
         modifier = Modifier.clip(RoundedCornerShape(4.dp))
             .background(if (supportPress.pressed) palette.activeSoft else Color.Transparent)
-            .then(supportPress.modifier)
+            .then(if (onClick != null) supportPress.modifier else Modifier)
             .clickable(role = Role.Button, interactionSource = supportPress.interactionSource,
-                indication = null, onClick = onClick)
+                indication = null, enabled = onClick != null) { onClick?.invoke() }
             .padding(horizontal = 6.dp, vertical = 8.dp))
 }
 

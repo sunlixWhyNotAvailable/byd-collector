@@ -484,14 +484,35 @@ internal fun BackgroundAppsSetupPrompt(
 }
 
 @Composable
+internal fun StartupHome(
+    state: DashboardState?,
+    language: UiLanguage,
+    darkTheme: Boolean,
+    version: String,
+    actions: HomeAccessActions
+) {
+    val s = strings(language)
+    Column(Modifier.fillMaxSize().padding(horizontal = 18.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        TopHeader(state, language, darkTheme, version, s, actions, onSupportClick = null)
+        DashboardSurface(Modifier.weight(1f).fillMaxWidth()) {
+            Box(Modifier.fillMaxWidth().weight(1f)) {
+                MainTab(state, s, actions, remember { BydCollectorActionUiState() }, remember { UiSessionState() }, true)
+            }
+        }
+        BottomTabs(AppTab.MAIN, s, actions = null)
+    }
+}
+
+@Composable
 private fun TopHeader(
     state: DashboardState?,
     language: UiLanguage,
     darkTheme: Boolean,
     appVersionName: String,
     strings: UiStrings,
-    actions: BydCollectorActions,
-    onSupportClick: () -> Unit
+    actions: HomeAccessActions,
+    onSupportClick: (() -> Unit)?
 ) {
     val p = LocalBydPalette.current
     Row(
@@ -718,25 +739,27 @@ private fun TabScrollColumn(
 private fun MainTab(
     state: DashboardState?,
     strings: UiStrings,
-    actions: BydCollectorActions,
+    actions: HomeAccessActions,
     actionUiState: BydCollectorActionUiState,
     session: UiSessionState,
     contentReady: Boolean
 ) {
+    val controls = actions as? BydCollectorActions
     TabScrollColumn(AppTab.MAIN, session, contentReady) {
         ScreenTitle(strings.mainTab, strings.mainSubtitle)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             MainCollectionCard(
                 state = state,
                 strings = strings,
-                actions = actions,
+                access = actions,
+                actions = controls,
                 actionUiState = actionUiState,
                 modifier = Modifier.weight(1.15f)
             )
             MainStatusCard(
                 state = state,
                 strings = strings,
-                actions = actions,
+                actions = controls,
                 actionUiState = actionUiState,
                 modifier = Modifier.weight(1f)
             )
@@ -749,7 +772,8 @@ private fun MainTab(
 private fun MainCollectionCard(
     state: DashboardState?,
     strings: UiStrings,
-    actions: BydCollectorActions,
+    access: HomeAccessActions,
+    actions: BydCollectorActions?,
     actionUiState: BydCollectorActionUiState,
     modifier: Modifier
 ) {
@@ -758,15 +782,15 @@ private fun MainCollectionCard(
             val status = state?.mainRuntimeStatus ?: RuntimeActionStatus.STOPPED
             ActionButton(
                 if (status == RuntimeActionStatus.STARTING) strings.starting else strings.start,
-                actions::onStartMain,
+                { actions?.onStartMain() },
                 primary = true,
-                enabled = status != RuntimeActionStatus.STARTING && status != RuntimeActionStatus.RUNNING && !actionUiState.isPending("mainStart"),
+                enabled = actions != null && status != RuntimeActionStatus.STARTING && status != RuntimeActionStatus.RUNNING && !actionUiState.isPending("mainStart"),
                 modifier = Modifier.weight(1f)
             )
             ActionButton(
                 if (status == RuntimeActionStatus.STOPPING) strings.stopping else strings.stop,
-                actions::onStopMain,
-                enabled = status != RuntimeActionStatus.STOPPING && status != RuntimeActionStatus.STOPPED && !actionUiState.isPending("mainStop"),
+                { actions?.onStopMain() },
+                enabled = actions != null && status != RuntimeActionStatus.STOPPING && status != RuntimeActionStatus.STOPPED && !actionUiState.isPending("mainStop"),
                 modifier = Modifier.weight(1f)
             )
         }
@@ -774,16 +798,17 @@ private fun MainCollectionCard(
             Text(strings.permissions, color = LocalBydPalette.current.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(0.75f))
             ActionButton(
                 if (actionUiState.adbGrant) strings.loading else strings.grantAdb,
-                actions::onGrantAdb,
+                access::onGrantAdb,
                 primary = true,
                 enabled = !actionUiState.adbGrant,
                 modifier = Modifier.weight(0.9f)
             )
             Spacer(Modifier.width(10.dp))
-            ActionButton(strings.backgroundWork, actions::onOpenBackgroundApps, modifier = Modifier.weight(0.9f))
+            ActionButton(strings.backgroundWork, access::onOpenBackgroundApps, modifier = Modifier.weight(0.9f))
         }
         SwitchControlRow(
-            SwitchToggle(state?.autoStartEnabled == true, actions::onToggleMainAutoStart, enabled = !actionUiState.isPending("mainAuto")),
+            SwitchToggle(state?.autoStartEnabled == true, { actions?.onToggleMainAutoStart(it) },
+                enabled = actions != null && !actionUiState.isPending("mainAuto")),
             Modifier.fillMaxWidth().height(42.dp)
         ) {
             Text(strings.autoStart, color = LocalBydPalette.current.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
@@ -795,7 +820,7 @@ private fun MainCollectionCard(
 private fun MainStatusCard(
     state: DashboardState?,
     strings: UiStrings,
-    actions: BydCollectorActions,
+    actions: BydCollectorActions?,
     actionUiState: BydCollectorActionUiState,
     modifier: Modifier
 ) {
@@ -818,9 +843,9 @@ private fun MainStatusCard(
         }
         ActionButton(
             if (actionUiState.mainArchivePreflight) strings.loading else strings.archiveDatabase,
-            actions::onOpenArchiveDatabase,
+            { actions?.onOpenArchiveDatabase() },
             primary = true,
-            enabled = !actionUiState.mainArchivePreflight,
+            enabled = actions != null && !actionUiState.mainArchivePreflight,
             modifier = Modifier.fillMaxWidth()
         )
     }
@@ -4419,7 +4444,7 @@ private fun List<ReleaseNotesMarkdownSpan>.toAnnotatedString(): AnnotatedString 
 }
 
 @Composable
-private fun BottomTabs(activeTab: AppTab, strings: UiStrings, actions: BydCollectorActions) {
+private fun BottomTabs(activeTab: AppTab, strings: UiStrings, actions: BydCollectorActions?) {
     val tabs = listOf(
         AppTab.MAIN to (strings.mainTab to BottomTabIcon.HOME),
         AppTab.ALL_PARAMETERS to (strings.allTab to BottomTabIcon.STORAGE),
@@ -4443,15 +4468,15 @@ private fun BottomTabs(activeTab: AppTab, strings: UiStrings, actions: BydCollec
             val selected = tab == activeTab
             val interactionSource = remember { MutableInteractionSource() }
             val press = rememberForcedPressClick(
-                enabled = true
-            ) { actions.onTabSelected(tab) }
+                enabled = actions != null
+            ) { actions?.onTabSelected(tab) }
             Row(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
                     .pressScaleModifier(interactionSource, forcePressed = press.visualPressed)
                     .background(if (selected) p.active else p.surface, Rounded8)
-                    .clickableNoRipple(interactionSource, press.visualPressed, enabled = !press.locked) { press.onClick() }
+                    .clickableNoRipple(interactionSource, press.visualPressed, enabled = actions != null && !press.locked) { press.onClick() }
                     .borderSafe(if (selected) p.accent else p.surface)
                     .padding(horizontal = 10.dp),
                 horizontalArrangement = Arrangement.Center,

@@ -8,6 +8,7 @@ import com.bydcollector.collector.system.CollectorAutoStart
 import com.bydcollector.collector.update.UpdateInfo
 import com.bydcollector.collector.ha.HaRunSession
 import com.bydcollector.collector.ha.HaExportChannel
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 
@@ -16,6 +17,7 @@ internal object RuntimeControl {
     private val main = Handler(Looper.getMainLooper())
     private val observers = mutableMapOf<IBinder, IBinder.DeathRecipient>()
     private val visible = mutableSetOf<IBinder>()
+    internal val clientVisibleEpoch = MutableStateFlow(0L)
 
     fun call(context: Context, operation: String, args: Bundle): Bundle {
         val task = FutureTask { onMain(context.applicationContext as BydCollectorApplication, operation, args) }
@@ -49,6 +51,7 @@ internal object RuntimeControl {
                 if (wasVisible != visible.isNotEmpty()) {
                     if (visible.isEmpty()) update.onUiHidden() else update.onUiVisible()
                 }
+                if (args.getBoolean("ui")) clientVisibleEpoch.value++
             }
             "attach" -> if (!CollectorSettings(app).isUserShutdownRequested() && !CollectorService.isRunning()) {
                 CollectorServiceController.start(app)

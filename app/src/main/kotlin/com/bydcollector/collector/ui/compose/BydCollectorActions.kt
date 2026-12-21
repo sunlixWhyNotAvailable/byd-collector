@@ -258,17 +258,20 @@ data class TelegramUiActions(
     val onTestConnection: () -> Unit = {}
 )
 
-interface BydCollectorActions {
-    fun onTabSelected(tab: AppTab)
-    fun onKpiViewportVisibilityChanged(visible: Boolean) {}
+interface HomeAccessActions {
     fun onLanguageSelected(language: UiLanguage)
     fun onDarkThemeSelected(dark: Boolean)
+    fun onGrantAdb()
+    fun onOpenBackgroundApps()
+}
+
+interface BydCollectorActions : HomeAccessActions {
+    fun onTabSelected(tab: AppTab)
+    fun onKpiViewportVisibilityChanged(visible: Boolean) {}
 
     fun onStartMain()
     fun onStopMain()
     fun onToggleMainAutoStart(enabled: Boolean)
-    fun onGrantAdb()
-    fun onOpenBackgroundApps()
     fun onOpenArchiveDatabase()
     fun onOpenArchiveDebugDatabase()
     fun onConfirmDatabaseMaintenance()

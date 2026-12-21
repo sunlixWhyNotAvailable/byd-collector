@@ -22,33 +22,43 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import com.bydcollector.collector.BuildConfig
 import com.bydcollector.collector.BydCollectorApplication
 import com.bydcollector.collector.adb.AdbAuthorizationManager
 import com.bydcollector.collector.adb.AdbLocalClient
 import com.bydcollector.collector.service.CollectorSettings
+import com.bydcollector.collector.ui.DashboardStateProvider
 import com.bydcollector.collector.ui.compose.*
+import com.bydcollector.collector.util.diagnosticDetail
 import com.bydcollector.collector.runtime.StartupAccessSequence.Step
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import java.io.File
 import java.security.MessageDigest
 import java.util.zip.ZipFile
 
 /** Retains the public package, data and launcher identity, but never owns the Recents task. */
-class RuntimeLauncherActivity : ComponentActivity() {
+class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
     private lateinit var model: RuntimeAccessModel
+    private var language by mutableStateOf(UiLanguage.UK)
+    private var darkTheme by mutableStateOf(true)
     private val handler = Handler(Looper.getMainLooper())
     private var resumed by mutableStateOf(false)
     private var focused by mutableStateOf(false)
     private var adbPosted = false
     private val adbStart = Runnable {
         adbPosted = false
-        if (model.flow.step != Step.ADB || !model.flow.begin(resumed, focused)) return@Runnable
+        val flow = model.flow
+        if (model.backgroundVisible || model.backgroundSettingsOpen || flow.step != Step.ADB ||
+            !flow.begin(resumed, focused)) return@Runnable
         model.revision++
         val pending = model
         val app = applicationContext
         event("adb_started", "manual=${pending.manualAdb}")
-        AdbAuthorizationManager.requestStartupAccess(app, pending.manualAdb) {
-            Handler(Looper.getMainLooper()).post { pending.complete(Step.ADB) }
+        AdbAuthorizationManager.requestStartupAccess(app, pending.manualAdb) { authorized ->
+            Handler(Looper.getMainLooper()).post { pending.completeAdb(flow, authorized) }
         }
     }
     private val backgroundSettings = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -74,16 +84,23 @@ class RuntimeLauncherActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         check(!BuildConfig.RUNTIME_CLIENT)
         model = ViewModelProvider(this)[RuntimeAccessModel::class.java]
-        if (!model.initialized) model.reset(request(intent))
+        if (!model.initialized) resetAccess(intent)
+        language = launcherLanguage()
+        darkTheme = RuntimeUiAppearance.dark(this)
+        // The launcher is normally stopped by the time the initialized UI reports visibility.
+        lifecycleScope.launch {
+            RuntimeControl.clientVisibleEpoch.first { model.clientConfirmed(it) }
+            finishAndRemoveTask()
+        }
         setContent {
             var showSupport by rememberSaveable { mutableStateOf(false) }
-            LaunchedEffect(model.revision, resumed, focused) { continueAccess() }
-            val dark = RuntimeUiAppearance.dark(this)
+            LaunchedEffect(model.revision, resumed, focused, model.backgroundVisible) { continueAccess() }
+            val dark = darkTheme
             BydCollectorTheme(dark) {
                 Box(Modifier.fillMaxSize().background(LocalBydPalette.current.background)) {
                     if (model.installing && model.repairing) {
                         RuntimeRecoveryPanel(
-                            language = launcherLanguage(),
+                            language = language,
                             phase = RuntimeRecoveryUiPhase.INSTALLING,
                             darkTheme = dark,
                             onRetry = {},
@@ -91,40 +108,99 @@ class RuntimeLauncherActivity : ComponentActivity() {
                         )
                     } else if (model.error != null) {
                         RuntimeRecoveryPanel(
-                            language = launcherLanguage(),
+                            language = language,
                             phase = RuntimeRecoveryUiPhase.FAILED,
                             darkTheme = dark,
                             onRetry = ::retryClientInstall,
                             onClose = ::finishAndRemoveTask
                         )
+                    } else if (model.temporaryHome) {
+                        val app = applicationContext
+                        val cache = remember { BydCollectorApplication.dashboardUiStateStore(app) }
+                        LaunchedEffect(cache) {
+                            if (cache.currentChrome() == null) {
+                                try {
+                                    cache.seed(DashboardStateProvider(app, { BydCollectorApplication.store(app) },
+                                        CollectorSettings(app)).loadInitial())
+                                } catch (error: Exception) {
+                                    event("home_initial_failed", error.diagnosticDetail())
+                                }
+                            }
+                        }
+                        val snapshot by cache.chromeState.collectAsStateWithLifecycle()
+                        StartupHome(snapshot?.state, language, dark, BuildConfig.VERSION_NAME, this@RuntimeLauncherActivity)
                     }
                     if (model.backgroundVisible && !showSupport) {
-                        BackgroundAppsSetupPrompt(strings(launcherLanguage()),
+                        BackgroundAppsSetupPrompt(strings(language),
                             onSupport = { showSupport = true },
                             onOpenSettings = ::openBackgroundSettings, onDismiss = ::completeBackground)
                     }
                     if (showSupport) {
-                        SupportDialog(LocalBydPalette.current, launcherLanguage(), onClose = { showSupport = false })
+                        SupportDialog(LocalBydPalette.current, language, onClose = { showSupport = false })
                     }
                 }
-                BackHandler(enabled = model.flow.inFlight && !showSupport) {
+                BackHandler(enabled = (model.backgroundVisible || (!model.temporaryHome && model.flow.inFlight)) && !showSupport) {
                     if (model.backgroundVisible) completeBackground()
                 }
             }
         }
     }
 
-    override fun onResume() { super.onResume(); resumed = true }
+    override fun onResume() {
+        super.onResume()
+        if (model.clientLeftLauncher && !model.clientConfirmed(RuntimeControl.clientVisibleEpoch.value)) {
+            clientLaunchFailed(IllegalStateException("Launcher resumed before Collector UI confirmed visibility"))
+        }
+        resumed = true
+    }
     override fun onPause() { resumed = false; super.onPause() }
+    override fun onStop() {
+        if (!isChangingConfigurations && model.awaitingClient != null) model.clientLeftLauncher = true
+        super.onStop()
+    }
     override fun onWindowFocusChanged(hasFocus: Boolean) { super.onWindowFocusChanged(hasFocus); focused = hasFocus }
     override fun onDestroy() { handler.removeCallbacks(adbStart); super.onDestroy() }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         // singleTask coalesces repeated launcher/manual requests while any access screen is active.
-        if (model.flow.step != Step.COMPLETE || model.installing) return
+        if (model.flow.step != Step.COMPLETE || model.installing || model.awaitingClient != null ||
+            model.backgroundVisible || model.backgroundSettingsOpen || model.error != null) return
         setIntent(intent)
-        model.reset(request(intent))
+        resetAccess(intent)
+    }
+
+    private fun resetAccess(intent: Intent) {
+        val request = request(intent)
+        val missingClient = request == "startup" && try {
+            packageManager.getApplicationInfo(RuntimeEndpoint.UI_PACKAGE, 0)
+            false
+        } catch (_: PackageManager.NameNotFoundException) {
+            true
+        }
+        model.reset(request, missingClient)
+    }
+
+    override fun onLanguageSelected(language: UiLanguage) {
+        CollectorSettings(this).setUiLanguageCode(language.code)
+        RuntimeUiAppearance.save(this, language = language)
+        this.language = language
+    }
+
+    override fun onDarkThemeSelected(dark: Boolean) {
+        RuntimeUiAppearance.save(this, dark = dark)
+        darkTheme = dark
+    }
+
+    override fun onGrantAdb() {
+        if (!model.canRequestAccess) return
+        handler.removeCallbacks(adbStart)
+        adbPosted = false
+        model.retryAdb()
+    }
+
+    override fun onOpenBackgroundApps() {
+        if (model.canRequestAccess) model.backgroundVisible = true
     }
 
     private fun request(intent: Intent): String =
@@ -137,18 +213,28 @@ class RuntimeLauncherActivity : ComponentActivity() {
 
     private fun retryClientInstall() {
         if (model.installing) return
-        model.reset("startup")
-        model.flow.complete(Step.BACKGROUND)
-        model.manualAdb = true
+        if (model.temporaryHome) {
+            model.error = null
+            model.revision++
+        } else model.retryAdb()
+    }
+
+    private fun clientLaunchFailed(error: Exception) {
+        model.awaitingClient = null
+        model.clientLeftLauncher = false
+        model.clientReady = false
+        model.error = error.toString()
+        event("client_launch_failed", error.diagnosticDetail())
     }
 
     private fun continueAccess() {
-        if (!resumed || !focused || isFinishing || model.error != null || model.flow.inFlight) return
+        if (!resumed || !focused || isFinishing || model.error != null || model.flow.inFlight ||
+            model.backgroundVisible || model.backgroundSettingsOpen) return
         val flow = model.flow
         val prefs = getSharedPreferences("startup_setup", MODE_PRIVATE)
         when (flow.step) {
             Step.BACKGROUND -> {
-                if (flow.request == "startup" && automaticAccessCompleted) { launchClient(); return }
+                if (flow.request == "startup" && automaticAccessCompleted && !model.temporaryHome) { launchClient(); return }
                 if (flow.request == "startup" && (prefs.getInt("background_settings_version", -1) == BuildConfig.VERSION_CODE ||
                     prefs.getBoolean("background_settings_pending_return", false))) {
                     completeBackground()
@@ -204,23 +290,28 @@ class RuntimeLauncherActivity : ComponentActivity() {
                 }
             }
             Step.COMPLETE -> {
-                if (flow.request == "startup") { automaticAccessCompleted = true; launchClient() }
+                if (flow.request == "startup") {
+                    if (!model.canLaunchClient) return
+                    automaticAccessCompleted = true
+                    launchClient()
+                }
                 else finishAndRemoveTask()
             }
         }
     }
 
     private fun completeBackground() {
-        if (model.flow.step != Step.BACKGROUND) return
+        model.backgroundSettingsOpen = false
         getSharedPreferences("startup_setup", MODE_PRIVATE).edit()
             .putInt("background_settings_version", BuildConfig.VERSION_CODE)
             .remove("background_settings_pending_return").apply()
         model.backgroundVisible = false
         event("background_handled", "version=${BuildConfig.VERSION_CODE}; OEM toggle not verified")
-        model.complete(Step.BACKGROUND)
+        if (model.flow.step == Step.BACKGROUND) model.complete(Step.BACKGROUND) else model.revision++
     }
 
     private fun openBackgroundSettings() {
+        model.backgroundSettingsOpen = true
         model.backgroundVisible = false
         getSharedPreferences("startup_setup", MODE_PRIVATE).edit().putBoolean("background_settings_pending_return", true).apply()
         val intents = listOf(Intent(Intent.ACTION_MAIN).setClassName("com.byd.appstartmanagement",
@@ -238,14 +329,19 @@ class RuntimeLauncherActivity : ComponentActivity() {
     }
 
     private fun launchClient() {
-        if (model.installing) return
+        if (model.installing || model.awaitingClient != null) return
         if (model.clientReady) {
-            startActivity(RuntimeUiAppearance.forLaunch(Intent(intent.action).setClassName(RuntimeEndpoint.UI_PACKAGE,
-                "com.bydcollector.collector.MainActivity").apply {
-                intent.categories?.forEach(::addCategory)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            }, launcherLanguage(), RuntimeUiAppearance.dark(this)))
-            finishAndRemoveTask()
+            if (model.temporaryHome) model.awaitingClient = RuntimeControl.clientVisibleEpoch.value
+            try {
+                startActivity(RuntimeUiAppearance.forLaunch(Intent(intent.action).setClassName(RuntimeEndpoint.UI_PACKAGE,
+                    "com.bydcollector.collector.MainActivity").apply {
+                    intent.categories?.forEach(::addCategory)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }, language, darkTheme))
+                if (!model.temporaryHome) finishAndRemoveTask()
+            } catch (error: RuntimeException) {
+                clientLaunchFailed(error)
+            }
             return
         }
         model.installing = true
@@ -262,9 +358,10 @@ class RuntimeLauncherActivity : ComponentActivity() {
             Handler(Looper.getMainLooper()).post {
                 pending.installing = false
                 pending.clientReady = result.isSuccess
-                pending.error = result.exceptionOrNull()?.let {
-                    event("client_install_failed", "${it.javaClass.simpleName}: ${it.message}")
-                    "${it.javaClass.simpleName}: ${it.message}"
+                result.exceptionOrNull()?.let {
+                    event("client_install_failed", it.diagnosticDetail())
+                    if (pending.temporaryHome && it is ClientAuthorizationRequired) pending.authorizationLost()
+                    else pending.error = it.toString()
                 }
                 pending.revision++
             }
@@ -304,7 +401,12 @@ class RuntimeLauncherActivity : ComponentActivity() {
                 "client_install_adb_key_failed", authorization.detail
             )
         }
-        check(authorization.category == "adb_authorization_connected") { authorization.message }
+        if (authorization.category == "adb_authorization_required") {
+            throw ClientAuthorizationRequired("${authorization.message}: ${authorization.detail.orEmpty()}")
+        }
+        check(authorization.category == "adb_authorization_connected") {
+            "${authorization.category}: ${authorization.message} ${authorization.detail.orEmpty()}"
+        }
         val apk = applicationInfo.sourceDir
         val quote = { value: String -> "'" + value.replace("'", "'\\''") + "'" }
         val result = client.execShell("CLASSPATH=${quote(apk)} app_process / ${RuntimeUiInstallerMain::class.java.name} ${quote(apk)} $expected",
@@ -318,20 +420,39 @@ class RuntimeLauncherActivity : ComponentActivity() {
     }
 }
 
+private class ClientAuthorizationRequired(message: String) : IllegalStateException(message)
+
 /** Retained across Activity recreation, including outstanding RSA and Android permission results. */
 class RuntimeAccessModel : ViewModel() {
     internal lateinit var flow: StartupAccessSequence
     internal var initialized = false
     internal var revision by mutableIntStateOf(0)
     internal var backgroundVisible by mutableStateOf(false)
+    internal var backgroundSettingsOpen = false
+    internal var temporaryHome = false
+    private var adbAuthorized = false
+    internal val canLaunchClient get() = flow.step == Step.COMPLETE && (!temporaryHome || adbAuthorized)
+    internal val canRequestAccess get() = temporaryHome && !installing && !backgroundVisible && !backgroundSettingsOpen &&
+        (flow.step == Step.ADB || (flow.step == Step.COMPLETE && !adbAuthorized))
     internal var error by mutableStateOf<String?>(null)
     internal var manualAdb = false
     internal var installing = false
     internal var repairing by mutableStateOf(false)
     internal var clientReady = false
+    internal var awaitingClient: Long? = null
+    internal var clientLeftLauncher = false
 
-    internal fun reset(request: String) {
+    internal fun clientConfirmed(epoch: Long): Boolean = awaitingClient?.let { epoch > it } == true
+
+    internal fun authorizationLost() {
+        adbAuthorized = false
+        repairing = false
+    }
+
+    internal fun reset(request: String, missingClient: Boolean) {
         flow = StartupAccessSequence(request)
+        temporaryHome = missingClient
+        adbAuthorized = false
         initialized = true
         manualAdb = request == "adb"
         backgroundVisible = false
@@ -339,6 +460,19 @@ class RuntimeAccessModel : ViewModel() {
         repairing = false
         clientReady = false
         revision++
+    }
+
+    internal fun retryAdb() {
+        reset("startup", temporaryHome)
+        flow.complete(Step.BACKGROUND)
+        manualAdb = true
+    }
+
+    internal fun completeAdb(attempt: StartupAccessSequence, authorized: Boolean) {
+        // FORCE cancels the previous local request and can deliver its terminal callback late.
+        if (attempt !== flow || flow.step != Step.ADB || !flow.inFlight) return
+        adbAuthorized = authorized
+        complete(Step.ADB)
     }
 
     internal fun complete(step: Step) { flow.complete(step); revision++ }

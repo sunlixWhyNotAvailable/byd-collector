@@ -48,10 +48,11 @@ object AdbAuthorizationManager {
     } else runtimeSnapshot
 
     /** Bootstrap must not open telemetry databases or depend on the separate UI APK. */
-    fun requestStartupAccess(context: Context, manual: Boolean, onTerminal: () -> Unit) {
+    fun requestStartupAccess(context: Context, manual: Boolean, onTerminal: (Boolean) -> Unit) {
         val app = context.applicationContext
         val terminalDelivered = AtomicBoolean(false)
-        val terminal = { if (terminalDelivered.compareAndSet(false, true)) onTerminal() }
+        val connected = AtomicBoolean(false)
+        val terminal = { if (terminalDelivered.compareAndSet(false, true)) onTerminal(connected.get()) }
         val submitted = coordinator.submit(AccessCheckMode.FORCE, onTerminal = terminal) { lease ->
             try {
                 val client = AdbLocalClient(File(app.filesDir, "adb_keys"), cancellation = lease.cancellation,
@@ -69,7 +70,9 @@ object AdbAuthorizationManager {
                     }
                 }
                 lease.cancellation.throwIfCancelled()
-                publishSnapshot(app, lease, AccessRuntimeSnapshot(!RequiredAccessChecker.hasMissingRequiredAccess(app), authorized))
+                publishSnapshot(app, lease, AccessRuntimeSnapshot(!RequiredAccessChecker.hasMissingRequiredAccess(app), authorized)) {
+                    connected.set(authorized)
+                }
             } catch (error: Exception) {
                 recordObservation(app, "startup_error", error.diagnosticDetail())
                 publishSnapshot(app, lease, AccessRuntimeSnapshot(
