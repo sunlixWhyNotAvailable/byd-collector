@@ -2,7 +2,6 @@ package com.bydcollector.collector.runtime
 
 import android.Manifest
 import android.content.Intent
-import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -28,7 +27,6 @@ import com.bydcollector.collector.BuildConfig
 import com.bydcollector.collector.BydCollectorApplication
 import com.bydcollector.collector.adb.AdbAuthorizationManager
 import com.bydcollector.collector.adb.AdbReminder
-import com.bydcollector.collector.adb.AdbLocalClient
 import com.bydcollector.collector.service.CollectorSettings
 import com.bydcollector.collector.ui.DashboardStateProvider
 import com.bydcollector.collector.ui.compose.*
@@ -36,9 +34,6 @@ import com.bydcollector.collector.util.diagnosticDetail
 import com.bydcollector.collector.runtime.StartupAccessSequence.Step
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import java.io.File
-import java.security.MessageDigest
-import java.util.zip.ZipFile
 
 /** Retains the public package, data and launcher identity, but never owns the Recents task. */
 class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
@@ -109,7 +104,7 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
                             onRetry = {},
                             onClose = ::finishAndRemoveTask
                         )
-                    } else if (model.error != null) {
+                    } else if (showClientError) {
                         RuntimeRecoveryPanel(
                             language = language,
                             phase = RuntimeRecoveryUiPhase.FAILED,
@@ -197,6 +192,11 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
             true
         }
         model.reset(request, missingClient)
+        if (request == "startup" && !automaticAccessCompleted) {
+            val owner = packageManager.getPackageInfo(packageName, 0)
+            // The replacement broadcast may still be queued, or its process may have died.
+            if (owner.lastUpdateTime != owner.firstInstallTime) prepareClient(beforeAccess = true)
+        }
     }
 
     override fun onLanguageSelected(language: UiLanguage) {
@@ -254,8 +254,12 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
         event("client_launch_failed", error.diagnosticDetail())
     }
 
+    // A fast preflight failure must not preempt the per-version reminder or bypass it on Retry.
+    private val showClientError: Boolean
+        get() = model.error != null && (model.flow.step != Step.BACKGROUND || automaticAccessCompleted)
+
     private fun continueAccess() {
-        if (!resumed || !focused || isFinishing || model.error != null || model.flow.inFlight || model.confirming ||
+        if (!resumed || !focused || isFinishing || showClientError || model.flow.inFlight || model.confirming ||
             model.backgroundVisible || model.backgroundSettingsOpen) return
         val flow = model.flow
         val prefs = getSharedPreferences("startup_setup", MODE_PRIVATE)
@@ -270,7 +274,7 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
                     event("background_prompt", "request=${flow.request}")
                 }
             }
-            Step.ADB -> if (!adbPosted) {
+            Step.ADB -> if (!adbPosted && !model.installing) {
                 adbPosted = true
                 handler.postDelayed(adbStart, 600L)
             }
@@ -371,83 +375,36 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
             }
             return
         }
+        prepareClient(beforeAccess = false)
+    }
+
+    private fun prepareClient(beforeAccess: Boolean) {
         model.installing = true
         model.revision++
         val pending = model
-        val app = applicationContext
-        // The operation belongs to the owner, not the client being installed/replaced.
-        Thread({
-            val result = runCatching { synchronized(INSTALL_LOCK) {
-                ensureClient(app) {
-                    Handler(Looper.getMainLooper()).post { pending.repairing = true }
-                }
-            } }
-            Handler(Looper.getMainLooper()).post {
+        val install = RuntimeUiInstaller.ensureClient(application as BydCollectorApplication)
+        if (!beforeAccess) install.repairRequired.thenRun { handler.post { pending.repairing = true } }
+        install.finished.whenComplete { _, error ->
+            handler.post {
                 pending.installing = false
-                pending.clientReady = result.isSuccess
-                result.exceptionOrNull()?.let {
-                    event("client_install_failed", it.diagnosticDetail())
-                    if (pending.temporaryHome && it is ClientAuthorizationRequired) pending.authorizationLost()
-                    else pending.error = it.toString()
+                // Revalidate the cached package identity after a possibly long settings visit.
+                pending.clientReady = !beforeAccess && error == null
+                when {
+                    beforeAccess && error == null -> pending.temporaryHome = false
+                    error == null -> Unit
+                    beforeAccess && error is ClientAdbUnavailable -> Unit // Normal focused authorization follows.
+                    pending.temporaryHome && error is ClientAdbUnavailable && error.requiresGrant -> pending.authorizationLost()
+                    else -> pending.error = error.toString()
                 }
                 pending.revision++
             }
-        }, "collector-client-bootstrap").start()
+        }
     }
 
     companion object {
-        private val INSTALL_LOCK = Any()
-        private var verifiedClient: Pair<String, Long>? = null
         private var automaticAccessCompleted = false
-
-    private fun ensureClient(context: Context, onRepairRequired: () -> Unit) = with(context) {
-        fun installedIdentity(): Pair<String, Long>? = runCatching {
-            val pm = packageManager
-            val info = pm.getPackageInfo(RuntimeEndpoint.UI_PACKAGE, 0)
-            val client = pm.getApplicationInfo(RuntimeEndpoint.UI_PACKAGE, 0)
-            check(client.uid != applicationInfo.uid &&
-                pm.checkSignatures(packageName, RuntimeEndpoint.UI_PACKAGE) == PackageManager.SIGNATURE_MATCH)
-            client.sourceDir to info.lastUpdateTime
-        }.getOrNull()
-        // Installed APK paths are immutable; a replacement invalidates this process-local proof.
-        val installed = installedIdentity()
-        if (installed != null && installed == verifiedClient) return
-        val expected = assets.open("collector-ui.apk").use(::sha256)
-        fun matches(): Boolean = runCatching {
-            val identity = installedIdentity() ?: return@runCatching false
-            (File(identity.first).inputStream().use(::sha256) == expected).also { matches ->
-                if (matches) verifiedClient = identity
-            }
-        }.getOrDefault(false)
-        if (matches()) return
-        onRepairRequired()
-        val client = AdbLocalClient(File(filesDir, "adb_keys"))
-        val authorization = client.checkAuthorizationReadOnly()
-        if (authorization.category.startsWith("adb_key_")) {
-            (applicationContext as BydCollectorApplication).recordUpdateEvent(
-                "client_install_adb_key_failed", authorization.detail
-            )
-        }
-        if (authorization.category == "adb_authorization_required") {
-            throw ClientAuthorizationRequired("${authorization.message}: ${authorization.detail.orEmpty()}")
-        }
-        check(authorization.category == "adb_authorization_connected") {
-            "${authorization.category}: ${authorization.message} ${authorization.detail.orEmpty()}"
-        }
-        val apk = applicationInfo.sourceDir
-        val quote = { value: String -> "'" + value.replace("'", "'\\''") + "'" }
-        val result = client.execShell("CLASSPATH=${quote(apk)} app_process / ${RuntimeUiInstallerMain::class.java.name} ${quote(apk)} $expected",
-            timeoutMs = 120_000)
-        check(result.ok && result.output.contains("COLLECTOR_UI_INSTALLED")) {
-            "UI installation failed: ${result.error ?: result.output.take(300)}"
-        }
-        check(matches()) { "Installed UI identity or digest mismatch" }
-    }
-
     }
 }
-
-private class ClientAuthorizationRequired(message: String) : IllegalStateException(message)
 
 /** Retained across Activity recreation, including outstanding RSA and Android permission results. */
 class RuntimeAccessModel : ViewModel() {
@@ -526,37 +483,4 @@ class RuntimeAccessModel : ViewModel() {
     }
 
     internal fun complete(step: Step) { flow.complete(step); revision++ }
-}
-
-/** Shell UID extracts only our embedded, digest-checked APK; no private app data is exposed. */
-object RuntimeUiInstallerMain {
-    @JvmStatic fun main(args: Array<String>) {
-        try {
-            require(args.size == 2 && args[1].matches(Regex("[a-f0-9]{64}")))
-            val target = File("/data/local/tmp/bydcollector-ui-${args[1]}.apk")
-            try {
-                ZipFile(args[0]).use { zip ->
-                    val entry = requireNotNull(zip.getEntry("assets/collector-ui.apk"))
-                    require(entry.size in 1..200_000_000)
-                    zip.getInputStream(entry).use { input -> target.outputStream().use { input.copyTo(it) } }
-                }
-                check(target.inputStream().use(::sha256) == args[1]) { "Embedded UI digest mismatch" }
-                val process = ProcessBuilder("/system/bin/pm", "install", "-r", target.absolutePath).redirectErrorStream(true).start()
-                val output = process.inputStream.bufferedReader().use { it.readText() }
-                check(process.waitFor() == 0 && output.trim() == "Success") { output.take(300) }
-                println("COLLECTOR_UI_INSTALLED")
-            } finally { target.delete() }
-            kotlin.system.exitProcess(0)
-        } catch (error: Exception) {
-            System.err.println("UI_INSTALL_ERROR: ${error.javaClass.simpleName}: ${error.message}")
-            kotlin.system.exitProcess(1)
-        }
-    }
-}
-
-private fun sha256(input: java.io.InputStream): String {
-    val digest = MessageDigest.getInstance("SHA-256")
-    val buffer = ByteArray(64 * 1024)
-    while (true) { val count = input.read(buffer); if (count < 0) break; digest.update(buffer, 0, count) }
-    return digest.digest().joinToString("") { "%02x".format(it) }
 }
