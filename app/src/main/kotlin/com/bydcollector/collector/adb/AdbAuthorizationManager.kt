@@ -2,6 +2,7 @@ package com.bydcollector.collector.adb
 
 import android.content.Context
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import com.bydcollector.collector.BydCollectorApplication
 import com.bydcollector.collector.data.direct.DirectHelperOwnerMode
@@ -9,6 +10,7 @@ import com.bydcollector.collector.data.direct.DirectVehicleHelper
 import com.bydcollector.collector.data.direct.DirectVehicleHelperClient
 import com.bydcollector.collector.data.local.TelemetryStore
 import com.bydcollector.collector.data.remote.DirectBridgeManager
+import com.bydcollector.collector.diagnostics.redactAccessibilityComponents
 import com.bydcollector.collector.service.CollectorSettings
 import com.bydcollector.collector.system.RequiredAccessChecker
 import com.bydcollector.collector.util.dispatchOperationalEvent
@@ -32,6 +34,17 @@ data class AccessRuntimeSnapshot(
     val permissionsGranted: Boolean = false,
     val adbAuthorized: Boolean = false
 )
+
+internal fun grantLogDetail(command: String, result: AdbShellResult? = null): String {
+    val accessibility = Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES in command
+    val operation = if (accessibility) "accessibility_service" else command
+    if (result == null) return "command=$operation"
+    // A failed settings command can echo the value it was asked to write.
+    fun safe(value: String) = if (accessibility) redactAccessibilityComponents(value) else value
+    val output = safe(result.output)
+    return "command=$operation ok=${result.ok} elapsed_ms=${result.elapsedMs} error=${safe(result.error.orEmpty())} " +
+        "output=${if (output.length > 500) output.take(500) + " [truncated]" else output}"
+}
 
 //coordinates local access checks and guarantees that a force request replaces all older work
 object AdbAuthorizationManager {
@@ -86,7 +99,7 @@ object AdbAuthorizationManager {
                     RequiredAccessChecker.missingShellGrantCommands(app).forEach { command ->
                         lease.cancellation.throwIfCancelled()
                         val grant = client.execShell(command, timeoutMs = 10_000)
-                        recordObservation(app, "startup_grant", "command=$command ok=${grant.ok} error=${grant.error.orEmpty()} output=${grant.output.take(500)}")
+                        recordObservation(app, "startup_grant", grantLogDetail(command, grant))
                     }
                 }
                 lease.cancellation.throwIfCancelled()
@@ -379,13 +392,13 @@ object AdbAuthorizationManager {
             store.recordEvent(
                 "adb_permission_grant_started",
                 "Granting missing required access through local ADB",
-                "source=$source index=$index command=$command"
+                "source=$source index=$index ${grantLogDetail(command)}"
             )
             val result = client.execShell(command, timeoutMs = 10_000)
             store.recordEvent(
                 if (result.ok) "adb_permission_grant_success" else "adb_permission_grant_failed",
                 if (result.ok) "Required access grant command completed" else "Required access grant command failed",
-                "source=$source elapsed_ms=${result.elapsedMs} error=${result.error.orEmpty()} output=${result.output.take(500)}"
+                "source=$source ${grantLogDetail(command, result)}"
             )
         }
 

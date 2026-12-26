@@ -88,7 +88,12 @@ class DiagnosticShareSnapshotTest {
         val root = Files.createTempDirectory("collector-share-privacy").toFile()
         try {
             val original = File(root, "recordings").apply { mkdirs() }
+            val services = ":org.example/.OtherService:org.second/org.second.Anchor"
+            val setting = "enabled_accessibility_services"
             val event = JSONObject().put("version", "2.7.7").put("model", "BYD Sea Lion 07")
+                .put("detail", "command=if [ \"\$(settings get secure $setting)\" = '$services' ]; " +
+                    "then settings put secure $setting '$services:com.bydcollector.collector/.Anchor'; " +
+                    "else echo accessibility_list_changed; false; fi ok=false error=shell exit code 1")
                 .put("host", "100.100.1.2").put("port", 8086).put("pid", 512)
                 .put("password", "fixture-secret").put("latitude", 50.123456)
                 .put("longitude", 30.654321).put("vin", "L123456789012345X")
@@ -105,6 +110,7 @@ class DiagnosticShareSnapshotTest {
             val snapshot = File(root, "snapshot_test").apply { mkdirs() }
             original.copyRecursively(snapshot, overwrite = true)
             File(snapshot, "helper.log").writeText("vin=L123456789012345X version=2.7.7 host=100.100.1.2\n" +
+                "missing=com.bydcollector.collector/.CollectorAccessibilityService=denied, unrecognized list: $services:broken\n" +
                 "WifiInfo: SSID: Private Home Network, BSSID: aa:bb:cc:dd:ee:ff\n" +
                 "CarPropertyService: getVin() -> L123456789012345X\n" +
                 "VIN L1234567890123456\nIMEI 356789012345671\nIMSI=255010123456780\n" +
@@ -124,6 +130,8 @@ class DiagnosticShareSnapshotTest {
                 }
             }
             val shared = entries.values.joinToString("\n")
+            assertFalse("org.example" in shared || "org.second" in shared)
+            assertTrue("unrecognized list" in shared && "shell exit code 1" in shared)
             assertFalse(shared.contains("fixture-secret"))
             assertFalse(shared.contains("50.123456"))
             assertFalse(shared.contains("30.654321"))

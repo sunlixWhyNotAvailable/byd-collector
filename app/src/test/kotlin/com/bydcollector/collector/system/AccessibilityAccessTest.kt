@@ -3,6 +3,8 @@ package com.bydcollector.collector.system
 import android.app.Application
 import android.content.ComponentName
 import android.provider.Settings
+import com.bydcollector.collector.adb.AdbShellResult
+import com.bydcollector.collector.adb.grantLogDetail
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -41,9 +43,22 @@ class AccessibilityAccessTest {
             assertNull(RequiredAccessChecker.accessibilityListWith(unknown, ours))
             save(unknown)
             assertFalse(row().enabled)
-            assertTrue(unknown in row().detail)
+            assertTrue("unrecognized list" in row().detail)
+            assertFalse(unknown in RequiredAccessChecker.missingDetail(context))
             assertEquals(0, grants())
         }
+    }
+
+    @Test fun accessibilityGrantKeepsTheServiceListOutOfDiagnostics() {
+        save(":$hud:$cloud")
+        val command = RequiredAccessChecker.missingShellGrantCommands(context)
+            .single { Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES in it }
+        assertTrue(":$hud:$cloud:${ours.flattenToString()}" in command)
+        val failure = AdbShellResult(false, "Cannot write :$hud:$cloud", "shell exit code 1", 23)
+        val detail = grantLogDetail(command, failure)
+        assertEquals("command=accessibility_service", grantLogDetail(command))
+        assertTrue("shell exit code 1" in detail && "Cannot write" in detail)
+        assertFalse("com.bydhud" in detail || "com.bydvpn" in detail)
     }
 
     @Test fun accessIsMissingUntilTheServiceIsListedInEitherForm() {

@@ -74,7 +74,7 @@ object RequiredAccessChecker {
         val state = when {
             enabled -> "granted"
             list.isFailure -> "unreadable (${list.exceptionOrNull()})"
-            accessibilityListWith(list.getOrNull(), service) == null -> "denied, unrecognized list: ${list.getOrNull()?.take(500)}"
+            accessibilityListWith(list.getOrNull(), service) == null -> "denied, unrecognized list"
             else -> "denied"
         }
         return RequiredAccessRow("accessibility_service", "Accessibility service", enabled, "${service.flattenToString()}=$state")

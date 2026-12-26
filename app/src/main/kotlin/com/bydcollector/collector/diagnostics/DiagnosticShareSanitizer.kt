@@ -5,6 +5,11 @@ import org.json.JSONObject
 import org.json.JSONTokener
 import java.util.Locale
 
+private val ACCESSIBILITY_COMPONENT = Regex("""(?<![\w./])[a-zA-Z][\w.]*/[\p{L}\p{N}_.$]+""")
+
+internal fun redactAccessibilityComponents(text: String): String =
+    ACCESSIBILITY_COMPONENT.replace(text, "[redacted]")
+
 /**
  * Output-only privacy policy for the text copied into a diagnostic share.
  * The identity aliases live only for this instance (one share bundle).
@@ -37,10 +42,23 @@ internal class DiagnosticShareSanitizer {
         if (':' !in text && '=' !in text && '-' !in text &&
             !text.contains("vin", ignoreCase = true) && !text.contains("imei", ignoreCase = true) &&
             !text.contains("imsi", ignoreCase = true) && !text.contains("iccid", ignoreCase = true) &&
-            !text.contains("Location[", ignoreCase = true)) return text
+            !text.contains("Location[", ignoreCase = true) && "enabled_accessibility_services" !in text) return text
         if (text.length <= TEXT_CACHE_MAX_CHARS) textCache[text]?.let { return it }
         // Gates contain necessary literals only; the regex still decides every match.
         var sanitized = if (text.contains("cookie", ignoreCase = true)) replaceCookieHeaders(text) else text
+        // Older grant records include the shared list twice, even when the command succeeded.
+        if ("enabled_accessibility_services" in sanitized) {
+            val start = sanitized.indexOf("command=if [ \"\$(settings get secure enabled_accessibility_services)")
+            if (start >= 0) {
+                val end = sanitized.indexOf("; fi", start)
+                sanitized = sanitized.take(start) + "command=accessibility_service" +
+                    if (end < 0) " [truncated]" else sanitized.substring(end + 4)
+            }
+            sanitized = redactAccessibilityComponents(sanitized)
+        }
+        if ("CollectorAccessibilityService=denied, unrecognized list: " in sanitized) {
+            sanitized = sanitized.substringBefore("=denied, unrecognized list: ") + "=denied, unrecognized list"
+        }
         if (sanitized.contains("authorization", ignoreCase = true)) sanitized = replaceAuthHeaders(sanitized)
         // Android Wi-Fi dumps allow an unquoted SSID containing spaces. Match
         // only named properties, ending at the next property or record boundary.
