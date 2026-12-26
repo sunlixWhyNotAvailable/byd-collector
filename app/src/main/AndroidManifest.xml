@@ -105,6 +105,21 @@
             </intent-filter>
         </service>
 
+        <!-- Starts the app like the listener above. Requests no events, see the class. -->
+        <service
+            android:name="com.bydcollector.collector.system.CollectorAccessibilityService"
+            android:enabled="true"
+            android:exported="true"
+            android:label="${collectorLabel} lifecycle anchor"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/recovery_accessibility_service" />
+        </service>
+
         <service
             android:name="com.bydcollector.collector.update.UpdateHintCoordinationService"
             android:exported="true"

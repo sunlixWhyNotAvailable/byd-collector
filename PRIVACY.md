@@ -74,6 +74,10 @@ The Telegram bot token and MQTT/InfluxDB usernames and passwords are stored as e
 
 The detached read-only helper and keep-alive component can write operational logs to `/data/local/tmp/bydcollector_helper.log` and `/data/local/tmp/bydcollector_keepalive.log`. These files are outside the app-private directory and can remain after the app is uninstalled until they are removed or the device clears them. `Share logs` attempts to include only the last 512 KiB of the keep-alive log and records a controlled unavailable/error status when it cannot be read. `Clear logs` attempts to truncate that keep-alive file in place; an ADB/helper failure does not block cleanup of app-private diagnostics.
 
+## Access used for startup
+
+After ADB authorization, Collector enables notification access and an accessibility service for itself. Android uses them to start the app after a reboot or when it has been stopped. Collector does not read or store notifications. The accessibility service requests no events, has no access to screen content and performs no actions for you. `Options` → `Shutdown` turns both services off until you reopen the app.
+
 ## Archives and sharing
 
 Database archives can contain raw and normalized telemetry, timestamps, trip and charging history, location, quality and error information, and integration queues. Current telemetry archives exclude the separate live databases for trip processing, trip history and Telegram. Older Main archives may contain saved Telegram messages and event data from before the migration.

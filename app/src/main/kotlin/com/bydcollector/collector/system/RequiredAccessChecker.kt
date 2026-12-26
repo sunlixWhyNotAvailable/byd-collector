@@ -38,9 +38,14 @@ object RequiredAccessChecker {
                 label = "Notification listener",
                 enabled = listenerEnabled,
                 detail = "${notificationListenerComponent(appContext).flattenToString()}=${if (listenerEnabled) "granted" else "denied"}"
-            )
+            ),
+            accessibilityRow(appContext)
         )
     }
+
+    /** Names what the single permissions status hides. */
+    fun missingDetail(context: Context): String =
+        check(context).filterNot { it.enabled }.joinToString("; ") { it.detail }.ifEmpty { "none" }
 
     fun hasMissingRequiredAccess(context: Context): Boolean {
         return check(context).any { !it.enabled }
@@ -58,8 +63,50 @@ object RequiredAccessChecker {
         if (!hasNotificationListenerAccess(context)) {
             commands += "cmd notification allow_listener ${notificationListenerComponent(context).flattenToString()}"
         }
+        accessibilityGrantCommand(context)?.let { commands += it }
         return commands
     }
+
+    private fun accessibilityRow(context: Context): RequiredAccessRow {
+        val service = RecoveryAnchor.ACCESSIBILITY_SERVICE.component(context)
+        val list = accessibilityList(context)
+        val enabled = list.getOrNull().lists(service)
+        val state = when {
+            enabled -> "granted"
+            list.isFailure -> "unreadable (${list.exceptionOrNull()})"
+            accessibilityListWith(list.getOrNull(), service) == null -> "denied, unrecognized list: ${list.getOrNull()?.take(500)}"
+            else -> "denied"
+        }
+        return RequiredAccessRow("accessibility_service", "Accessibility service", enabled, "${service.flattenToString()}=$state")
+    }
+
+    /** Android has no command that adds one service. Write only if no other app changed the shared list since the read. */
+    private fun accessibilityGrantCommand(context: Context): String? {
+        val service = RecoveryAnchor.ACCESSIBILITY_SERVICE.component(context)
+        val current = accessibilityList(context).getOrElse { return null }
+        if (current.lists(service)) return null
+        val updated = accessibilityListWith(current, service) ?: return null
+        val setting = Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        return "if [ \"\$(settings get secure $setting)\" = '${current ?: "null"}' ]; " +
+            "then settings put secure $setting '$updated'; else echo accessibility_list_changed; false; fi"
+    }
+
+    /** Our service goes last, every other entry stays as it was. Null when the text is not a service list. */
+    internal fun accessibilityListWith(current: String?, service: ComponentName): String? {
+        val list = current?.takeUnless { it == "null" }.orEmpty().removeSuffix(":")
+        // DiLink can start the list with a separator, so empty entries are normal.
+        val entries = list.split(':').filter { it.isNotEmpty() }
+        if (entries.isEmpty()) return service.flattenToString()
+        if (entries.any { !SERVICE_ENTRY.matches(it) }) return null
+        return "$list:${service.flattenToString()}"
+    }
+
+    private fun accessibilityList(context: Context): Result<String?> = runCatching {
+        Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+    }
+
+    private fun String?.lists(service: ComponentName): Boolean =
+        this?.split(':')?.any { ComponentName.unflattenFromString(it) == service } == true
 
     private fun hasStorageReadAccess(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -85,4 +132,5 @@ object RequiredAccessChecker {
     }
 
     private const val ENABLED_NOTIFICATION_LISTENERS = "enabled_notification_listeners"
+    private val SERVICE_ENTRY = Regex("[^\\s/']+/[^\\s/']+")
 }

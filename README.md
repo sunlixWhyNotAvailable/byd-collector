@@ -51,7 +51,7 @@ The APK requires **Android 8.0 or newer with ARM64 support (`arm64-v8a`)**. You 
 
 On first launch, Collector installs its bundled interface over local ADB. There is one launcher icon. The main app keeps your databases, credentials and background services. Swiping the interface away from Recents closes the window. `Stop` on a collection tab stops that recording. To stop all background work until you reopen Collector, use `Options` → `Shutdown`.
 
-After the interface is installed, stored data and settings remain accessible without ADB authorization, but fresh telemetry cannot be collected. Authorization and background permissions may need restoring after a tablet reset or firmware update. Uninstalling the original app deletes its data; uninstalling only the interface does not.
+After the interface is installed, stored data and settings remain accessible without ADB authorization, but fresh telemetry cannot be collected. After ADB authorization, the app enables notification access and its accessibility service for itself. They only start it after a reboot; [Collector does not read notifications or screen content](PRIVACY.md#access-used-for-startup). Authorization and background permissions may need restoring after a tablet reset or firmware update. Uninstalling the original app deletes its data; uninstalling only the interface does not.
 
 ## Everyday use
 

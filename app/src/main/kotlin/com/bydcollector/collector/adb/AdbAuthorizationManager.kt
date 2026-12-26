@@ -224,7 +224,8 @@ object AdbAuthorizationManager {
                 "required_access_self_check_result",
                 "Required access self-check completed",
                 "source=$source permissions=${completed.permissionsGranted} adb=${completed.adbAuthorized} " +
-                    "helper=$helperReady adb_handshake=$needsAuthorization"
+                    "helper=$helperReady adb_handshake=$needsAuthorization " +
+                    "missing=${RequiredAccessChecker.missingDetail(appContext)}"
             )
         } catch (_: AdbOperationCancelledException) {
             store.recordEvent(
@@ -276,7 +277,8 @@ object AdbAuthorizationManager {
                     appContext,
                     "permissions_completed",
                     "permissions=${completed.permissionsGranted} adb=${completed.adbAuthorized} " +
-                        "adb_source=last_observation adb_handshake=false"
+                        "adb_source=last_observation adb_handshake=false " +
+                        "missing=${RequiredAccessChecker.missingDetail(appContext)}"
                 )
             }
         } catch (_: AdbOperationCancelledException) {

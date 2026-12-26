@@ -5,59 +5,29 @@ import android.content.SharedPreferences
 import android.os.Handler
 import android.os.Looper
 import android.service.notification.NotificationListenerService
-import com.bydcollector.collector.BydCollectorApplication
 import com.bydcollector.collector.adb.AdbAuthorizationManager
 import com.bydcollector.collector.service.CollectorSettings
-import com.bydcollector.collector.util.dispatchOperationalEvent
-import com.bydcollector.collector.util.sharedOperationalEventExecutor
 
 /** Android system anchor for ordinary app-process and post-boot recovery. */
 class CollectorNotificationListenerService : NotificationListenerService() {
     override fun onCreate() {
         super.onCreate()
-        if (CollectorSettings(applicationContext).isUserShutdownRequested()) return
-        (applicationContext as BydCollectorApplication).updateRuntime.start("notification_listener")
-        AccessHealthRefreshMonitor.start(applicationContext)
-        requestRuntimeRecovery("notification_listener_create")
+        RecoveryAnchor.NOTIFICATION_LISTENER.created(applicationContext)
     }
 
     override fun onListenerConnected() {
         super.onListenerConnected()
-        if (CollectorSettings(applicationContext).isUserShutdownRequested()) {
-            AccessHealthRefreshMonitor.pause()
-            return
-        }
-        AccessHealthRefreshMonitor.start(applicationContext)
-        requestRuntimeRecovery("notification_listener_connected")
+        RecoveryAnchor.NOTIFICATION_LISTENER.connected(applicationContext)
     }
 
     override fun onListenerDisconnected() {
-        AccessHealthRefreshMonitor.pause()
+        AccessHealthRefreshMonitor.pause(RecoveryAnchor.NOTIFICATION_LISTENER)
         super.onListenerDisconnected()
     }
 
     override fun onDestroy() {
-        AccessHealthRefreshMonitor.stop()
+        AccessHealthRefreshMonitor.stop(RecoveryAnchor.NOTIFICATION_LISTENER)
         super.onDestroy()
-    }
-
-    private fun requestRuntimeRecovery(trigger: String) {
-        val appContext = applicationContext
-        dispatchOperationalEvent(sharedOperationalEventExecutor) {
-            if (CollectorSettings(appContext).isUserShutdownRequested()) return@dispatchOperationalEvent
-            if (CollectorSettings.isDbMaintenanceRunning(appContext)) return@dispatchOperationalEvent
-            val store = BydCollectorApplication.store(appContext)
-            store.recordEvent(
-                "notification_listener_recovery_requested",
-                "Notification listener requested collector recovery",
-                "trigger=$trigger"
-            )
-            CollectorAutoStart.recoverFromForeground(
-                context = appContext,
-                settings = CollectorSettings(appContext, store),
-                store = store
-            )
-        }
     }
 }
 
@@ -68,28 +38,29 @@ internal object AccessHealthRefreshMonitor {
     private var preferences: SharedPreferences? = null
     private var shutdownListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     private var callbackScheduled = false
-    private var listenerActive = false
+    // Main thread only. One connected service is enough to keep the checks running.
+    private val connected = mutableSetOf<RecoveryAnchor>()
 
     private val refreshTask = Runnable {
         callbackScheduled = false
         val context = appContext ?: return@Runnable
-        if (!listenerActive || userShutdownRequested(context)) return@Runnable
+        if (connected.isEmpty() || userShutdownRequested(context)) return@Runnable
         AdbAuthorizationManager.requestObservation(context)
         scheduleNext(context)
     }
 
-    fun start(context: Context) {
+    fun start(context: Context, anchor: RecoveryAnchor) {
         val applicationContext = context.applicationContext
         appContext = applicationContext
-        listenerActive = true
+        connected += anchor
         watchShutdown(applicationContext)
         scheduleNow(applicationContext)
     }
 
-    /** Stops work while disconnected; the listener is removed only when the service is destroyed. */
-    fun pause() {
-        listenerActive = false
-        stopScheduledWork()
+    /** Stops work once no service is connected; the listener is removed only when the last one is destroyed. */
+    fun pause(anchor: RecoveryAnchor) {
+        connected -= anchor
+        if (connected.isEmpty()) stopScheduledWork()
     }
 
     private fun pauseForShutdown() {
@@ -102,13 +73,13 @@ internal object AccessHealthRefreshMonitor {
         AdbAuthorizationManager.cancelObservation()
     }
 
-    fun stop() {
-        pause()
+    fun stop(anchor: RecoveryAnchor) {
+        pause(anchor)
+        if (connected.isNotEmpty()) return
         preferences?.let { prefs -> shutdownListener?.let(prefs::unregisterOnSharedPreferenceChangeListener) }
         preferences = null
         shutdownListener = null
         appContext = null
-        listenerActive = false
     }
 
     private fun watchShutdown(context: Context) {
@@ -120,7 +91,7 @@ internal object AccessHealthRefreshMonitor {
                     val current = appContext ?: return@post
                     if (changed.getBoolean(CollectorSettings.KEY_USER_SHUTDOWN, false)) {
                         pauseForShutdown()
-                    } else if (listenerActive) {
+                    } else if (connected.isNotEmpty()) {
                         scheduleNow(current)
                     }
                 }
@@ -132,13 +103,13 @@ internal object AccessHealthRefreshMonitor {
     }
 
     private fun scheduleNow(context: Context) {
-        if (!listenerActive || userShutdownRequested(context) || callbackScheduled) return
+        if (connected.isEmpty() || userShutdownRequested(context) || callbackScheduled) return
         callbackScheduled = true
         handler.post(refreshTask)
     }
 
     private fun scheduleNext(context: Context) {
-        if (!listenerActive || userShutdownRequested(context) || callbackScheduled) return
+        if (connected.isEmpty() || userShutdownRequested(context) || callbackScheduled) return
         callbackScheduled = true
         handler.postDelayed(refreshTask, REFRESH_INTERVAL_MS)
     }
