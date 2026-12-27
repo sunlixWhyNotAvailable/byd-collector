@@ -34,6 +34,13 @@ internal object RuntimeControl {
     private fun onMain(app: BydCollectorApplication, op: String, args: Bundle): Bundle = Bundle().apply {
         val update = app.updateRuntime
         when (op) {
+            "answerBackground" -> RuntimeLauncherActivity.answerBackground(app, args.getBoolean("opened"))
+            "continueUpgradeAccess" -> {
+                val token = requireNotNull(args.getBinder("token"))
+                val accepted = token in visible && token.isBinderAlive
+                if (accepted) RuntimeLauncherActivity.continueUpgradeAccess(app)
+                putBoolean("accepted", accepted)
+            }
             "confirmAdb" -> {
                 val token = requireNotNull(args.getBinder("token"))
                 val id = requireNotNull(args.getString("id"))

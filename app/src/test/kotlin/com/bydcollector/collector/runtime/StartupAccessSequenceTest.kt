@@ -7,6 +7,25 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class StartupAccessSequenceTest {
+    @Test fun verifiedUpgradeCanOpenBeforeAnswerButNeverOverSettingsOrDuringAuthorization() {
+        val owner = RuntimeAccessModel()
+        owner.reset("startup", missingClient = false)
+        owner.upgradeSetup = true
+        assertTrue(owner.flow.begin(resumed = true, focused = true))
+        owner.backgroundVisible = true
+        assertFalse(owner.canHandOffUpgrade)
+        owner.clientReady = true
+        assertTrue(owner.canHandOffUpgrade)
+        owner.backgroundVisible = false
+        owner.backgroundSettingsOpen = true
+        assertFalse(owner.canHandOffUpgrade)
+        owner.backgroundSettingsOpen = false
+        owner.complete(Step.BACKGROUND)
+        assertTrue(owner.canHandOffUpgrade)
+        assertTrue(owner.flow.begin(resumed = true, focused = true))
+        assertFalse(owner.canHandOffUpgrade)
+    }
+
     @Test fun manualRequestReplacesPendingRsaWithoutAdvancingOnItsLateResult() {
         val owner = RuntimeAccessModel()
         owner.reset("startup", missingClient = true)

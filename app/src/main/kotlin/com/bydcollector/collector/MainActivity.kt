@@ -537,6 +537,9 @@ class MainActivity : ComponentActivity() {
     private var maintenanceLaunchOperation by mutableStateOf<DbMaintenanceOperation?>(null)
     private var maintenancePreflightInFlight = false
     private var backgroundSetupPromptVisible by mutableStateOf(false)
+    private var upgradeAccessPending = false
+    @Volatile private var startupFocusEpoch = 0L
+    private var upgradeIdentity: Bundle? = null
     private var backgroundSetupPromptAutoLaunch = false
     private var diagnosticsBusy by mutableStateOf(false)
     private var actionUiState by mutableStateOf(BydCollectorActionUiState())
@@ -1403,10 +1406,12 @@ class MainActivity : ComponentActivity() {
 
     private fun probeRuntimeCompatibility(complete: (RuntimePreflightResult) -> Unit) {
         dashboardExecutor.execute {
+            var verified: Bundle? = null
             val result = runCatching {
                 val identity = RuntimeEndpoint.call(applicationContext, "identity")
                 check(identity.getString("package") == RuntimeEndpoint.OWNER_PACKAGE &&
                     identity.getInt("protocol") == RuntimeEndpoint.PROTOCOL) { "Runtime identity mismatch" }
+                verified = identity
                 RuntimePreflightResult.COMPATIBLE
             }.getOrElse { error ->
                 Log.w(TAG, "Runtime compatibility preflight failed", error)
@@ -1414,7 +1419,13 @@ class MainActivity : ComponentActivity() {
                     recordRuntimeRecoveryDiagnostic("preflight_${result.name.lowercase()}", error)
                 }
             }
-            runOnUiThread { if (!destroyed && !isFinishing) complete(result) }
+            runOnUiThread {
+                if (destroyed || isFinishing) return@runOnUiThread
+                // Only the current foreground probe may publish READY.
+                upgradeIdentity = verified
+                complete(result)
+                upgradeIdentity = null
+            }
         }
     }
 
@@ -1424,6 +1435,10 @@ class MainActivity : ComponentActivity() {
         runtimeRecoveryUiPhase = runtimeRecoveryPhase(status, runtimeRecoveryUiPhase)
         when (status) {
             RuntimeRecoveryStatus.READY -> {
+                upgradeIdentity?.let {
+                    upgradeAccessPending = it.getBoolean("upgradeAccess")
+                    backgroundSetupPromptVisible = it.getBoolean("backgroundPrompt")
+                }
                 if (uiInitialized) dispatchRuntimeUiLifecycle()
                 else initializeRuntimeUiAfterPreflight()
             }
@@ -1534,11 +1549,13 @@ class MainActivity : ComponentActivity() {
         val restoredShutdownInThisProcess = savedInstanceState?.getInt("shutdownOwnerPid") == android.os.Process.myPid()
         shutdownUiRequested = restoredShutdownInThisProcess &&
             savedInstanceState?.getBoolean("shutdownUiRequested", false) == true && settings.isUserShutdownRequested()
-        backgroundSetupPromptVisible = !shutdownUiRequested &&
-            savedInstanceState?.getBoolean(STATE_BACKGROUND_PROMPT_VISIBLE, false) == true
-        backgroundSetupPromptAutoLaunch = backgroundSetupPromptVisible &&
-            savedInstanceState?.getBoolean(STATE_BACKGROUND_PROMPT_AUTO_LAUNCH, false) == true
-        startupBackgroundLaunchPosted = backgroundSetupPromptAutoLaunch
+        if (!BuildConfig.RUNTIME_CLIENT) {
+            backgroundSetupPromptVisible = !shutdownUiRequested &&
+                savedInstanceState?.getBoolean(STATE_BACKGROUND_PROMPT_VISIBLE, false) == true
+            backgroundSetupPromptAutoLaunch = backgroundSetupPromptVisible &&
+                savedInstanceState?.getBoolean(STATE_BACKGROUND_PROMPT_AUTO_LAUNCH, false) == true
+            startupBackgroundLaunchPosted = backgroundSetupPromptAutoLaunch
+        }
         uiLanguage = UiLanguage.fromCode(settings.uiLanguageCode())
         RuntimeUiAppearance.save(applicationContext, language = uiLanguage)
         updateHintEnabled = settings.isUpdateHintEnabled()
@@ -1759,6 +1776,7 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         mainWindowHasFocus = hasFocus
+        if (!hasFocus) invalidateUpgradeFocus()
         if (BuildConfig.RUNTIME_CLIENT) updateRuntimeRecoveryEligibility()
         if (hasFocus && uiInitialized && (!BuildConfig.RUNTIME_CLIENT || runtimeCompatibleForUi)) {
             maybeContinueStartupAccessFlow()
@@ -1907,7 +1925,15 @@ class MainActivity : ComponentActivity() {
         updatePresentationRevision = -1L
     }
 
+    private fun invalidateUpgradeFocus() {
+        if (!BuildConfig.RUNTIME_CLIENT) return
+        startupFocusEpoch++
+        handler.removeCallbacks(startupAdbSelfCheckTask)
+        if ("continueUpgradeAccess" !in pendingOperationCounts) startupAdbSelfCheckPosted = false
+    }
+
     override fun onPause() {
+        invalidateUpgradeFocus()
         foreground = false
         uiResumedDelivered = false
         if (BuildConfig.RUNTIME_CLIENT) runtimeForegroundRecovery.endForeground()
@@ -1989,6 +2015,10 @@ class MainActivity : ComponentActivity() {
     @SuppressLint("MissingSuperCall")
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
+        if (BuildConfig.RUNTIME_CLIENT && backgroundSetupPromptVisible) {
+            onDismissBackgroundSetupPrompt()
+            return
+        }
         moveTaskToBack(true)
     }
 
@@ -2683,7 +2713,21 @@ class MainActivity : ComponentActivity() {
         backgroundSetupPromptVisible = true
     }
 
+    private fun answerUpgradeBackground(open: Boolean) {
+        if (!backgroundSetupPromptVisible || "answerBackground" in pendingOperationCounts) return
+        val epoch = startupFocusEpoch
+        // Persist a pending return only after Android actually accepted the settings intent.
+        if (open && (!runtimeRecoveryForegroundEligible() || !openBackgroundSettings(autoLaunch = false))) return
+        submitUiOwnerAction("answerBackground", work = {
+            RuntimeClient.control("answerBackground", Bundle().apply { putBoolean("opened", open) })
+        }, onSuccess = {
+            backgroundSetupPromptVisible = false
+            if (!open || epoch != startupFocusEpoch) maybeContinueStartupAccessFlow()
+        })
+    }
+
     private fun onOpenBackgroundSettingsFromPrompt() {
+        if (BuildConfig.RUNTIME_CLIENT) return answerUpgradeBackground(open = true)
         val autoLaunch = backgroundSetupPromptAutoLaunch
         backgroundSetupPromptVisible = false
         backgroundSetupPromptAutoLaunch = false
@@ -2698,6 +2742,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun onDismissBackgroundSetupPrompt() {
+        if (BuildConfig.RUNTIME_CLIENT) return answerUpgradeBackground(open = false)
         val autoLaunch = backgroundSetupPromptAutoLaunch
         backgroundSetupPromptVisible = false
         backgroundSetupPromptAutoLaunch = false
@@ -2741,7 +2786,7 @@ class MainActivity : ComponentActivity() {
         for (intent in intents) {
             val opened = runCatching {
                 startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            }.isSuccess
+            }.onFailure { recordRuntimeRecoveryDiagnostic("background_settings_failed", it) }.isSuccess
             if (opened) {
                 if (autoLaunch) {
                     getSharedPreferences(STARTUP_SETUP_PREFS, MODE_PRIVATE)
@@ -2804,10 +2849,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun maybeContinueStartupAccessFlow() {
-        if (BuildConfig.RUNTIME_CLIENT) return // The owner serializes all access before opening this UI.
+        if (BuildConfig.RUNTIME_CLIENT && !upgradeAccessPending) return
         if (destroyed || startupAccessFlowCompleted) return
         if (startupAdbSelfCheckPosted) return
         if (startupHardFlowBlocked()) return
+        if (BuildConfig.RUNTIME_CLIENT) return maybeRunStartupAdbSelfCheck("upgrade")
         if (maybeRunStartupSetup()) return
         if (maybeRunStartupLocationPermission()) return
         if (maybeRequestOverlayAccess(userInitiated = false)) return
@@ -2902,6 +2948,20 @@ class MainActivity : ComponentActivity() {
         if (destroyed || startupAccessFlowCompleted) return
         if (startupHardFlowBlocked()) {
             startupAdbSelfCheckPosted = false
+            return
+        }
+        if (BuildConfig.RUNTIME_CLIENT) {
+            if (!upgradeAccessPending || !runtimeCompatibleForUi || !runtimeRecoveryForegroundEligible()) {
+                startupAdbSelfCheckPosted = false
+                return
+            }
+            val epoch = startupFocusEpoch
+            submitUiOwnerAction("continueUpgradeAccess", work = {
+                epoch == startupFocusEpoch && RuntimeClient.continueUpgradeAccess()
+            }, onSuccess = { accepted ->
+                startupAccessFlowCompleted = accepted
+                if (!accepted && epoch != startupFocusEpoch) maybeContinueStartupAccessFlow()
+            }, onSettled = { startupAdbSelfCheckPosted = false })
             return
         }
         recordOperationalEvent(

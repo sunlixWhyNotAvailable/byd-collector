@@ -208,6 +208,9 @@ class RuntimeEndpointProvider : ContentProvider() {
                     }
                 }
                 "identity" -> Bundle().apply {
+                    val upgradeAccess = RuntimeLauncherActivity.upgradeAccessPending(ctx)
+                    putBoolean("upgradeAccess", upgradeAccess)
+                    putBoolean("backgroundPrompt", upgradeAccess && RuntimeLauncherActivity.backgroundDue(ctx))
                     putInt("protocol", RuntimeEndpoint.PROTOCOL)
                     putInt("uid", Process.myUid())
                     putInt("pid", Process.myPid())

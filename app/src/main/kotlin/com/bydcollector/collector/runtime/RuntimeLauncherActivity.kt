@@ -1,6 +1,7 @@
 package com.bydcollector.collector.runtime
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -16,6 +17,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
@@ -92,17 +95,23 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
         setContent {
             var showSupport by rememberSaveable { mutableStateOf(false) }
             val reminder by AdbReminder.pending.collectAsStateWithLifecycle()
-            LaunchedEffect(model.revision, resumed, focused, model.backgroundVisible) { continueAccess() }
+            LaunchedEffect(model.revision, resumed, focused, model.backgroundVisible, model.repairing, showSupport) {
+                if (!showSupport) continueAccess()
+            }
             val dark = darkTheme
             BydCollectorTheme(dark) {
                 Box(Modifier.fillMaxSize().background(LocalBydPalette.current.background)) {
-                    if (model.installing && model.repairing) {
+                    val updating = model.repairing && (model.installing || model.canHandOffUpgrade)
+                    if (updating) {
                         RuntimeRecoveryPanel(
                             language = language,
                             phase = RuntimeRecoveryUiPhase.INSTALLING,
                             darkTheme = dark,
                             onRetry = {},
-                            onClose = ::finishAndRemoveTask
+                            onClose = ::finishAndRemoveTask,
+                            // Keep progress in the free space to the left of the centered reminder.
+                            modifier = if (model.backgroundVisible)
+                                Modifier.fillMaxWidth(0.5f).padding(end = BackgroundPromptWidth / 2) else Modifier
                         )
                     } else if (showClientError) {
                         RuntimeRecoveryPanel(
@@ -130,6 +139,7 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
                     }
                     if (model.backgroundVisible && !showSupport) {
                         BackgroundAppsSetupPrompt(strings(language),
+                            updating = updating,
                             onSupport = { showSupport = true },
                             onOpenSettings = ::openBackgroundSettings, onDismiss = ::completeBackground)
                     }
@@ -192,10 +202,10 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
             true
         }
         model.reset(request, missingClient)
-        if (request == "startup" && !automaticAccessCompleted) {
-            val owner = packageManager.getPackageInfo(packageName, 0)
+        if (request == "startup" && upgradeAccessPending(this)) {
             // The replacement broadcast may still be queued, or its process may have died.
-            if (owner.lastUpdateTime != owner.firstInstallTime) prepareClient(beforeAccess = true)
+            model.upgradeSetup = backgroundDue(this)
+            prepareClient(beforeAccess = true)
         }
     }
 
@@ -259,15 +269,21 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
         get() = model.error != null && (model.flow.step != Step.BACKGROUND || automaticAccessCompleted)
 
     private fun continueAccess() {
-        if (!resumed || !focused || isFinishing || showClientError || model.flow.inFlight || model.confirming ||
-            model.backgroundVisible || model.backgroundSettingsOpen) return
+        if (!resumed || !focused || userLeaving || isFinishing || showClientError || model.confirming ||
+            model.backgroundSettingsOpen) return
+        // The verified UI can host the unanswered reminder while APP still owns access setup.
+        if (model.canHandOffUpgrade) {
+            launchClient()
+            return
+        }
+        if (model.flow.inFlight || model.backgroundVisible) return
         val flow = model.flow
         val prefs = getSharedPreferences("startup_setup", MODE_PRIVATE)
         when (flow.step) {
             Step.BACKGROUND -> {
                 if (flow.request == "startup" && automaticAccessCompleted && !model.temporaryHome) { launchClient(); return }
-                if (flow.request == "startup" && (prefs.getInt("background_settings_version", -1) == BuildConfig.VERSION_CODE ||
-                    prefs.getBoolean("background_settings_pending_return", false))) {
+                if (model.upgradeSetup && model.installing && !model.repairing) return
+                if (flow.request == "startup" && !backgroundDue(this)) {
                     completeBackground()
                 } else if (flow.begin(resumed, focused)) {
                     model.backgroundVisible = true
@@ -280,8 +296,7 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
             }
             Step.INSTALL_SOURCE -> {
                 // APP opens update installers itself; startup asks once, Update asks again while missing.
-                if (packageManager.canRequestPackageInstalls() ||
-                    (flow.request == "startup" && prefs.getBoolean("install_source_setup_consumed", false))) {
+                if (!needsInstallSource(this, flow.request)) {
                     model.complete(Step.INSTALL_SOURCE)
                 } else if (flow.begin(resumed, focused)) {
                     prefs.edit().putBoolean("install_source_setup_consumed", true).apply()
@@ -291,14 +306,7 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
                 }
             }
             Step.OVERLAY -> {
-                // Android 10+ blocks the background installer without overlay; hints need it everywhere.
-                val overlayNeeded = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
-                    (flow.request != "update" && CollectorSettings(this).isUpdateHintEnabled())
-                // Installer access is a new purpose on Android 10+: ask once even if the hint prompt was consumed.
-                val overlayKey = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) "overlay_installer_setup_consumed"
-                    else "overlay_permission_setup_consumed"
-                if (!overlayNeeded || Settings.canDrawOverlays(this) ||
-                    (flow.request == "startup" && prefs.getBoolean(overlayKey, false))) {
+                if (!needsOverlay(this, flow.request)) {
                     model.complete(Step.OVERLAY)
                 } else if (flow.begin(resumed, focused)) {
                     prefs.edit().putBoolean(overlayKey, true).apply()
@@ -308,10 +316,7 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
                 }
             }
             Step.LOCATION -> {
-                val legacy = getSharedPreferences("runtime_launcher", MODE_PRIVATE)
-                if (legacy.getBoolean("location_requested", false) || prefs.getBoolean("location_permission_setup_consumed", false) ||
-                    checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
-                    checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                if (!needsLocation(this)) {
                     model.complete(Step.LOCATION)
                 } else if (flow.begin(resumed, focused)) {
                     prefs.edit().putBoolean("location_permission_setup_consumed", true).apply()
@@ -332,16 +337,15 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
     }
 
     private fun completeBackground() {
+        if (isFinishing) return
         model.backgroundSettingsOpen = false
-        getSharedPreferences("startup_setup", MODE_PRIVATE).edit()
-            .putInt("background_settings_version", BuildConfig.VERSION_CODE)
-            .remove("background_settings_pending_return").apply()
+        markBackgroundHandled(application as BydCollectorApplication)
         model.backgroundVisible = false
-        event("background_handled", "version=${BuildConfig.VERSION_CODE}; OEM toggle not verified")
         if (model.flow.step == Step.BACKGROUND) model.complete(Step.BACKGROUND) else model.revision++
     }
 
     private fun openBackgroundSettings() {
+        if (isFinishing || !model.backgroundVisible) return
         model.backgroundSettingsOpen = true
         model.backgroundVisible = false
         getSharedPreferences("startup_setup", MODE_PRIVATE).edit().putBoolean("background_settings_pending_return", true).apply()
@@ -383,16 +387,18 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
         model.revision++
         val pending = model
         val install = RuntimeUiInstaller.ensureClient(application as BydCollectorApplication)
-        if (!beforeAccess) install.repairRequired.thenRun { handler.post { pending.repairing = true } }
+        install.repairRequired.thenRun { handler.post { pending.repairing = true } }
         install.finished.whenComplete { _, error ->
             handler.post {
                 pending.installing = false
                 // Revalidate the cached package identity after a possibly long settings visit.
-                pending.clientReady = !beforeAccess && error == null
+                pending.clientReady = error == null && (!beforeAccess || pending.upgradeSetup)
+                if (error != null) pending.upgradeSetup = false
                 when {
                     beforeAccess && error == null -> pending.temporaryHome = false
                     error == null -> Unit
-                    beforeAccess && error is ClientAdbUnavailable -> Unit // Normal focused authorization follows.
+                    // An installed but incompatible client is just as unusable as a missing one.
+                    beforeAccess && error is ClientAdbUnavailable -> pending.temporaryHome = true
                     pending.temporaryHome && error is ClientAdbUnavailable && error.requiresGrant -> pending.authorizationLost()
                     else -> pending.error = error.toString()
                 }
@@ -402,7 +408,69 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
     }
 
     companion object {
-        private var automaticAccessCompleted = false
+        @Volatile private var automaticAccessCompleted = false
+
+        internal fun backgroundDue(context: Context): Boolean {
+            val prefs = context.getSharedPreferences("startup_setup", MODE_PRIVATE)
+            return prefs.getInt("background_settings_version", -1) != BuildConfig.VERSION_CODE &&
+                !prefs.getBoolean("background_settings_pending_return", false)
+        }
+
+        internal fun upgradeAccessPending(context: Context): Boolean {
+            if (automaticAccessCompleted) return false
+            val owner = context.packageManager.getPackageInfo(context.packageName, 0)
+            return owner.lastUpdateTime != owner.firstInstallTime
+        }
+
+        private fun markBackgroundHandled(app: BydCollectorApplication) {
+            app.getSharedPreferences("startup_setup", MODE_PRIVATE).edit()
+                .putInt("background_settings_version", BuildConfig.VERSION_CODE)
+                .remove("background_settings_pending_return").apply()
+            app.recordUpdateEvent("startup_access_background_handled", "version=${BuildConfig.VERSION_CODE}; OEM toggle not verified")
+        }
+
+        internal fun answerBackground(app: BydCollectorApplication, opened: Boolean) {
+            if (!upgradeAccessPending(app) || !backgroundDue(app)) return
+            if (opened) app.getSharedPreferences("startup_setup", MODE_PRIVATE).edit()
+                .putBoolean("background_settings_pending_return", true).apply()
+            else markBackgroundHandled(app)
+        }
+
+        // The UI reports a focused return. Only APP can request Android permissions for its UID.
+        internal fun continueUpgradeAccess(app: BydCollectorApplication) {
+            if (!upgradeAccessPending(app) || backgroundDue(app) || CollectorSettings(app).isUserShutdownRequested()) return
+            if (app.getSharedPreferences("startup_setup", MODE_PRIVATE).getBoolean("background_settings_pending_return", false)) {
+                markBackgroundHandled(app)
+            }
+            if (needsOverlay(app, "startup") || needsInstallSource(app, "startup") || needsLocation(app)) {
+                app.startActivity(Intent(app, RuntimeLauncherActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                RuntimeControl.accessHandoff = true
+                return
+            }
+            AdbAuthorizationManager.requestStartupAccess(app, manual = false) {}
+            automaticAccessCompleted = true
+        }
+
+        private val overlayKey get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+            "overlay_installer_setup_consumed" else "overlay_permission_setup_consumed"
+
+        private fun needsOverlay(context: Context, request: String) = with(context) {
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q || (request != "update" && CollectorSettings(this).isUpdateHintEnabled())) &&
+                !Settings.canDrawOverlays(this) &&
+                (request != "startup" || !getSharedPreferences("startup_setup", MODE_PRIVATE).getBoolean(overlayKey, false))
+        }
+
+        private fun needsInstallSource(context: Context, request: String) = with(context) {
+            !packageManager.canRequestPackageInstalls() &&
+                (request != "startup" || !getSharedPreferences("startup_setup", MODE_PRIVATE).getBoolean("install_source_setup_consumed", false))
+        }
+
+        private fun needsLocation(context: Context) = with(context) {
+            !getSharedPreferences("runtime_launcher", MODE_PRIVATE).getBoolean("location_requested", false) &&
+                !getSharedPreferences("startup_setup", MODE_PRIVATE).getBoolean("location_permission_setup_consumed", false) &&
+                checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
+                checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED
+        }
     }
 }
 
@@ -413,6 +481,10 @@ class RuntimeAccessModel : ViewModel() {
     internal var revision by mutableIntStateOf(0)
     internal var backgroundVisible by mutableStateOf(false)
     internal var backgroundSettingsOpen = false
+    internal var upgradeSetup = false
+    internal val canHandOffUpgrade get() = upgradeSetup && clientReady && !installing &&
+        !temporaryHome && !backgroundSettingsOpen && error == null && flow.request == "startup" &&
+        (flow.step == Step.BACKGROUND || (flow.step == Step.ADB && !flow.inFlight))
     internal var temporaryHome = false
     private var adbAuthorized = false
     internal val canLaunchClient get() = flow.step == Step.COMPLETE && (!temporaryHome || adbAuthorized)
@@ -458,6 +530,7 @@ class RuntimeAccessModel : ViewModel() {
     internal fun reset(request: String, missingClient: Boolean) {
         flow = StartupAccessSequence(request)
         temporaryHome = missingClient
+        upgradeSetup = false
         adbAuthorized = false
         initialized = true
         manualAdb = request == "adb"

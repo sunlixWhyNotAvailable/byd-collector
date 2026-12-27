@@ -195,15 +195,15 @@ fun BydCollectorApp(
         var showMqttCleanup by remember { mutableStateOf(false) }
         var showTripsCompressionConfirm by remember { mutableStateOf(false) }
         val tripsCompression by TripCompressionService.state.collectAsStateWithLifecycle()
-        LaunchedEffect(updateUiState) {
-            if (updateUiState != UpdateUiState.Hidden) {
+        LaunchedEffect(updateUiState, backgroundSetupPromptVisible) {
+            if (!backgroundSetupPromptVisible && updateUiState != UpdateUiState.Hidden) {
                 showUpdateHintSettings = false
                 showSupportDialog = false
             }
         }
         SideEffect {
-            if (updateUiState is UpdateUiState.Error || updateUiState is UpdateUiState.Cancelled ||
-                updateUiState is UpdateUiState.CancelError) actions.onUpdateDialogPresented()
+            if (!backgroundSetupPromptVisible && (updateUiState is UpdateUiState.Error || updateUiState is UpdateUiState.Cancelled ||
+                updateUiState is UpdateUiState.CancelError)) actions.onUpdateDialogPresented()
         }
         Box(
             modifier = Modifier
@@ -291,21 +291,22 @@ fun BydCollectorApp(
                     }
                     BottomTabs(activeTab = activeTab, strings = s, actions = actions)
                 }
+                if (backgroundSetupPromptVisible) {
+                    if (showSupportDialog) SupportDialog(p, language, onClose = { showSupportDialog = false })
+                    else BackgroundAppsSetupPrompt(
+                        strings = s,
+                        onSupport = { showSupportDialog = true },
+                        onOpenSettings = onOpenBackgroundSettingsFromPrompt,
+                        onDismiss = onDismissBackgroundSetupPrompt
+                    )
+                    return@Box
+                }
                 if (showMqttCleanup) {
                     MqttCleanupDialog(s, mqttCleanupUiState, actionUiState.mqttCleanup,
                         actions::onCleanupMqttIdentity, actions::onRefreshMqttCleanup,
                         onDismiss = { showMqttCleanup = false })
                 }
                 TailscaleAuthorization(actionUiState.tailscale, s, actions)
-                if (backgroundSetupPromptVisible && !showSupportDialog) {
-                    //blocks underlying controls while the dilink background-app instruction is visible
-                    BackgroundAppsSetupPrompt(
-                        strings = s,
-                        onSupport = { showSupportDialog = true },
-                        onOpenSettings = onOpenBackgroundSettingsFromPrompt,
-                        onDismiss = onDismissBackgroundSetupPrompt
-                    )
-                }
                 if (databaseMaintenanceUiState != null) {
                     DatabaseMaintenanceDialog(
                         strings = s,
@@ -427,9 +428,12 @@ internal fun AdbReminderDialog(language: UiLanguage, dark: Boolean, onConfirm: (
     }
 }
 
+internal val BackgroundPromptWidth = 560.dp
+
 @Composable
 internal fun BackgroundAppsSetupPrompt(
     strings: UiStrings,
+    updating: Boolean = false,
     onSupport: () -> Unit,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit
@@ -438,14 +442,14 @@ internal fun BackgroundAppsSetupPrompt(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(p.background.copy(alpha = 0.82f)),
+            .background(p.background.copy(alpha = if (updating) 0.42f else 0.82f)),
         contentAlignment = Alignment.Center
     ) {
         //guard modal taps from reaching the dashboard behind the dialog
         ModalInputBlocker()
         Column(
             modifier = Modifier
-                .width(560.dp)
+                .width(BackgroundPromptWidth)
                 .padding(vertical = 24.dp)
                 .clip(Rounded8)
                 .background(p.surface)

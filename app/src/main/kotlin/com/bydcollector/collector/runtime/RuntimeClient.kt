@@ -29,6 +29,9 @@ internal object RuntimeClient {
     val adbReminder = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
     private var confirmedReminder: String? = null
 
+    fun continueUpgradeAccess(): Boolean =
+        control("continueUpgradeAccess", Bundle().apply { putBinder("token", token) }).getBoolean("accepted")
+
     @Synchronized
     fun confirmAdb(id: String) {
         if (!adbReminder.compareAndSet(id, null)) return
