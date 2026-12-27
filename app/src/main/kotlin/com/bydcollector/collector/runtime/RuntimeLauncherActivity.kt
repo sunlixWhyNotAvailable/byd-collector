@@ -1,6 +1,7 @@
 package com.bydcollector.collector.runtime
 
 import android.Manifest
+import android.app.ActivityOptions
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -17,8 +18,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
@@ -101,18 +100,9 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
             val dark = darkTheme
             BydCollectorTheme(dark) {
                 Box(Modifier.fillMaxSize().background(LocalBydPalette.current.background)) {
-                    val updating = model.repairing && (model.installing || model.canHandOffUpgrade)
+                    val updating = (model.upgradeSetup || model.repairing) && (model.installing || model.canHandOffUpgrade)
                     if (updating) {
-                        RuntimeRecoveryPanel(
-                            language = language,
-                            phase = RuntimeRecoveryUiPhase.INSTALLING,
-                            darkTheme = dark,
-                            onRetry = {},
-                            onClose = ::finishAndRemoveTask,
-                            // Keep progress in the free space to the left of the centered reminder.
-                            modifier = if (model.backgroundVisible)
-                                Modifier.fillMaxWidth(0.5f).padding(end = BackgroundPromptWidth / 2) else Modifier
-                        )
+                        RuntimeUpgradePanel(language, dark, model.backgroundVisible)
                     } else if (showClientError) {
                         RuntimeRecoveryPanel(
                             language = language,
@@ -171,7 +161,10 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
         userLeaving = true
     }
     override fun onStop() {
-        if (!isChangingConfigurations && model.awaitingClient != null) model.clientLeftLauncher = true
+        if (!isChangingConfigurations && model.awaitingClient != null) {
+            // A cold UI can open settings before reporting dashboard visibility.
+            if (model.upgradeSetup) finishAndRemoveTask() else model.clientLeftLauncher = true
+        }
         if (!isChangingConfigurations && (model.canShowReminder || model.confirming)) {
             AdbReminder.leftApplication(userLeaving || isFinishing)
         }
@@ -205,6 +198,11 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
         if (request == "startup" && upgradeAccessPending(this)) {
             // The replacement broadcast may still be queued, or its process may have died.
             model.upgradeSetup = backgroundDue(this)
+            // Package verification can outlive the first composition even when no repair is needed.
+            if (model.upgradeSetup) {
+                model.backgroundVisible = true
+                event("background_prompt", "request=$request")
+            }
             prepareClient(beforeAccess = true)
         }
     }
@@ -282,7 +280,6 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
         when (flow.step) {
             Step.BACKGROUND -> {
                 if (flow.request == "startup" && automaticAccessCompleted && !model.temporaryHome) { launchClient(); return }
-                if (model.upgradeSetup && model.installing && !model.repairing) return
                 if (flow.request == "startup" && !backgroundDue(this)) {
                     completeBackground()
                 } else if (flow.begin(resumed, focused)) {
@@ -366,14 +363,22 @@ class RuntimeLauncherActivity : ComponentActivity(), HomeAccessActions {
     private fun launchClient() {
         if (model.installing || model.awaitingClient != null) return
         if (model.clientReady) {
-            if (model.temporaryHome) model.awaitingClient = RuntimeControl.clientVisibleEpoch.value
+            val upgrading = model.canHandOffUpgrade
+            if (model.temporaryHome || upgrading) model.awaitingClient = RuntimeControl.clientVisibleEpoch.value
             try {
-                startActivity(RuntimeUiAppearance.forLaunch(Intent(intent.action).setClassName(RuntimeEndpoint.UI_PACKAGE,
+                val client = RuntimeUiAppearance.forLaunch(Intent(intent.action).setClassName(RuntimeEndpoint.UI_PACKAGE,
                     "com.bydcollector.collector.MainActivity").apply {
                     intent.categories?.forEach(::addCategory)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                }, language, darkTheme))
-                if (!model.temporaryHome) finishAndRemoveTask()
+                }, language, darkTheme)
+                if (upgrading) {
+                    // Keep the current window instead of a second Android splash on a cold UI process.
+                    window.exitTransition = null
+                    client.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                    client.putExtra(RuntimeUiAppearance.BACKGROUND_PROMPT, model.backgroundVisible)
+                    startActivity(client, ActivityOptions.makeSceneTransitionAnimation(this).toBundle())
+                } else startActivity(client)
+                if (model.awaitingClient == null) finishAndRemoveTask()
             } catch (error: RuntimeException) {
                 clientLaunchFailed(error)
             }

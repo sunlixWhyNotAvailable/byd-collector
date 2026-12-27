@@ -6,6 +6,8 @@ import com.bydcollector.collector.ui.compose.UiLanguage
 
 /** Only presentation preferences are cached locally, so recovery never needs working owner IPC. */
 internal object RuntimeUiAppearance {
+    // First-frame presentation only. The owner still confirms this value through identity.
+    const val BACKGROUND_PROMPT = "backgroundPrompt"
     private const val LANGUAGE = "runtimeUiLanguage"
     private const val DARK = "runtimeUiDark"
     private fun preferences(context: Context) = context.getSharedPreferences("runtime_ui_appearance", Context.MODE_PRIVATE)

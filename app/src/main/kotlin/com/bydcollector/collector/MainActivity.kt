@@ -23,6 +23,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.core.content.FileProvider
@@ -30,6 +31,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
@@ -72,6 +74,10 @@ import com.bydcollector.collector.ui.DashboardUiStateStore
 import com.bydcollector.collector.ui.UiSessionState
 import com.bydcollector.collector.ui.VehicleKpiLanguage
 import com.bydcollector.collector.ui.compose.AppTab
+import com.bydcollector.collector.ui.compose.BackgroundAppsSetupPrompt
+import com.bydcollector.collector.ui.compose.BydCollectorTheme
+import com.bydcollector.collector.ui.compose.LocalBydPalette
+import com.bydcollector.collector.ui.compose.SupportDialog
 import com.bydcollector.collector.ui.compose.BydCollectorActions
 import com.bydcollector.collector.ui.compose.BydCollectorApp
 import com.bydcollector.collector.ui.compose.BydCollectorActionUiState
@@ -537,6 +543,7 @@ class MainActivity : ComponentActivity() {
     private var maintenanceLaunchOperation by mutableStateOf<DbMaintenanceOperation?>(null)
     private var maintenancePreflightInFlight = false
     private var backgroundSetupPromptVisible by mutableStateOf(false)
+    private var preparingUpgrade by mutableStateOf(false)
     private var upgradeAccessPending = false
     @Volatile private var startupFocusEpoch = 0L
     private var upgradeIdentity: Bundle? = null
@@ -1367,15 +1374,50 @@ class MainActivity : ComponentActivity() {
     private fun initializeRuntimeUi(savedInstanceState: Bundle?) {
         runtimeSavedInstanceState = savedInstanceState
         setContent {
+            val phase = runtimeRecoveryUiPhase ?: RuntimeRecoveryUiPhase.WAITING
+            if (preparingUpgrade && (phase == RuntimeRecoveryUiPhase.WAITING || phase == RuntimeRecoveryUiPhase.CHECKING)) {
+                BydCollectorTheme(darkTheme) {
+                    val palette = LocalBydPalette.current
+                    var support by rememberSaveable { mutableStateOf(false) }
+                    Box(Modifier.fillMaxSize().background(palette.background)) {
+                        RuntimeUpgradePanel(uiLanguage, darkTheme, backgroundSetupPromptVisible)
+                        if (backgroundSetupPromptVisible) {
+                            if (support) SupportDialog(palette, uiLanguage) { support = false }
+                            else BackgroundAppsSetupPrompt(strings(uiLanguage), updating = true,
+                                onSupport = { support = true },
+                                onOpenSettings = ::onOpenBackgroundSettingsFromPrompt,
+                                onDismiss = ::onDismissBackgroundSetupPrompt)
+                        }
+                    }
+                }
+                return@setContent
+            }
             RuntimeRecoveryPanel(
                 language = uiLanguage,
-                phase = runtimeRecoveryUiPhase ?: RuntimeRecoveryUiPhase.WAITING,
+                phase = phase,
                 darkTheme = darkTheme,
                 onRetry = ::retryRuntimeRecovery,
                 onClose = ::closeRuntimeRecovery
             )
         }
+        acceptUpgradeHandoff(intent, savedInstanceState)
         updateRuntimeRecoveryEligibility()
+    }
+
+    private fun acceptUpgradeHandoff(intent: Intent, saved: Bundle? = null) {
+        // A restored dashboard may have been saved before APP recorded a settings visit.
+        // Only restore active preparation or accept a fresh, signature-protected handoff.
+        val key = RuntimeUiAppearance.BACKGROUND_PROMPT
+        val launch = saved ?: intent.extras?.takeUnless {
+            intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        }
+        if (launch?.containsKey(key) != true) return
+        preparingUpgrade = true
+        backgroundSetupPromptVisible = launch.getBoolean(key)
+        intent.removeExtra(key)
+        // Installing the decor in setContent loads the theme's default enter fade.
+        window.enterTransition = null
+        window.transitionBackgroundFadeDuration = 0L
     }
 
     private fun runtimeRecoveryForegroundEligible(): Boolean =
@@ -1437,7 +1479,9 @@ class MainActivity : ComponentActivity() {
             RuntimeRecoveryStatus.READY -> {
                 upgradeIdentity?.let {
                     upgradeAccessPending = it.getBoolean("upgradeAccess")
-                    backgroundSetupPromptVisible = it.getBoolean("backgroundPrompt")
+                    // An answer can complete while the initial identity call is still in flight.
+                    backgroundSetupPromptVisible = it.getBoolean(RuntimeUiAppearance.BACKGROUND_PROMPT) &&
+                        (!preparingUpgrade || backgroundSetupPromptVisible)
                 }
                 if (uiInitialized) dispatchRuntimeUiLifecycle()
                 else initializeRuntimeUiAfterPreflight()
@@ -1692,6 +1736,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         uiInitialized = true
+        preparingUpgrade = false
         loadCredentialsAfterFirstFrame()
         updateRuntime.start("activity")
         dashboardExecutor.execute {
@@ -1714,6 +1759,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        if (preparingUpgrade && "answerBackground" !in pendingOperationCounts) {
+            outState.putBoolean(RuntimeUiAppearance.BACKGROUND_PROMPT, backgroundSetupPromptVisible)
+        }
         outState.putBoolean("shutdownUiRequested", shutdownUiRequested)
         outState.putInt("shutdownOwnerPid", android.os.Process.myPid())
         outState.putBoolean(STATE_BACKGROUND_PROMPT_VISIBLE, backgroundSetupPromptVisible)
@@ -1787,6 +1835,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (BuildConfig.RUNTIME_CLIENT && !uiInitialized && !runtimeCompatibleForUi) acceptUpgradeHandoff(intent)
         if (!uiInitialized) return
         reopenAfterExplicitLauncherEntry(intent)
         consumeUpdateHintOpen()
@@ -2722,7 +2771,7 @@ class MainActivity : ComponentActivity() {
             RuntimeClient.control("answerBackground", Bundle().apply { putBoolean("opened", open) })
         }, onSuccess = {
             backgroundSetupPromptVisible = false
-            if (!open || epoch != startupFocusEpoch) maybeContinueStartupAccessFlow()
+            if (uiInitialized && (!open || epoch != startupFocusEpoch)) maybeContinueStartupAccessFlow()
         })
     }
 

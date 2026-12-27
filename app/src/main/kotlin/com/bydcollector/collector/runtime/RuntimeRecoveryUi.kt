@@ -30,6 +30,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bydcollector.collector.ui.compose.ActionButton
+import com.bydcollector.collector.ui.compose.BackgroundPromptWidth
 import com.bydcollector.collector.ui.compose.BydCollectorTheme
 import com.bydcollector.collector.ui.compose.DashboardSurface
 import com.bydcollector.collector.ui.compose.LocalBydPalette
@@ -126,6 +127,15 @@ private fun runtimeRecoveryCopy(language: UiLanguage, phase: RuntimeRecoveryUiPh
                 "Could not restore the connection", "BYD Collector is unavailable. Try again or close the app.", "Retry", "Close")
         }
     }
+
+@Composable
+internal fun RuntimeUpgradePanel(language: UiLanguage, darkTheme: Boolean, promptVisible: Boolean) {
+    // Leave the center free for the reminder in both the launcher and the companion.
+    RuntimeRecoveryPanel(
+        language, RuntimeRecoveryUiPhase.INSTALLING, darkTheme, onRetry = {}, onClose = {},
+        modifier = if (promptVisible) Modifier.fillMaxWidth(0.5f).padding(end = BackgroundPromptWidth / 2) else Modifier
+    )
+}
 
 @Composable
 internal fun RuntimeRecoveryPanel(
