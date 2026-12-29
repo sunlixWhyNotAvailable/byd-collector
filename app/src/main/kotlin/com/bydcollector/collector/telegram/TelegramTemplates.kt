@@ -59,26 +59,39 @@ object TelegramBuiltInTemplates {
     const val TRIP_SUMMARY_UK = "🏁 Поїздку завершено\n\n$STOP_HEADING_UK\n" +
         "🚗 Поїздка: {trip_distance_km} км / {trip_duration} ({trip_start_time} → {trip_end_time})\n" +
         "⚡ Витрачено: {trip_discharged_kwh} кВт·год\n" +
+        "    у т.ч. рух: {trip_driving_kwh} кВт·год\n" +
+        "    у т.ч. компресор: {trip_compressor_kwh} кВт·год\n" +
         "♻️ Рекуперовано: {trip_regenerated_kwh} кВт·год\n" +
         "🔋 Баланс АКБ: {trip_net_kwh} кВт·год ({trip_net_kwh_per_100km} кВт·год/100 км), SOC: {soc_start}% → {soc_end}%\n\n" +
         "$TRIP_HEADING_UK\n" +
         "🚗 Поїздка: {total_distance_km} км / {total_duration} ({total_start_time} → {total_end_time})\n" +
         "⚡ Витрачено: {total_discharged_kwh} кВт·год\n" +
+        "    у т.ч. рух: {total_driving_kwh} кВт·год\n" +
+        "    у т.ч. компресор: {total_compressor_kwh} кВт·год\n" +
         "♻️ Рекуперовано: {total_regenerated_kwh} кВт·год\n" +
         "🔋 Баланс АКБ: {total_net_kwh} кВт·год ({total_net_kwh_per_100km} кВт·год/100 км), SOC: {total_soc_start}% → {total_soc_end}%"
     const val TRIP_SUMMARY_EN = "🏁 Trip complete\n\n$STOP_HEADING_EN\n" +
         "🚗 Trip: {trip_distance_km} km / {trip_duration} ({trip_start_time} → {trip_end_time})\n" +
         "⚡ Used: {trip_discharged_kwh} kWh\n" +
+        "    incl. driving: {trip_driving_kwh} kWh\n" +
+        "    incl. compressor: {trip_compressor_kwh} kWh\n" +
         "♻️ Recovered: {trip_regenerated_kwh} kWh\n" +
         "🔋 Battery net: {trip_net_kwh} kWh ({trip_net_kwh_per_100km} kWh/100 km), SOC: {soc_start}% → {soc_end}%\n\n" +
         "$TRIP_HEADING_EN\n" +
         "🚗 Trip: {total_distance_km} km / {total_duration} ({total_start_time} → {total_end_time})\n" +
         "⚡ Used: {total_discharged_kwh} kWh\n" +
+        "    incl. driving: {total_driving_kwh} kWh\n" +
+        "    incl. compressor: {total_compressor_kwh} kWh\n" +
         "♻️ Recovered: {total_regenerated_kwh} kWh\n" +
         "🔋 Battery net: {total_net_kwh} kWh ({total_net_kwh_per_100km} kWh/100 km), SOC: {total_soc_start}% → {total_soc_end}%"
 
     internal const val PREVIOUS_TRIP_SUMMARY_UK = "🏁 Поїздку завершено\n\n📊 Поточна статистика.\n🚗 Поїздка: {trip_distance_km} км / {trip_duration} ({trip_start_time} → {trip_end_time})\n⚡ Витрачено: {trip_discharged_kwh} кВт·год\n♻️ Рекуперовано: {trip_regenerated_kwh} кВт·год\n🔋 Баланс АКБ: {trip_net_kwh} кВт·год ({trip_net_kwh_per_100km} кВт·год/100 км), SOC: {soc_start}% → {soc_end}%\n\n📈 Загальна статистика.\n🚗 Поїздка: {total_distance_km} км / {total_duration} ({total_start_time} → {total_end_time})\n⚡ Витрачено: {total_discharged_kwh} кВт·год\n♻️ Рекуперовано: {total_regenerated_kwh} кВт·год\n🔋 Баланс АКБ: {total_net_kwh} кВт·год ({total_net_kwh_per_100km} кВт·год/100 км), SOC: {total_soc_start}% → {total_soc_end}%"
     internal const val PREVIOUS_TRIP_SUMMARY_EN = "🏁 Trip complete\n\n📊 Current statistics.\n🚗 Trip: {trip_distance_km} km / {trip_duration} ({trip_start_time} → {trip_end_time})\n⚡ Used: {trip_discharged_kwh} kWh\n♻️ Recovered: {trip_regenerated_kwh} kWh\n🔋 Battery net: {trip_net_kwh} kWh ({trip_net_kwh_per_100km} kWh/100 km), SOC: {soc_start}% → {soc_end}%\n\n📈 Total statistics.\n🚗 Trip: {total_distance_km} km / {total_duration} ({total_start_time} → {total_end_time})\n⚡ Used: {total_discharged_kwh} kWh\n♻️ Recovered: {total_regenerated_kwh} kWh\n🔋 Battery net: {total_net_kwh} kWh ({total_net_kwh_per_100km} kWh/100 km), SOC: {total_soc_start}% → {total_soc_end}%"
+
+    internal val PRE_SPLIT_TRIP_UK = PREVIOUS_TRIP_SUMMARY_UK
+        .replace("📊 Поточна статистика.", STOP_HEADING_UK).replace("📈 Загальна статистика.", TRIP_HEADING_UK)
+    internal val PRE_SPLIT_TRIP_EN = PREVIOUS_TRIP_SUMMARY_EN
+        .replace("📊 Current statistics.", STOP_HEADING_EN).replace("📈 Total statistics.", TRIP_HEADING_EN)
 
     private const val PRE_EMOJI_CHARGING_STARTED_UK = "Заряджання розпочато\nSOC: {soc}%\nЧас: {time}"
     private const val PRE_EMOJI_CHARGING_STARTED_EN = "Charging started\nSOC: {soc}%\nTime: {time}"
@@ -200,6 +213,7 @@ object TelegramBuiltInTemplates {
         ),
         TelegramEventType.TRIP_SUMMARY to mapOf(
             TelegramTemplateLanguage.UK to setOf(
+                PRE_SPLIT_TRIP_UK,
                 PREVIOUS_TRIP_SUMMARY_UK,
                 HISTORIC_TRIP_SUMMARY_AVERAGE_UK,
                 HISTORIC_TRIP_SUMMARY_UK,
@@ -208,6 +222,7 @@ object TelegramBuiltInTemplates {
                 HISTORIC_TRIP_SUMMARY_SAME_SOC_UK
             ),
             TelegramTemplateLanguage.EN to setOf(
+                PRE_SPLIT_TRIP_EN,
                 PREVIOUS_TRIP_SUMMARY_EN,
                 HISTORIC_TRIP_SUMMARY_AVERAGE_EN,
                 HISTORIC_TRIP_SUMMARY_EN,
@@ -265,6 +280,11 @@ object TelegramBuiltInTemplates {
         val warning = if (uk) "⚠️ Неповні дані" else "⚠️ Partial data"
         val unit = if (uk) "кВт·год/100 км" else "kWh/100 km"
         for ((prefix, heading) in listOf("trip" to currentHeading, "total" to totalHeading)) {
+            val driving = "${prefix}_driving_kwh"
+            val compressor = "${prefix}_compressor_kwh"
+            if (!variables.hasReportValue(driving) || !variables.hasReportValue(compressor)) {
+                result = result.lineSequence().filterNot { "{$driving}" in it || "{$compressor}" in it }.joinToString("\n")
+            }
             if (variables["${prefix}_partial"] == "true") {
                 val estimate = variables["${prefix}_partial_average"].orEmpty()
                 // Older cached reports have no coverage decision. Keep their original warning.
@@ -298,12 +318,12 @@ object TelegramBuiltInTemplates {
         fun gains(prefix: String) = buildList {
             val percent = "${prefix}_added_percent"
             val energy = "${prefix}_added_kwh"
-            if (values.hasChargeValue(percent)) add("+{$percent}%")
-            if (values.hasChargeValue(energy)) add("+{$energy} ${if (uk) "кВт·год" else "kWh"}")
+            if (values.hasReportValue(percent)) add("+{$percent}%")
+            if (values.hasReportValue(energy)) add("+{$energy} ${if (uk) "кВт·год" else "kWh"}")
         }
         fun block(added: List<String>, label: String, timeLabel: String, duration: String) = buildList {
             if (added.isNotEmpty()) add("$label: ${added.joinToString(" / ")}")
-            if (values.hasChargeValue(duration)) add("$timeLabel: {$duration}")
+            if (values.hasReportValue(duration)) add("$timeLabel: {$duration}")
         }.joinToString("\n")
         val step = gains("charge_step")
         val session = gains("charge")
@@ -426,6 +446,8 @@ object TelegramTemplateCatalog {
                 "trip_energy_kwh",
                 "trip_avg_kwh_per_100km",
                 "trip_discharged_kwh",
+                "trip_driving_kwh",
+                "trip_compressor_kwh",
                 "trip_regenerated_kwh",
                 "trip_net_kwh",
                 "trip_net_kwh_per_100km",
@@ -440,6 +462,8 @@ object TelegramTemplateCatalog {
                 "total_energy_kwh",
                 "total_avg_kwh_per_100km",
                 "total_discharged_kwh",
+                "total_driving_kwh",
+                "total_compressor_kwh",
                 "total_regenerated_kwh",
                 "total_net_kwh",
                 "total_net_kwh_per_100km",
@@ -470,7 +494,6 @@ object TelegramTemplateCatalog {
             return TelegramBuiltInTemplates.chargingProgressTemplate(match.language, variables, omitCurrent)
         }
         if (event != TelegramEventType.TRIP_SUMMARY) return template
-        if (!omitCurrent && variables["trip_partial"] != "true" && variables["total_partial"] != "true") return template
         val match = TelegramBuiltInTemplates.classify(event, template) ?: return template
         return TelegramBuiltInTemplates.tripSummaryTemplate(match.language, !omitCurrent, variables)
     }
@@ -485,7 +508,7 @@ object TelegramTemplateCatalog {
 }
 
 // A null map is the template editor. A measured zero is present.
-internal fun Map<String, String>?.hasChargeValue(key: String): Boolean =
+internal fun Map<String, String>?.hasReportValue(key: String): Boolean =
     this == null || this[key]?.let { it.isNotBlank() && it != "n/a" && it != "—" } == true
 
 sealed interface TelegramTemplateToken {

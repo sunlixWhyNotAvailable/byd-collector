@@ -367,6 +367,42 @@ class TripBusinessInputCursorTest {
         } finally { context.deleteDatabase(name) }
     }
 
+    @Test fun versionTwelveKeepsOldTripsAndDistinguishesMissingCompressorFromZero() {
+        val context = RuntimeEnvironment.getApplication()
+        val name = "trips_v12_${System.nanoTime()}.db"
+        try {
+            context.openOrCreateDatabase(name, 0, null).use { db ->
+                db.execSQL(requireNotNull(javaClass.getResourceAsStream("/trip-sessions-v8.sql"))
+                    .bufferedReader().use { it.readText() })
+                db.execSQL("ALTER TABLE trip_sessions ADD COLUMN counter_coverage TEXT")
+                db.execSQL("ALTER TABLE trip_sessions ADD COLUMN energy_calculation_revision INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("INSERT INTO trip_sessions (trip_id,state,started_at,discharged_kwh) " +
+                    "VALUES ('old','closed','2026-11-10T10:00:00Z',1.25)")
+                db.version = 12
+            }
+            TripStore(TripDatabaseHelper(context, name)).use { store ->
+                val old = assertNotNull(store.session("old"))
+                assertEquals(1.25, old.dischargedKwh)
+                assertNull(old.compressorKwh)
+                store.upsertSession(old.copy(tripId = "new", compressorKwh = 0.0, energyPartial = false,
+                    energyCoveredMs = 60_000, energyUncoveredMs = 0, regeneratedKwh = 0.25, netKwh = 1.0,
+                    endedAt = "2026-11-10T10:01:00Z"))
+            }
+            TripStore(TripDatabaseHelper(context, name)).use { store ->
+                assertNull(store.session("old")?.compressorKwh)
+                assertEquals(0.0, store.session("new")?.compressorKwh)
+                val stored = assertNotNull(store.session("new"))
+                val intent = TripCompletionIntent(identity = "off", observedAt = stored.endedAt!!, session = stored)
+                assertEquals(stored, TripCompletionIntentCodec.decode(TripCompletionIntentCodec.encode(intent)).session)
+                val withoutCache = com.bydcollector.collector.service.TelegramEventEngine().commandTripReport(
+                    null, com.bydcollector.collector.telegram.TelegramTemplateLanguage.UK) { stored }
+                val values = assertNotNull(withoutCache).getJSONObject("variables")
+                assertEquals("1.25", values.getString("total_driving_kwh"))
+                assertEquals("0", values.getString("total_compressor_kwh"))
+            }
+        } finally { context.deleteDatabase(name) }
+    }
+
     @Test fun versionEightSessionsMigrateWithoutInventingCoverage() {
         val context = RuntimeEnvironment.getApplication()
         val name = "trips_v8_${System.nanoTime()}.db"

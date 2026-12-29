@@ -1,5 +1,6 @@
 package com.bydcollector.collector.service
 
+import com.bydcollector.collector.data.energy.CompressorEnergy
 import com.bydcollector.collector.data.energy.EnergySnapshot
 import org.json.JSONObject
 
@@ -17,7 +18,8 @@ data class TelegramEnergyPoint(
     val energyPartial: Boolean,
     val integrationReason: String? = null,
     val qualifiedAnchor: Boolean = false,
-    val energyExcludedMs: Long = 0L
+    val energyExcludedMs: Long = 0L,
+    val compressor: CompressorEnergy? = null
 ) {
     init {
         require(powerSessionId.isNotBlank())
@@ -43,6 +45,7 @@ data class TelegramEnergyPoint(
         put("source_elapsed_ms", sourceElapsedMs)
         put("observed_at", observedAt)
         put("discharged_kwh", dischargedKwh ?: JSONObject.NULL)
+        compressor?.let { put("compressor", it.toJson()) }
         put("regenerated_kwh", regeneratedKwh ?: JSONObject.NULL)
         put("energy_covered_ms", energyCoveredMs)
         put("energy_uncovered_ms", energyUncoveredMs)
@@ -66,6 +69,7 @@ data class TelegramEnergyPoint(
                     sourceElapsedMs = snapshot.sourceElapsedMs,
                     observedAt = snapshot.observedAt,
                     dischargedKwh = snapshot.dischargedKwh,
+                    compressor = snapshot.compressor,
                     regeneratedKwh = snapshot.regeneratedKwh,
                     energyCoveredMs = snapshot.energyCoveredMs,
                     energyUncoveredMs = snapshot.energyUncoveredMs,
@@ -88,6 +92,7 @@ data class TelegramEnergyPoint(
                     sourceElapsedMs = json.getLong("source_elapsed_ms"),
                     observedAt = json.getString("observed_at"),
                     dischargedKwh = json.finiteDoubleOrNull("discharged_kwh"),
+                    compressor = json.optJSONArray("compressor")?.let(CompressorEnergy::fromJson),
                     regeneratedKwh = json.finiteDoubleOrNull("regenerated_kwh"),
                     energyCoveredMs = json.getLong("energy_covered_ms"),
                     energyUncoveredMs = json.getLong("energy_uncovered_ms"),

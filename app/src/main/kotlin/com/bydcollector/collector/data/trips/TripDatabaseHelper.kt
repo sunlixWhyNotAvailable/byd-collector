@@ -71,7 +71,8 @@ class TripDatabaseHelper(context: Context, databaseName: String = DATABASE_NAME)
                 telegram_eligible INTEGER NOT NULL DEFAULT 0 CHECK (telegram_eligible IN (0, 1)),
                 telegram_enqueued INTEGER NOT NULL DEFAULT 0 CHECK (telegram_enqueued IN (0, 1)),
                 counter_coverage TEXT,
-                energy_calculation_revision INTEGER NOT NULL DEFAULT 0 CHECK(energy_calculation_revision >= 0)
+                energy_calculation_revision INTEGER NOT NULL DEFAULT 0 CHECK(energy_calculation_revision >= 0),
+                compressor_kwh REAL
             )
             """.trimIndent()
         )
@@ -137,13 +138,12 @@ class TripDatabaseHelper(context: Context, databaseName: String = DATABASE_NAME)
         if (oldVersion < 6) createTripCompletions(db)
         if (oldVersion < 7) createBusinessInputCursor(db)
         if (oldVersion < 9) db.execSQL("ALTER TABLE trip_sessions ADD COLUMN counter_coverage TEXT")
-        if (oldVersion < 12) {
-            val hasRevision = db.rawQuery("PRAGMA table_info(trip_sessions)", null).use { c ->
-                var found = false
-                while (c.moveToNext()) if (c.getString(1) == "energy_calculation_revision") found = true
-                found
+        if (oldVersion < 13) {
+            val columns = db.rawQuery("PRAGMA table_info(trip_sessions)", null).use { c ->
+                buildSet { while (c.moveToNext()) add(c.getString(1)) }
             }
-            if (!hasRevision) db.execSQL("ALTER TABLE trip_sessions ADD COLUMN energy_calculation_revision INTEGER NOT NULL DEFAULT 0 CHECK(energy_calculation_revision >= 0)")
+            if ("energy_calculation_revision" !in columns) db.execSQL("ALTER TABLE trip_sessions ADD COLUMN energy_calculation_revision INTEGER NOT NULL DEFAULT 0 CHECK(energy_calculation_revision >= 0)")
+            if ("compressor_kwh" !in columns) db.execSQL("ALTER TABLE trip_sessions ADD COLUMN compressor_kwh REAL")
         }
         onCreate(db)
         if (oldVersion < 11) {
@@ -272,6 +272,6 @@ class TripDatabaseHelper(context: Context, databaseName: String = DATABASE_NAME)
 
     companion object {
         const val DATABASE_NAME = "bydcollector_trips.db"
-        const val DATABASE_VERSION = 12
+        const val DATABASE_VERSION = 13
     }
 }

@@ -21,12 +21,14 @@ object EnergyTelemetryProjection {
         val keys = REQUIRED_KEYS
         val callbackModel = keys.any { it in continuity || previous[it]?.stamp?.sourceEpoch != null ||
             acceptedInputs[it]?.stamp?.sourceEpoch != null || it in acceptedContinuity }
+        fun matchesTimer(key: String, proof: BusinessInputSourceProof) = continuity[key]?.let {
+            it.helperGeneration == proof.helperGeneration && it.stream == proof.stream && it.sourceEpoch == proof.sourceEpoch
+        } == true
         if (delta.ref.kind == BusinessInputKind.TIMER &&
             (callbackModel || delta.timerProof != null || delta.ref.errorCategory != null)) {
             val proof = delta.timerProof ?: return EnergyIntervalContinuity(null)
             if (proof.bootId != delta.ref.bootId || proof.frontierElapsedMs != delta.ref.acquiredElapsedMs ||
-                keys.any { key -> continuity[key]?.let { it.helperGeneration == proof.helperGeneration &&
-                    it.stream == proof.stream && it.sourceEpoch == proof.sourceEpoch } != true })
+                keys.any { !matchesTimer(it, proof) })
                 return EnergyIntervalContinuity(null)
         }
         // Only old scalar recordings retain the existing bounded (2s) fallback. A new failed
@@ -37,15 +39,20 @@ object EnergyTelemetryProjection {
         val elapsed = delta.ref.acquiredElapsedMs ?: return unproven
         val proven = BusinessInputProjection.continuousSources(previous, continuity, boot, elapsed)
         if (keys.any { it !in proven }) return unproven
-        for (key in keys) {
+        fun continuous(key: String): Boolean {
             val old = previous.getValue(key).stamp
-            if (!old.compatibleContributor(previous.getValue("bodywork_power_level").stamp)) return unproven
-            val next = acceptedInputs[key]?.stamp ?: acceptedContinuity[key]?.stamp ?: continue
+            if (!old.compatibleContributor(previous.getValue("bodywork_power_level").stamp)) return false
+            val next = acceptedInputs[key]?.stamp ?: acceptedContinuity[key]?.stamp ?: return true
             if (old.bootId != next.bootId || old.generatorId != next.generatorId ||
-                old.sourceEpoch == null || old.sourceEpoch != next.sourceEpoch) return unproven
+                old.sourceEpoch == null || old.sourceEpoch != next.sourceEpoch) return false
             val loss = acceptedContinuity[key]?.takeIf { it.state == BusinessContinuityState.LOST }
             // APP-observed death and registration failures do not establish when the source stopped.
-            if (loss != null && delta.callbackEvent == null && loss.reason !in EXACT_LOSS_REASONS) return unproven
+            return loss == null || delta.callbackEvent != null || loss.reason in EXACT_LOSS_REASONS
+        }
+        if (!keys.all(::continuous)) return unproven
+        val compressor = BusinessInputCheckpointKeys.COMPRESSOR
+        val compressorSince = proven[compressor]?.takeIf {
+            continuous(compressor) && (delta.timerProof?.let { matchesTimer(compressor, it) } != false)
         }
         val plug = previous.getValue("charging_1009_876609586_5").reading.rawValue?.toIntOrNull()
         val gearKey = "gearbox_1011_555745336_5"
@@ -53,7 +60,7 @@ object EnergyTelemetryProjection {
         val attachedInPark = plug != null && plug in 2..5 && parked
         val since = keys.maxOf { proven.getValue(it) }
         return EnergyIntervalContinuity(if (attachedInPark) maxOf(since, proven.getValue(gearKey)) else since,
-            previousPlugConfirmed = attachedInPark)
+            previousPlugConfirmed = attachedInPark, compressorValidSinceMs = compressorSince)
     }
 
     internal val REQUIRED_KEYS = setOf("charging_charge_battery_volt", "charging_charge_current",
@@ -82,7 +89,8 @@ object EnergyTelemetryProjection {
             source.bootId, source.capturedElapsedMs,
             voltage?.value?.number?.takeIf { compatible },
             current?.value?.number?.takeIf { compatible },
-            power?.let { it > 0 }, disconnected, external, continuity
+            power?.let { it > 0 }, disconnected, external, continuity,
+            usable["ac_compressor_power_kw"]?.value?.number
         ))
     }
 

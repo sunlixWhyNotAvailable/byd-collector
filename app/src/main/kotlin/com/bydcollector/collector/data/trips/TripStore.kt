@@ -888,7 +888,8 @@ class TripStore(private val helper: TripDatabaseHelper) : AutoCloseable, EnergyR
                         snapshot.toEnergyContentValues(),
                         "trip_id = ? AND (discharged_kwh IS NOT ? OR regenerated_kwh IS NOT ? OR " +
                             "net_kwh IS NOT ? OR energy_covered_ms IS NOT ? OR energy_uncovered_ms IS NOT ? OR " +
-                            "energy_partial IS NOT ? OR energy_observed_at IS NOT ? OR energy_calculation_revision IS NOT ?)",
+                            "energy_partial IS NOT ? OR energy_observed_at IS NOT ? OR energy_calculation_revision IS NOT ? OR " +
+                            "compressor_kwh IS NOT ?)",
                         arrayOf(
                             tripId,
                             snapshot.dischargedKwh?.toString(),
@@ -898,7 +899,8 @@ class TripStore(private val helper: TripDatabaseHelper) : AutoCloseable, EnergyR
                             snapshot.energyUncoveredMs.toString(),
                             if (snapshot.energyPartial) "1" else "0",
                             snapshot.observedAt,
-                            snapshot.calculationRevision.toString()
+                            snapshot.calculationRevision.toString(),
+                            snapshot.compressorKwh?.toString()
                         )
                     ) == 1) {
                     mirroredTripId = tripId
@@ -1430,7 +1432,7 @@ class TripStore(private val helper: TripDatabaseHelper) : AutoCloseable, EnergyR
         require(limit == null || limit > 0) { "Session query limit must be positive" }
         val limitClause = limit?.let { " LIMIT $it" }.orEmpty()
         return readableDb.rawQuery(
-            "SELECT trip_id, state, started_at, ended_at, start_elapsed_ms, end_elapsed_ms, start_boot_id, end_boot_id, start_segment_id, end_segment_id, movement_observed, start_soc, end_soc, start_odometer_km, last_odometer_km, start_trip_energy_kwh, last_trip_energy_kwh, duration_ms, distance_km, energy_kwh, average_consumption_kwh_per_100km, discharged_kwh, regenerated_kwh, net_kwh, energy_covered_ms, energy_uncovered_ms, energy_partial, energy_observed_at, termination, quality, telegram_eligible, telegram_enqueued, counter_coverage, energy_calculation_revision FROM trip_sessions WHERE $where ORDER BY $orderBy$limitClause",
+            "SELECT trip_id, state, started_at, ended_at, start_elapsed_ms, end_elapsed_ms, start_boot_id, end_boot_id, start_segment_id, end_segment_id, movement_observed, start_soc, end_soc, start_odometer_km, last_odometer_km, start_trip_energy_kwh, last_trip_energy_kwh, duration_ms, distance_km, energy_kwh, average_consumption_kwh_per_100km, discharged_kwh, regenerated_kwh, net_kwh, energy_covered_ms, energy_uncovered_ms, energy_partial, energy_observed_at, termination, quality, telegram_eligible, telegram_enqueued, counter_coverage, energy_calculation_revision, compressor_kwh FROM trip_sessions WHERE $where ORDER BY $orderBy$limitClause",
             args
         ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.toTripSession()) } }
     }
@@ -1449,6 +1451,7 @@ class TripStore(private val helper: TripDatabaseHelper) : AutoCloseable, EnergyR
         put("telegram_eligible", if (telegramEligible) 1 else 0); put("telegram_enqueued", if (telegramEnqueued) 1 else 0)
         put("counter_coverage", counterCoverage?.toJson()?.toString())
         put("energy_calculation_revision", energyCalculationRevision)
+        putNullable("compressor_kwh", compressorKwh)
     }
 
     private fun RoutePoint.toContentValues() = ContentValues().apply {
@@ -1493,7 +1496,7 @@ class TripStore(private val helper: TripDatabaseHelper) : AutoCloseable, EnergyR
         getDoubleOrNull(15), getDoubleOrNull(16), getLongOrNull(17), getDoubleOrNull(18), getDoubleOrNull(19), getDoubleOrNull(20),
         getDoubleOrNull(21), getDoubleOrNull(22), getDoubleOrNull(23), getLongOrNull(24), getLongOrNull(25), getBooleanOrNull(26),
         getStringOrNull(27), getStringOrNull(28), getString(29), getInt(30) == 1, getInt(31) == 1,
-        getStringOrNull(32)?.let { TripCounterCoverage.fromJson(org.json.JSONObject(it)) }, getInt(33)
+        getStringOrNull(32)?.let { TripCounterCoverage.fromJson(org.json.JSONObject(it)) }, getInt(33), getDoubleOrNull(34)
     )
 
     private fun Cursor.toTripCompletionIntent(): TripCompletionIntent {
@@ -1588,6 +1591,7 @@ class TripStore(private val helper: TripDatabaseHelper) : AutoCloseable, EnergyR
         put("energy_partial", if (energyPartial) 1 else 0)
         put("energy_observed_at", observedAt)
         put("energy_calculation_revision", calculationRevision)
+        putNullable("compressor_kwh", compressorKwh)
     }
 
     private fun durableEnergySnapshot(db: SQLiteDatabase): EnergySnapshot? = db.rawQuery(

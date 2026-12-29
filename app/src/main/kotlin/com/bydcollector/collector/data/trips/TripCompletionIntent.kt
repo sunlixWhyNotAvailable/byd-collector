@@ -112,6 +112,7 @@ internal object TripCompletionIntentCodec {
         putNullable("energy_kwh", session.energyKwh)
         putNullable("average_consumption_kwh_per_100km", session.averageConsumptionKwhPer100Km)
         putNullable("discharged_kwh", session.dischargedKwh)
+        putNullable("compressor_kwh", session.compressorKwh)
         putNullable("regenerated_kwh", session.regeneratedKwh)
         putNullable("net_kwh", session.netKwh)
         putNullable("energy_covered_ms", session.energyCoveredMs)
@@ -149,6 +150,7 @@ internal object TripCompletionIntentCodec {
         energyKwh = json.finiteDoubleOrNull("energy_kwh"),
         averageConsumptionKwhPer100Km = json.finiteDoubleOrNull("average_consumption_kwh_per_100km"),
         dischargedKwh = json.finiteDoubleOrNull("discharged_kwh"),
+        compressorKwh = json.finiteDoubleOrNull("compressor_kwh"),
         regeneratedKwh = json.finiteDoubleOrNull("regenerated_kwh"),
         netKwh = json.finiteDoubleOrNull("net_kwh"),
         energyCoveredMs = json.longOrNull("energy_covered_ms"),
@@ -176,6 +178,7 @@ internal object TripCompletionIntentCodec {
                 session.energyKwh,
                 session.averageConsumptionKwhPer100Km,
                 session.dischargedKwh,
+                session.compressorKwh,
                 session.regeneratedKwh,
                 session.netKwh
             ).all(Double::isFinite)

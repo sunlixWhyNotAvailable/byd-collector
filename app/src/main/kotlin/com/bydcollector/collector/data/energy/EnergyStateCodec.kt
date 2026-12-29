@@ -115,9 +115,11 @@ object EnergyStateCodec {
         put("source_elapsed_ms", snapshot.sourceElapsedMs)
         putNullable("acquired_boot_id", snapshot.acquiredBootId)
         putNullable("acquired_elapsed_ms", snapshot.acquiredElapsedMs)
+        snapshot.compressor?.let { put("compressor", it.toJson()) }
         putNullable("covered_interval", snapshot.coveredInterval?.let { interval ->
             JSONObject().put("started", interval.startedElapsedMs).put("start_kw", interval.startPowerKw)
                 .put("end_kw", interval.endPowerKw).put("totals", encodeTotals(interval.totalsBefore))
+                .put("compressor_before", interval.compressorBefore?.toJson())
                 .put("held", interval.held)
         })
         put("active", snapshot.active)
@@ -153,9 +155,11 @@ object EnergyStateCodec {
         reason = json.getString("reason"),
         acquiredBootId = json.stringOrNull("acquired_boot_id"),
         acquiredElapsedMs = json.longOrNull("acquired_elapsed_ms"),
+        compressor = json.optJSONArray("compressor")?.let(CompressorEnergy::fromJson),
         coveredInterval = json.objectOrNull("covered_interval")?.let {
             EnergyCoveredInterval(it.getLong("started"), it.finiteDouble("start_kw"), it.finiteDouble("end_kw"),
-                decodeTotals(it.getJSONObject("totals")), if (it.has("held")) it.getBoolean("held") else false)
+                decodeTotals(it.getJSONObject("totals")), if (it.has("held")) it.getBoolean("held") else false,
+                it.optJSONArray("compressor_before")?.let(CompressorEnergy::fromJson))
         }
     )
 

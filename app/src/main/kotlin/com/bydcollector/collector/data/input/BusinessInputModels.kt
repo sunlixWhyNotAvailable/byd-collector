@@ -86,7 +86,9 @@ data class BusinessInputTimerSource(
 )
 
 object BusinessInputCheckpointKeys {
+    const val COMPRESSOR = "power_compressor_consume_power"
     val ALL = setOf(
+        COMPRESSOR,
         "charging_charge_battery_volt",
         "charging_charge_current",
         "bodywork_power_level",

@@ -2147,6 +2147,7 @@ class TelegramEventEngine(
                 values.put("total_distance_km", complete.getString("total_distance_km"))
             if (values.optString("total_net_kwh") == "n/a" && complete.getString("total_net_kwh") != "n/a") {
                 listOf("total_discharged_kwh", "total_regenerated_kwh", "total_net_kwh", "total_energy_kwh",
+                    "total_driving_kwh", "total_compressor_kwh",
                     "total_partial", "total_partial_warning", "total_partial_average",
                     "total_net_kwh_per_100km", "total_avg_kwh_per_100km")
                     .forEach { values.put(it, complete.getString(it)) }
@@ -2872,6 +2873,7 @@ private fun formatTime(timeMs: Long): String {
 
 private fun TripSession.reportEnergyMetrics() = TelegramEnergyMetrics(
     dischargedKwh, regeneratedKwh, netKwh, energyPartial == true,
+    compressorKwh = compressorKwh.takeIf { energyPartial == false },
     coveredMs = energyCoveredMs, uncoveredMs = energyUncoveredMs
 )
 
@@ -2938,10 +2940,14 @@ private fun tripSummaryVariables(
     "total_avg_kwh_per_100km" to formatConsumption(totalEnergy.takeUnless { totalEnergyMetrics.incomplete }, totalDistance),
     "total_duration" to formatDuration(totalDurationMs),
     "trip_discharged_kwh" to formatNumber(tripEnergyMetrics.dischargedKwh),
+    "trip_driving_kwh" to formatNumber(tripEnergyMetrics.drivingKwh),
+    "trip_compressor_kwh" to formatNumber(tripEnergyMetrics.confirmedCompressorKwh),
     "trip_regenerated_kwh" to formatNumber(tripEnergyMetrics.regeneratedKwh),
     "trip_net_kwh" to formatNumber(tripEnergyMetrics.netKwh),
     "trip_net_kwh_per_100km" to formatConsumption(tripEnergyMetrics.netKwh.takeUnless { tripEnergyMetrics.incomplete }, distance),
     "total_discharged_kwh" to formatNumber(totalEnergyMetrics.dischargedKwh),
+    "total_driving_kwh" to formatNumber(totalEnergyMetrics.drivingKwh),
+    "total_compressor_kwh" to formatNumber(totalEnergyMetrics.confirmedCompressorKwh),
     "total_regenerated_kwh" to formatNumber(totalEnergyMetrics.regeneratedKwh),
     "total_net_kwh" to formatNumber(totalEnergyMetrics.netKwh),
     "total_net_kwh_per_100km" to formatConsumption(totalEnergyMetrics.netKwh.takeUnless { totalEnergyMetrics.incomplete }, totalDistance),
@@ -2958,9 +2964,14 @@ private data class TelegramEnergyMetrics(
     val partial: Boolean = false,
     val unavailableReason: String? = null,
     val coveredMs: Long? = null,
-    val uncoveredMs: Long? = null
+    val uncoveredMs: Long? = null,
+    val compressorKwh: Double? = null
 ) {
     val incomplete get() = partial || unavailableReason != null || netKwh == null
+    val confirmedCompressorKwh get() = compressorKwh?.takeIf {
+        it.isFinite() && it >= 0.0 && dischargedKwh != null && !incomplete && uncoveredMs == 0L && (coveredMs ?: 0L) > 0L
+    }
+    val drivingKwh get() = confirmedCompressorKwh?.let { requireNotNull(dischargedKwh) - it }
 
     val showPartialWarning: Boolean get() {
         if (!incomplete) return false
@@ -2999,6 +3010,7 @@ private fun energyTotalMetrics(
         regeneratedKwh = regenerated,
         netKwh = discharged - regenerated,
         partial = point.energyPartial || point.energyUncoveredMs > 0L || (gap ?: 0L) > 0L,
+        compressorKwh = point.compressor?.takeIf { it.gaps == 0L && elapsed != null }?.kwh,
         coveredMs = point.energyCoveredMs,
         uncoveredMs = gap
     )
@@ -3040,6 +3052,8 @@ private fun energyLegMetrics(
         regeneratedKwh = regenerated,
         netKwh = discharged - regenerated,
         partial = coveredDelta != elapsedDelta || uncoveredDelta != 0L,
+        compressorKwh = if (start.compressor != null && start.compressor.gaps == end.compressor?.gaps)
+            nonNegativeEnergyDelta(end.compressor.kwh, start.compressor.kwh) else null,
         coveredMs = coveredDelta,
         uncoveredMs = gap
     )

@@ -121,6 +121,9 @@ class TelegramCommandReportsTest {
             TelegramCommands.defaults(), emptyList(), trip, emptyMap(), emptyMap(), null, 0)
         assertTrue(report.contains("Entire trip"))
         assertFalse(report.contains("Current stop"))
+        assertFalse(report.contains("incl."))
+        assertFalse(TelegramCommandReports.render(TelegramCommand.TRIP, null, TelegramTemplateLanguage.EN,
+            TelegramCommands.defaults(), emptyList(), null, emptyMap(), emptyMap(), null, 0).contains("incl."))
         val custom = TelegramBuiltInTemplates.defaultTemplate(TelegramEventType.TRIP_SUMMARY, TelegramTemplateLanguage.EN) + " "
         val customReport = TelegramCommandReports.render(TelegramCommand.TRIP, custom, TelegramTemplateLanguage.EN,
             TelegramCommands.defaults(), emptyList(), trip, emptyMap(), emptyMap(), null, 0)

@@ -59,8 +59,8 @@ class EnergySessionCoordinatorReplayTest {
     @Test fun qualifiedIntervalsMatchLiveTimersAndSparseReplayAcrossSqliteReopen() {
         val context = RuntimeEnvironment.getApplication()
         val base = 1_793_000_000_000L
-        fun run(timers: Boolean): EnergySnapshot {
-            val name = "held_energy_$timers.db"
+        fun run(timers: Boolean, stream: Int = 1): EnergySnapshot {
+            val name = "held_energy_${timers}_$stream.db"
             var store = TripStore(TripDatabaseHelper(context, name))
             var engine = EnergySessionCoordinator(store)
             var telegram = TelegramEventEngine()
@@ -73,13 +73,14 @@ class EnergySessionCoordinatorReplayTest {
             val mainName = "$name-main"
             val mainHelper = com.bydcollector.collector.data.local.TelemetryDatabaseHelper(context, mainName)
             val main = com.bydcollector.collector.data.local.TelemetryStore(context, mainHelper,
-                operationalEventJournal = com.bydcollector.collector.diagnostics.OperationalEventJournal(context))
-            main.openSession()
+                operationalEventJournal = com.bydcollector.collector.diagnostics.OperationalEventJournal(context),
+                businessSourceStream = stream)
+            if (stream == 1) main.openSession()
             fun feed(ms: Long, vararg values: Pair<String, String>): EnergySnapshot {
                 if (values.isEmpty()) {
                     // Recorded metadata is input below Binder; the real journal supplies the delta.
                     main.enqueueEvaluation(BusinessInputTimerSource("timer:$ms", "boot", "app", ms,
-                        base + ms, ms, BusinessInputSourceProof("boot", "helper", 1, 1, ms)))
+                        base + ms, ms, BusinessInputSourceProof("boot", "helper", stream, 1, ms)))
                 } else {
                 val events = values.map { (key, value) ->
                     val entry = com.bydcollector.collector.data.direct.DirectFidRegistry.entries.first { it.key == key }
@@ -87,7 +88,7 @@ class EnergySessionCoordinatorReplayTest {
                     com.bydcollector.collector.direct.TelemetryCallbackBatch.Event(++sequence, entry.dev, entry.fid,
                         if (entry.tx == 7) 2 else 1, raw, null, base + ms, ms, null, "callback")
                 }
-                val batch = com.bydcollector.collector.direct.TelemetryCallbackBatch("boot", "helper", 1, 1,
+                val batch = com.bydcollector.collector.direct.TelemetryCallbackBatch("boot", "helper", stream, 1,
                     sequence, 1, events, emptyList())
                 assertTrue(main.importCallbackBatch(batch,
                     com.bydcollector.collector.direct.TelemetryCallbackBatch.digest(batch.encode()),
@@ -128,6 +129,8 @@ class EnergySessionCoordinatorReplayTest {
                     assertTrue(report.omitCurrent)
                     assertEquals("0", report.variables["total_distance_km"])
                     assertEquals("0.33", report.variables["total_discharged_kwh"])
+                    assertEquals("0.31", report.variables["total_driving_kwh"])
+                    assertEquals("0.02", report.variables["total_compressor_kwh"])
                     assertEquals("0.17", report.variables["total_regenerated_kwh"])
                     assertEquals("0.17", report.variables["total_net_kwh"])
                     assertEquals("-", report.variables["total_net_kwh_per_100km"])
@@ -150,11 +153,13 @@ class EnergySessionCoordinatorReplayTest {
                     confirm(engine, repeated)
                     val boundary = assertNotNull(engine.currentSnapshot()?.atBoundary("boot", 31_000L))
                     assertEquals(1.0 / 6.0, assertNotNull(boundary.dischargedKwh), 1e-10)
+                    assertEquals(0.005, assertNotNull(boundary.compressorKwh), 1e-10)
                 }
                 return assertNotNull(finalResult.snapshot)
             }
             try {
                 feed(0, "bodywork_power_level" to "0", "charging_1009_876609586_5" to "1",
+                    "power_compressor_consume_power" to "600",
                     "charging_charge_battery_volt" to "400", "charging_charge_current" to "50",
                     "gearbox_1011_555745336_5" to "1", "statistic_1014_1246765072_5" to "1000",
                     "statistic_1014_1145045040_5" to "75")
@@ -167,9 +172,12 @@ class EnergySessionCoordinatorReplayTest {
         }
         val live = run(true)
         val replay = run(false)
+        assertEquals(replay.compressorKwh, run(false, stream = 4).compressorKwh)
         assertEquals(1.0 / 3.0, assertNotNull(replay.dischargedKwh), 1e-10)
         assertEquals(1.0 / 6.0, assertNotNull(replay.regeneratedKwh), 1e-10)
         assertEquals(assertNotNull(live.netKwh), assertNotNull(replay.netKwh), 1e-10)
+        assertEquals(0.02, assertNotNull(replay.compressorKwh), 1e-10)
+        assertEquals(0.02, assertNotNull(live.compressorKwh), 1e-10)
         assertEquals(120_000L, replay.energyCoveredMs)
         assertEquals(0L, replay.energyUncoveredMs)
         assertFalse(replay.energyPartial)
@@ -303,6 +311,32 @@ class EnergySessionCoordinatorReplayTest {
                 }
             }
         } finally { context.deleteDatabase(name) }
+    }
+
+    @Test fun compressorLossDoesNotInvalidateBatteryOrBorrowTheNextReading() {
+        val engine = EnergySessionCoordinator(BufferedEnergyStorage(null))
+        var plugged = false
+        fun feed(ms: Long, kw: Double?, since: Long? = 0, charging: Boolean = false): EnergySnapshot {
+            val result = engine.process(EnergyReceipt("sample:$ms", java.time.Instant.ofEpochMilli(ms).toString(),
+                EnergyInput("boot", ms, 400.0, 10.0, ms > 0, !charging, charging,
+                    EnergyIntervalContinuity(0, previousPlugConfirmed = plugged, compressorValidSinceMs = since), kw)))
+            plugged = charging
+            confirm(engine, result)
+            return assertNotNull(result.snapshot)
+        }
+        feed(0, null)
+        feed(1, 0.0)
+        assertEquals(0.0, feed(1_001, 2.5, charging = true).compressorKwh)
+        assertEquals(0.0, feed(10_001, 0.6).compressorKwh)
+        assertEquals(0.1, assertNotNull(feed(610_001, null).compressorKwh), 1e-10)
+        val restored = feed(710_001, 1.2, null)
+        assertNull(restored.compressorKwh)
+        val next = feed(770_001, 0.0, 710_001)
+        assertNull(next.compressorKwh)
+        assertEquals(0.12, assertNotNull(next.compressor).kwh, 1e-10)
+        assertEquals(761_000L, next.energyCoveredMs)
+        assertEquals(9_000L, next.energyExcludedMs)
+        assertFalse(next.energyPartial)
     }
 
     @Test

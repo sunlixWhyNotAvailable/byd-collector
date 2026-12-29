@@ -20,6 +20,11 @@ import com.bydcollector.collector.data.trips.TripDatabaseHelper
 import com.bydcollector.collector.data.trips.TripSession
 import com.bydcollector.collector.data.trips.TripStore
 import com.bydcollector.collector.telegram.TelegramEventType
+import com.bydcollector.collector.telegram.TelegramCommand
+import com.bydcollector.collector.telegram.TelegramCommandConfig
+import com.bydcollector.collector.telegram.TelegramCommandReports
+import com.bydcollector.collector.telegram.TelegramCommands
+import com.bydcollector.collector.telegram.TelegramTemplateCatalog
 import com.bydcollector.collector.telegram.TelegramNavigatorMask
 import com.bydcollector.collector.telegram.TelegramPayloadLimitState
 import com.bydcollector.collector.telegram.TelegramTemplateLanguage
@@ -43,6 +48,45 @@ import kotlin.test.assertTrue
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
 class TelegramMidTripUpgradeReproductionTest {
+    @Test fun bothTripReportsUpgradeOnlyExactDefaultsAndOmitOnlyTheUnmeasuredPair() {
+        val settings = CollectorSettings(RuntimeEnvironment.getApplication())
+        val event = TelegramEventType.TRIP_SUMMARY
+        val command = TelegramCommand.TRIP
+        for (language in TelegramTemplateLanguage.entries) {
+            val uk = language == TelegramTemplateLanguage.UK
+            val stock = TelegramTemplateCatalog.defaultTemplate(event, language)
+            val old = stock.lines().filterNot { it.startsWith("    ") }.joinToString("\n")
+            val oldCommand = "🚗 {trip_status}\n" + old.substringAfter('\n')
+            settings.setTelegramTemplate(event.key, old)
+            settings.setUiLanguageCode(if (uk) "en" else "uk")
+            assertEquals(TelegramTemplateCatalog.defaultTemplate(event, if (uk) TelegramTemplateLanguage.EN
+                else TelegramTemplateLanguage.UK), settings.telegramTemplate(event.key))
+            settings.setUiLanguageCode(if (uk) "uk" else "en")
+            assertEquals(stock, settings.telegramTemplate(event.key))
+            settings.setTelegramTemplate(event.key, "$old ")
+            assertEquals("$old ", settings.telegramTemplate(event.key))
+            settings.clearTelegramTemplate(event.key)
+            assertNull(settings.telegramTemplate(event.key))
+            val renamed = TelegramCommandConfig(true, "my_trip", oldCommand)
+            val commands = TelegramCommands.decode(TelegramCommands.encode(TelegramCommands.defaults() + (command to renamed)))
+            assertEquals(renamed.copy(template = null), commands.getValue(command))
+            assertEquals("$oldCommand ", TelegramCommands.templateOverride(command, "$oldCommand "))
+
+            val values = TelegramTemplateCatalog.spec(event).allowedVariables.associateWith { "1" } +
+                mapOf("trip_compressor_kwh" to "0", "total_compressor_kwh" to "n/a")
+            val summary = TelegramDetectedEvent(event, "trip:summary", values)
+            val automatic = assertNotNull(renderTelegramPayload(summary, null, language).text)
+            val trip = JSONObject().put("variables", JSONObject(values)).put("completed", true)
+            val reply = TelegramCommandReports.render(command, oldCommand, language, commands, emptyList(),
+                trip, emptyMap(), emptyMap(), null, 0)
+            assertEquals(automatic.substringAfter('\n'), reply.substringAfter('\n'))
+            assertTrue(automatic.contains(if (uk) "    у т.ч. рух: 1 кВт·год\n    у т.ч. компресор: 0 кВт·год"
+                else "    incl. driving: 1 kWh\n    incl. compressor: 0 kWh"), automatic)
+            assertTrue(automatic.substringAfter("📈").contains(if (uk) "⚡ Витрачено: 1 кВт·год\n♻️" else "⚡ Used: 1 kWh\n♻️"))
+            assertEquals("1|n/a", renderTelegramPayload(summary, "{trip_driving_kwh}|{total_compressor_kwh}", language).text)
+        }
+    }
+
     @Test
     fun elapsedTimeWithoutSourceFailureDoesNotCreateTelemetryOutage() {
         val config = TelegramEventConfig(

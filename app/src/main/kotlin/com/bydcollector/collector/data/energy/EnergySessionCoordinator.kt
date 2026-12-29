@@ -201,7 +201,25 @@ class EnergySessionCoordinator(
         }
         val reason = forcedReason ?: integration.reason.name.lowercase()
         val hasMeasuredInterval = totals.coveredMs > 0L
+        val previousCompressor = state.currentSnapshot?.takeIf { state.active && it.powerSessionId == sessionId }?.compressor
+        val compressor = if (sessionId == null) null else {
+            val kw = evaluationInput.compressorKw
+            val duration = totals.coveredMs - state.totals.coveredMs
+            when {
+                previousCompressor == null && kw == null -> null
+                previousCompressor == null -> CompressorEnergy(0.0, if (hasMeasuredInterval) 1 else 0, kw)
+                duration > 0 -> {
+                    val since = evaluationInput.continuity?.compressorValidSinceMs
+                    val proven = since != null && since <= evaluation.elapsedMs - duration && integration.heldInterval
+                    previousCompressor.advance(duration, proven, kw)
+                }
+                receipt.input.elapsedMs < evaluation.elapsedMs && previousCompressor.powerKw != kw ->
+                    previousCompressor.copy(gaps = previousCompressor.gaps + 1, powerKw = kw)
+                else -> previousCompressor.copy(powerKw = kw)
+            }
+        }
         val snapshot = EnergySnapshot(
+            compressor = compressor,
             calculationRevision = calculationRevision,
             snapshotId = "energy:${receipt.sourceIdentity}",
             sourceIdentity = receipt.sourceIdentity,
@@ -229,7 +247,7 @@ class EnergySessionCoordinator(
             }?.let { EnergyCoveredInterval(it.elapsedMs, it.powerKw,
                 if (integration.heldInterval) it.powerKw else
                     requireNotNull(evaluationInput.voltage) * requireNotNull(evaluationInput.current) / 1_000.0,
-                state.totals, integration.heldInterval) } ?: state.currentSnapshot?.takeIf {
+                state.totals, integration.heldInterval, previousCompressor) } ?: state.currentSnapshot?.takeIf {
                 it.powerSessionId == sessionId && it.sourceBootId == evaluation.bootId &&
                     it.sourceElapsedMs == evaluation.elapsedMs && totals == state.totals && !receipt.lateRelevantSource
             }?.coveredInterval

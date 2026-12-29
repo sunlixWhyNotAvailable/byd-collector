@@ -1,6 +1,7 @@
 package com.bydcollector.collector.data.trips
 
 import android.database.sqlite.SQLiteDatabase
+import com.bydcollector.collector.data.energy.CompressorEnergy
 import com.bydcollector.collector.data.energy.EnergyCoveredInterval
 import com.bydcollector.collector.data.energy.EnergyIntegrationQuality
 import com.bydcollector.collector.data.energy.EnergySnapshot
@@ -76,8 +77,12 @@ internal object TripEnergyBoundaries {
             JSONArray().put(interval.startedElapsedMs).put(interval.startPowerKw).put(interval.endPowerKw)
                 .put(totals.dischargedKwh).put(totals.regeneratedKwh).put(totals.coveredMs)
                 .put(totals.uncoveredMs).put(totals.partial).put(interval.held)
+                .apply { interval.compressorBefore?.let { put(it.toJson()) } }
         } ?: JSONObject.NULL).put(point.calculationRevision)
-        .apply { if (point.energyExcludedMs > 0) put(point.energyExcludedMs) }.toString()
+        .apply {
+            if (point.energyExcludedMs > 0 || point.compressor != null) put(point.energyExcludedMs)
+            point.compressor?.let { put(it.toJson()) }
+        }.toString()
 
     private fun decode(session: String, boot: String, elapsed: Long, encoded: String): EnergySnapshot {
         val row = JSONArray(encoded)
@@ -93,12 +98,13 @@ internal object TripEnergyBoundaries {
             integrationQuality = EnergyIntegrationQuality.valueOf(row.getString(9)), reason = row.getString(10),
             calculationRevision = if (row.length() > 12) row.getInt(12) else 0,
             energyExcludedMs = if (row.length() > 13) row.getLong(13) else 0L,
+            compressor = row.optJSONArray(14)?.let(CompressorEnergy::fromJson),
             coveredInterval = row.optJSONArray(11)?.let {
                 EnergyCoveredInterval(it.getLong(0), it.getDouble(1), it.getDouble(2),
                     // A covered interval cannot change the excluded duration.
                     EnergyTotals(it.getDouble(3), it.getDouble(4), it.getLong(5), it.getLong(6), it.getBoolean(7),
                         if (row.length() > 13) row.getLong(13) else 0L),
-                    it.getBoolean(8))
+                    it.getBoolean(8), it.optJSONArray(9)?.let(CompressorEnergy::fromJson))
             }
         )
     }

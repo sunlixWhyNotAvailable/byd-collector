@@ -117,8 +117,8 @@ internal object TelegramCommandReports {
         val selected = when {
             custom != null -> custom
             command == TelegramCommand.CHARGING -> TelegramCommands.chargingTemplate(language, chargingActive, values)
-            command == TelegramCommand.TRIP && trip != null -> "🚗 {trip_status}\n" + TelegramBuiltInTemplates.tripSummaryTemplate(
-                language, !trip.optBoolean("omit_current"), values
+            command == TelegramCommand.TRIP -> "🚗 {trip_status}\n" + TelegramBuiltInTemplates.tripSummaryTemplate(
+                language, trip?.optBoolean("omit_current") != true, values
             ).substringAfter('\n')
             else -> default
         }

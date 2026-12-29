@@ -140,14 +140,18 @@ object TelegramCommands {
         // Previous variables remain valid in exact custom templates.
         val variables = TelegramTemplateParser.parse(text).tokens
             .filterIsInstance<TelegramTemplateToken.Variable>().map { it.name }
-        val allowed = if (command == TelegramCommand.CHARGING)
-            variables.toSet() + previous.allowedVariables + legacyChargingVariables
-        else previous.allowedVariables + variables
+        val allowed = when (command) {
+            TelegramCommand.CHARGING -> variables.toSet() + previous.allowedVariables + legacyChargingVariables
+            TelegramCommand.TRIP -> variables.toSet() + previous.allowedVariables
+            else -> previous.allowedVariables + variables
+        }
         return TelegramTemplateSpec(text, allowed)
     }
 
     fun templateOverride(command: TelegramCommand, template: String?): String? = template?.takeUnless { saved ->
         (command == TelegramCommand.CHARGING && saved in legacyChargingDefaults) ||
+        (command == TelegramCommand.TRIP && (saved == tripCommandTemplate(TelegramBuiltInTemplates.PRE_SPLIT_TRIP_UK) ||
+            saved == tripCommandTemplate(TelegramBuiltInTemplates.PRE_SPLIT_TRIP_EN))) ||
         TelegramTemplateLanguage.entries.any { language ->
             val current = spec(command, language).defaultTemplate
             val previous = previousSpec(command, language).defaultTemplate
@@ -171,7 +175,7 @@ object TelegramCommands {
                 add(if (uk) "⚡ Потужність: +{battery_power_kw} кВт" else "⚡ Power: +{battery_power_kw} kW")
         }
         val timing = buildList {
-            if (active == true && values.hasChargeValue("charge_time_to_full") && values.hasChargeValue("charge_full_time")) {
+            if (active == true && values.hasReportValue("charge_time_to_full") && values.hasReportValue("charge_full_time")) {
                 add(if (uk) "⏳ Заряд до 100%: {charge_time_to_full}" else "⏳ Time to 100%: {charge_time_to_full}")
                 add(if (uk) "🏁 Повний заряд об: {charge_full_time}" else "🏁 Full charge at: {charge_full_time}")
             }

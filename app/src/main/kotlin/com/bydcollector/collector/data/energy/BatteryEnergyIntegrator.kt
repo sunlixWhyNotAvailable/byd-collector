@@ -29,7 +29,8 @@ data class EnergyTotals(
 /** Null proof means an observed callback interval whose continuity is not established. */
 data class EnergyIntervalContinuity(
     val previousValidSinceMs: Long?,
-    val previousPlugConfirmed: Boolean = false
+    val previousPlugConfirmed: Boolean = false,
+    val compressorValidSinceMs: Long? = null
 )
 
 data class EnergyInput(
@@ -40,7 +41,8 @@ data class EnergyInput(
     val powerOn: Boolean?,
     val gunDisconnected: Boolean?,
     val externalCharging: Boolean?,
-    val continuity: EnergyIntervalContinuity? = null
+    val continuity: EnergyIntervalContinuity? = null,
+    val compressorKw: Double? = null
 )
 
 enum class EnergyIntegrationQuality {

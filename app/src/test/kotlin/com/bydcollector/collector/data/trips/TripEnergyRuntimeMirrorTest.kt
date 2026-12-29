@@ -2,6 +2,7 @@ package com.bydcollector.collector.data.trips
 
 import android.app.Application
 import com.bydcollector.collector.data.energy.EnergyInput
+import com.bydcollector.collector.data.energy.EnergyIntervalContinuity
 import com.bydcollector.collector.data.energy.EnergyReceipt
 import com.bydcollector.collector.data.energy.EnergySessionCoordinator
 import com.bydcollector.collector.data.energy.EnergySessionSeed
@@ -139,7 +140,8 @@ class TripEnergyRuntimeMirrorTest {
         var finalB: EnergySnapshot? = null
         fun receipt(id: Long, on: Boolean) = EnergyReceipt(EnergyReceipt.businessIdentity("multi", id),
             java.time.Instant.ofEpochMilli(1_793_000_000_000L + id * 1_000).toString(),
-            EnergyInput("boot", id * 1_000, 400.0, 100.0, on, true, false),
+            EnergyInput("boot", id * 1_000, 400.0, 100.0, on, true, false,
+                EnergyIntervalContinuity(0, compressorValidSinceMs = 0), 0.6),
             businessGeneration = "multi", businessInputId = id)
         try {
             TripStore(TripDatabaseHelper(context, name)).use { store ->
@@ -184,6 +186,8 @@ class TripEnergyRuntimeMirrorTest {
                 val aId = requireNotNull(a.powerSessionId)
                 val bId = requireNotNull(b.powerSessionId)
                 val retained = assertNotNull(store.energyAtBoundary(aId, "boot", 2_500L, 3_000L))
+                assertEquals(0.6 * 1.5 / 3600, assertNotNull(retained.compressor).kwh, 1e-9)
+                assertEquals(0.6 / 3600, assertNotNull(store.session(bId)?.compressorKwh), 1e-9)
                 assertEquals(60.0 / 3600, assertNotNull(retained.dischargedKwh), 1e-9)
                 assertNull(store.energyAtBoundary(bId, "boot", 2_500L, 3_000L))
                 val candidateName = "energy-copy.db"

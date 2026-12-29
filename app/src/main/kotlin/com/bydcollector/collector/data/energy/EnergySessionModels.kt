@@ -1,5 +1,7 @@
 package com.bydcollector.collector.data.energy
 
+import org.json.JSONArray
+
 data class EnergySessionSeed(
     val powerSessionId: String,
     val startedAt: String
@@ -83,13 +85,34 @@ enum class EnergyRecoveryState {
     WAITING_FOR_ON
 }
 
+/** Equal gap counts at two boundaries allow a complete leg after an earlier loss. */
+data class CompressorEnergy(val kwh: Double, val gaps: Long, val powerKw: Double?) {
+    init {
+        require(kwh.isFinite() && kwh >= 0 && gaps >= 0)
+        require(powerKw == null || powerKw.isFinite() && powerKw >= 0)
+    }
+
+    fun advance(durationMs: Long, proven: Boolean, nextKw: Double?): CompressorEnergy {
+        if (!proven || powerKw == null) return copy(gaps = gaps + 1, powerKw = nextKw)
+        return copy(kwh = kwh + powerKw * durationMs / 3_600_000.0, powerKw = nextKw)
+    }
+
+    fun toJson(): JSONArray = JSONArray().put(kwh).put(gaps).apply { powerKw?.let { put(it) } }
+
+    companion object {
+        fun fromJson(row: JSONArray) = CompressorEnergy(row.getDouble(0), row.getLong(1),
+            if (row.isNull(2)) null else row.getDouble(2))
+    }
+}
+
 /** The actual covered integration interval, sufficient to evaluate an earlier boundary without future energy. */
 data class EnergyCoveredInterval(
     val startedElapsedMs: Long,
     val startPowerKw: Double,
     val endPowerKw: Double,
     val totalsBefore: EnergyTotals,
-    val held: Boolean = false
+    val held: Boolean = false,
+    val compressorBefore: CompressorEnergy? = null
 ) {
     init {
         require(startedElapsedMs >= 0 && startPowerKw.isFinite() && endPowerKw.isFinite())
@@ -124,8 +147,13 @@ data class EnergySnapshot(
     val acquiredElapsedMs: Long? = null,
     val coveredInterval: EnergyCoveredInterval? = null,
     val calculationRevision: Int = EnergyCalculationRevision.LEGACY,
-    val energyExcludedMs: Long = 0L
+    val energyExcludedMs: Long = 0L,
+    val compressor: CompressorEnergy? = null
 ) {
+    val compressorKwh: Double? get() = compressor?.kwh?.takeIf {
+        !energyPartial && energyCoveredMs > 0 && compressor.gaps == 0L
+    }
+
     init {
         require(calculationRevision >= 0)
         require(snapshotId.isNotBlank())
@@ -179,6 +207,13 @@ data class EnergySnapshot(
         val power = interval.startPowerKw + (interval.endPowerKw - interval.startPowerKw) * fraction
         val totals = BatteryEnergyIntegrator.integrateCoveredInterval(interval.totalsBefore,
             interval.startPowerKw, power, duration, interval.held)
+        val split = interval.compressorBefore?.let { before ->
+            when {
+                duration == 0L -> before
+                before.gaps == compressor?.gaps -> before.advance(duration, true, before.powerKw)
+                else -> null
+            }
+        }
         val identity = "boundary:" + java.util.UUID.nameUUIDFromBytes(
             "$powerSessionId:$bootId:$elapsedMs".toByteArray(Charsets.UTF_8))
         return copy(snapshotId = "energy:$identity", sourceIdentity = identity,
@@ -189,7 +224,7 @@ data class EnergySnapshot(
             netKwh = totals.netKwh.takeIf { totals.coveredMs > 0 }, energyCoveredMs = totals.coveredMs,
             energyUncoveredMs = totals.uncoveredMs, energyExcludedMs = totals.excludedMs, energyPartial = totals.partial,
             acquiredBootId = bootId, acquiredElapsedMs = elapsedMs, coveredInterval = null,
-            reason = "covered_boundary")
+            compressor = split, reason = "covered_boundary")
     }
 
     companion object {

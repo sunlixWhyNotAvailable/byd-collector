@@ -2,6 +2,9 @@ package com.bydcollector.collector.service
 
 import com.bydcollector.collector.data.local.PollReading
 import com.bydcollector.collector.data.direct.DirectFidRegistry
+import com.bydcollector.collector.data.energy.CompressorEnergy
+import com.bydcollector.collector.data.energy.EnergyIntegrationQuality
+import com.bydcollector.collector.data.energy.EnergySnapshot
 import com.bydcollector.collector.direct.CallbackValueSource
 import com.bydcollector.collector.data.normalized.VehicleStateNormalizer
 import com.bydcollector.collector.data.normalized.AuxVoltageSource
@@ -19,6 +22,41 @@ import kotlin.test.*
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
 class TelegramCallbackDeadlineTest {
+    @Test fun compressorUsesEachParkBoundaryAndOnlyRejectsBlocksCrossingTheLoss() {
+        for (loss in listOf(0L, 1L)) {
+            fun point(ms: Long, used: Double, compressor: Double) = EnergySnapshot(
+                "s$ms", "sample:$ms", "on:1", Instant.ofEpochMilli(base).toString(),
+                Instant.ofEpochMilli(base + ms).toString(), "boot", ms, true, used, 0.0, used, ms, 0, false,
+                EnergyIntegrationQuality.COVERED, "integrated", compressor = CompressorEnergy(compressor,
+                    if (ms < 61_000) 0 else loss, 0.6))
+            var engine = TelegramEventEngine()
+            input(engine, 0, GEAR to "1", ODOMETER to "1000", SOC to "75", startedPowerSessionId = "on:1")
+            input(engine, 1000, GEAR to "4", energySnapshot = point(1000, 0.0, 0.0))
+            input(engine, 61_000, GEAR to "1", ODOMETER to "1010", energySnapshot = point(61_000, 0.3, 0.01))
+            val first = tick(engine, 91_000).events.single()
+            assertTrue(first.omitCurrent)
+            assertEquals(if (loss == 0L) "0.01" else "n/a", first.variables["total_compressor_kwh"])
+            input(engine, 121_000, GEAR to "4", energySnapshot = point(121_000, 0.31, 0.02))
+            engine = TelegramEventEngine(TelegramEventState.fromJson(engine.state.toJson()))
+            val end = point(241_000, 0.314, 0.036)
+            val active = assertNotNull(engine.commandTripReport(end, TelegramTemplateLanguage.EN))
+            assertEquals("-0.01", active.getJSONObject("variables").getString("trip_driving_kwh"))
+            input(engine, 241_000, GEAR to "1", ODOMETER to "1020", energySnapshot = end)
+            val second = tick(engine, 271_000).events.single()
+            assertFalse(second.omitCurrent)
+            assertEquals("0.02", second.variables["trip_compressor_kwh"])
+            assertEquals("-0.01", second.variables["trip_driving_kwh"])
+            assertEquals("0.31", second.variables["total_discharged_kwh"])
+            assertEquals(if (loss == 0L) "0.04" else "n/a", second.variables["total_compressor_kwh"])
+            val off = point(361_000, 0.4, 0.056).copy(active = false)
+            val final = engine.onPowerOffConfirmed(config, TelegramPowerOffSnapshot(102.0, 75.0, energySnapshot = off),
+                nowMs = base + 361_000).events.single()
+            assertEquals(if (loss == 0L) "0.06" else "n/a", final.variables["total_compressor_kwh"])
+            val cached = assertNotNull(engine.commandTripReport(null, TelegramTemplateLanguage.EN))
+            assertEquals(second.variables["total_compressor_kwh"], cached.getJSONObject("variables").getString("total_compressor_kwh"))
+        }
+    }
+
     @Test fun commandTripProjectionLeavesTheDetectorUntouchedAndRetainsTheLatestCompletedLeg() {
         var engine = TelegramEventEngine()
         input(engine, 0, GEAR to "1", ODOMETER to "1000", SOC to "75", startedPowerSessionId = "on:command")
