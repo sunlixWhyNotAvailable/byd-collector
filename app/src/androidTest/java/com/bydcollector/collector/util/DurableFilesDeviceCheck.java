@@ -40,6 +40,17 @@ public class DurableFilesDeviceCheck {
     lane.closeAfterDrain();
     lane=new HelperTelegramLane(ledger);
     require(lane.telegramQuery(key).getState()==TelegramHelperState.AMBIGUOUS,"ledger reopens");
+    File journal = new File(ledger, key.getOwnerId() + ".json");
+    Files.write(journal.toPath(), "{broken-ledger".getBytes("UTF-8"));
+    require(lane.telegramQuery(key).getAmbiguity() == TelegramHelperAmbiguity.LEDGER_CORRUPT, "detect corrupt ledger");
+    require(lane.telegramRecover(key).getAmbiguity() == TelegramHelperAmbiguity.LEDGER_RECOVERED, "recover corrupt ledger");
+    lane.closeAfterDrain();
+    lane = new HelperTelegramLane(ledger);
+    require(lane.telegramQuery(key).getAmbiguity() == TelegramHelperAmbiguity.LEDGER_RECOVERED, "recovered ledger reopens");
+    File evidence = new File(ledger, "recovery-" + key.getAttemptId());
+    File[] originals = evidence.listFiles((dir, name) -> name.startsWith(journal.getName() + "."));
+    require(originals != null && originals.length == 1 && text(originals[0]).equals("{broken-ledger"),
+        "cross-directory move retains the original ledger");
     require(lane.telegramReconcile(key).getOwnerRetired(),"retirement persisted");
     lane.closeAfterDrain(); lane=new HelperTelegramLane(ledger);
     require(lane.telegramReconcile(key).getOwnerRetired(),"retirement reopens");

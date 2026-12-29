@@ -14,12 +14,21 @@ import com.bydcollector.collector.telegram.TelegramSendResult
 import com.bydcollector.collector.telegram.reconciledTelegramResult
 import com.bydcollector.collector.telegram.TelegramRetryPolicy
 import com.bydcollector.collector.telegram.telegramFailureCode
+import com.bydcollector.collector.util.DurableFiles
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import java.io.File
+import java.io.FileInputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.StandardOpenOption.SYNC
+import java.nio.file.StandardOpenOption.WRITE
 import java.security.MessageDigest
 import java.util.UUID
 import kotlin.test.assertEquals
@@ -34,6 +43,27 @@ import kotlin.test.assertTrue
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class)
 class TelegramLaneStorageTest {
+    // Robolectric opens directories as regular files. DurableFilesDeviceCheck covers Android directory fsync.
+    @Implements(value = DurableFiles::class, isInAndroidSdk = false)
+    object HostFiles {
+        @JvmStatic @Implementation fun ensureDirectory(directory: File) {
+            Files.createDirectories(directory.toPath())
+        }
+
+        @JvmStatic @Implementation fun write(target: File, bytes: ByteArray) {
+            val pending = Files.createTempFile(target.toPath().parent, "telegram-", ".pending")
+            Files.write(pending, bytes, WRITE, SYNC)
+            move(pending.toFile(), target)
+        }
+
+        @JvmStatic @Implementation fun move(source: File, target: File) {
+            Files.move(source.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+        }
+
+        @JvmStatic @Implementation fun openRead(target: File) = FileInputStream(target)
+    }
+
+    @Config(shadows = [HostFiles::class])
     @Test fun sameSequenceConflictReconcilesPersistedAttemptAcrossReopenWithoutSending() {
         val context = RuntimeEnvironment.getApplication()
         val name = "tg_conflict_" + System.nanoTime() + ".db"
@@ -132,6 +162,8 @@ class TelegramLaneStorageTest {
             context.deleteDatabase(name)
         }
     }
+
+    @Config(shadows = [HostFiles::class])
     @Test fun damagedTimingRetainsIndependentStateOutboxAndOriginalEvidenceAcrossReopen() {
         val context = RuntimeEnvironment.getApplication()
         val name = "tg_state_recovery_${System.nanoTime()}.db"
@@ -162,6 +194,7 @@ class TelegramLaneStorageTest {
         } finally { context.deleteDatabase(name) }
     }
 
+    @Config(shadows = [HostFiles::class])
     @Test fun missingAndCorruptLedgerRecoverWithoutSendingAndAllowTheNextAttempt() {
         val directory = File(RuntimeEnvironment.getApplication().cacheDir, "tg_recovery_${System.nanoTime()}")
         val request = TelegramSendMessage("invalid!token", "chat", "body")
@@ -258,6 +291,7 @@ class TelegramLaneStorageTest {
         } finally { parcel.recycle() }
     }
 
+    @Config(shadows = [HostFiles::class])
     @Test
     fun reopen() {
         val context = RuntimeEnvironment.getApplication()
