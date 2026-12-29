@@ -309,28 +309,22 @@ internal class TelegramDeliveryQueue(
                 is TelegramSendResult.Failure -> {
                     val failedAt = confirmedAtMs
                     val error = telegramFailureCode(result)
+                    val unconfirmed = result.kind == TelegramSendFailureKind.INVALID_RESPONSE
                     val localAt = deadlineAfter(failedAt, retryPolicy.delayForFailure(entry.failureCount + 1))
                     val serverDeadline = recordServerLimit(
                         attempt.persisted?.botScope ?: botScope(attempt.request.botToken), result, failedAt, localAt
                     )
-                    val next = if (result.kind.retryable) {
-                        maxOf(localAt, serverDeadline).also {
-                            store.settleTelegramDeliveryFailure(
-                                checkNotNull(attempt.persisted).attemptId, error, attempt.startedAtMs, it
-                            )
-                        }
-                    } else {
-                        store.settleTelegramDeliveryFailure(
-                            checkNotNull(attempt.persisted).attemptId, error, attempt.startedAtMs, null
-                        )
-                        null
-                    }
+                    val next = if (result.kind.retryable) maxOf(localAt, serverDeadline) else null
+                    store.settleTelegramDeliveryFailure(
+                        checkNotNull(attempt.persisted).attemptId, error, attempt.startedAtMs, next,
+                        unconfirmed = unconfirmed
+                    )
                     store.ensureDeliveryDurable()
                     attempt.persisted = attempt.persisted?.copy(localSettled = true)
                     onDurablySettled()
                     runCatching {
                         record(
-                            "failed",
+                            if (unconfirmed) "unconfirmed" else "failed",
                             entry,
                             "trigger=${attempt.trigger} ${telegramFailureDetail(result)} " +
                                 "created_at_ms=${entry.createdAtMs} occurred_at_ms=${entry.occurredAtMs ?: "unknown"} " +
@@ -540,8 +534,8 @@ internal fun telegramFailureCode(result: TelegramSendResult.Failure): String = l
 
 internal fun telegramFailureDetail(result: TelegramSendResult.Failure): String {
     val deliveryState = when (result.kind) {
+        TelegramSendFailureKind.INVALID_RESPONSE -> "unconfirmed"
         TelegramSendFailureKind.NETWORK_ERROR,
-        TelegramSendFailureKind.INVALID_RESPONSE,
         TelegramSendFailureKind.SERVER_ERROR -> "ambiguous"
         TelegramSendFailureKind.CONFIGURATION,
         TelegramSendFailureKind.INVALID_MESSAGE -> "not_sent"

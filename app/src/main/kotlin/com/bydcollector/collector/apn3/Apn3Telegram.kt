@@ -68,7 +68,8 @@ internal class Apn3Telegram private constructor(private val lease: Apn3Lease) : 
         call?.cancel()
     }
 
-    fun post(url: URL, bytes: ByteArray, connect: Int, read: Int, limit: Int): Pair<Int, BoundedUtf8Text> {
+    fun post(url: URL, bytes: ByteArray, connect: Int, read: Int, limit: Int,
+        onWritten: (() -> Unit)? = null, onStatus: ((Int) -> Unit)? = null): Pair<Int, BoundedUtf8Text> {
         try {
             val transport = OkHttpClient.Builder()
                 .dns(this).proxy(Proxy.NO_PROXY)
@@ -82,7 +83,13 @@ internal class Apn3Telegram private constructor(private val lease: Apn3Lease) : 
                 override fun contentType() = "application/x-www-form-urlencoded; charset=UTF-8".toMediaType()
                 override fun contentLength() = bytes.size.toLong()
                 override fun isOneShot() = true
-                override fun writeTo(sink: BufferedSink) { sink.write(bytes) }
+                override fun writeTo(sink: BufferedSink) {
+                    sink.write(bytes)
+                    if (onWritten != null) {
+                        sink.flush()
+                        onWritten()
+                    }
+                }
             }
             val request = Request.Builder().url(url).post(body).header("Connection", "close")
                 .header("Accept", "application/json").header("User-Agent", "BYDCollector").build()
@@ -90,6 +97,7 @@ internal class Apn3Telegram private constructor(private val lease: Apn3Lease) : 
             call = active
             if (cancelled) throw IOException("Telegram receive cancelled before connect")
             return active.execute().use { response ->
+                onStatus?.invoke(response.code)
                 response.code to (readBoundedUtf8(response.body?.byteStream(), limit)
                     ?: BoundedUtf8Text("", truncated = false))
             }

@@ -208,6 +208,15 @@ class TelegramStore(
         }
         return buildList {
             addAll(DurableSqlite.diagnosticLines(db, "telegram"))
+            db.rawQuery("SELECT dedupe_key, event_type, attempted_at_ms, diagnostic FROM telegram_unconfirmed_delivery " +
+                "ORDER BY attempted_at_ms DESC, dedupe_key LIMIT 21", null).use { cursor ->
+                add("telegram_unconfirmed_rows_truncated=${cursor.count > 20}")
+                while (cursor.moveToNext() && cursor.position < 20) {
+                    add("telegram_delivery_unconfirmed=" + JSONObject()
+                        .put("dedupe_ref", diagnosticSha256(cursor.getString(0))).put("event", cursor.getString(1))
+                        .put("attempted_at_ms", cursor.getLong(2)).put("error", safeError(cursor.getString(3))))
+                }
+            }
             listOf("telegram_page_receipts", "telegram_completion_receipts").forEach { table ->
                 db.rawQuery("SELECT COUNT(*) FROM $table", null).use { check(it.moveToFirst()); add("${table}_count=${it.getLong(0)}") }
             }
@@ -434,7 +443,7 @@ class TelegramStore(
             val queued = db.rawQuery("SELECT COUNT(*) FROM telegram_outbox", null)
                 .use { check(it.moveToFirst()); it.getLong(0) }
             val additional = messages.distinctBy { it.dedupeKey }.count {
-                telegramMessageByDedupeKey(it.dedupeKey) == null && telegramDeliveryReceipt(db, it.dedupeKey) == null
+                telegramMessageByDedupeKey(it.dedupeKey) == null && !deliveryFinished(db, it.dedupeKey)
             }
             if (queued + additional > TelegramDatabaseHelper.MAX_PENDING)
                 throw TelegramRecoveryCapacityException(queued, additional)
@@ -502,11 +511,11 @@ class TelegramStore(
             }
             return TelegramEnqueueResult(inserted = false, expiredCount = 0, overflowCount = 0)
         }
-        if (telegramMessageExists(db, message.dedupeKey)) {
+        if (telegramMessageExists(db, message.dedupeKey) || isUnconfirmed(db, message.dedupeKey)) {
             return TelegramEnqueueResult(inserted = false, expiredCount = 0, overflowCount = 0)
         }
         val waitsForSummaryKey = message.waitsForSummaryKey?.takeUnless {
-            telegramDeliveryReceipt(db, it) != null ||
+            deliveryFinished(db, it) ||
                 (message.dedupeKey.endsWith(":final_summary") && !telegramMessageExists(db, it))
         }
         val inserted = db.insertWithOnConflict(
@@ -573,7 +582,7 @@ class TelegramStore(
             buildList { while (cursor.moveToNext()) add(cursor.getLong(0) to cursor.getString(1)) }
         }
         for ((id, parent) in missing) {
-            if (telegramDeliveryReceipt(db, parent) != null) {
+            if (deliveryFinished(db, parent)) {
                 released += db.update("telegram_outbox", ContentValues().apply { putNull("waits_for_summary_key") },
                     "id = ?", arrayOf(id.toString()))
             } else if (id !in protectedIds) {
@@ -884,9 +893,10 @@ class TelegramStore(
                 }
             } ?: run { db.setTransactionSuccessful(); return null }
             val dedupe = row.getString("dedupe")
-            if (telegramDeliveryReceipt(db, dedupe) != null) {
+            if (deliveryFinished(db, dedupe)) {
                 db.update("telegram_conflicting_delivery", ContentValues().apply {
-                    put("recovered_at_ms", clockMs()); put("resolution", "confirmed_receipt")
+                    put("recovered_at_ms", clockMs())
+                    put("resolution", if (isUnconfirmed(db, dedupe)) "unconfirmed" else "confirmed_receipt")
                 }, "dedupe_key=?", arrayOf(dedupe))
                 db.setTransactionSuccessful()
                 return null
@@ -973,6 +983,13 @@ class TelegramStore(
     private fun requireDigest(value: String, label: String) {
         require(value.matches(Regex("[0-9a-f]{64}"))) { "Telegram $label must be lowercase SHA-256 hex" }
     }
+
+    private fun isUnconfirmed(db: SQLiteDatabase, key: String): Boolean =
+        db.rawQuery("SELECT 1 FROM telegram_unconfirmed_delivery WHERE dedupe_key=?", arrayOf(key))
+            .use { it.moveToFirst() }
+
+    private fun deliveryFinished(db: SQLiteDatabase, key: String): Boolean =
+        telegramDeliveryReceipt(db, key) != null || isUnconfirmed(db, key)
 
     fun telegramDeliveryReceipt(dedupeKey: String): TelegramDeliveryReceipt? =
         telegramDeliveryReceipt(helper.readableDatabase, dedupeKey)
@@ -1142,7 +1159,8 @@ class TelegramStore(
         attemptId: String,
         error: String,
         attemptedAtMs: Long,
-        nextAttemptAtMs: Long?
+        nextAttemptAtMs: Long?,
+        unconfirmed: Boolean
     ): Boolean {
         require(error.isNotBlank()) { "Telegram failure detail must not be blank" }
         require(attemptedAtMs >= 0L && (nextAttemptAtMs == null || nextAttemptAtMs >= 0L)) {
@@ -1163,22 +1181,37 @@ class TelegramStore(
                     "FROM telegram_outbox WHERE id = ? AND dedupe_key = ? LIMIT 1",
                 arrayOf(attempt.outboxId.toString(), attempt.dedupeKey)
             ) ?: error("Telegram outbox row disappeared before local failure settlement")
-            check(current.failureCount < Int.MAX_VALUE) { "Telegram failure count exhausted" }
-            check(db.update(
-                "telegram_outbox",
-                ContentValues().apply {
+            val diagnostic = error.truncateForStorage(MAX_ERROR_TEXT_LENGTH)
+            val identity = arrayOf(attempt.outboxId.toString(), attempt.dedupeKey)
+            val changed = if (unconfirmed) {
+                // Keep the dedupe key without creating a success receipt or a row that credentials can unblock.
+                check(nextAttemptAtMs == null)
+                db.insertOrThrow("telegram_unconfirmed_delivery", null, ContentValues().apply {
+                    put("dedupe_key", attempt.dedupeKey)
+                    put("event_type", attempt.eventType)
+                    put("attempted_at_ms", attemptedAtMs)
+                    put("diagnostic", diagnostic)
+                })
+                if (attempt.dedupeKey.startsWith("command:")) {
+                    db.execSQL("UPDATE telegram_command_inbox SET state='unconfirmed', last_error=?, template=NULL, payload=NULL " +
+                        "WHERE 'command:' || scope || ':' || update_id=?", arrayOf(diagnostic, attempt.dedupeKey))
+                }
+                db.execSQL(TelegramDatabaseSql.RELEASE_SUMMARY_DEPENDENTS, arrayOf(attempt.dedupeKey))
+                db.delete("telegram_outbox", "id = ? AND dedupe_key = ?", identity)
+            } else {
+                check(current.failureCount < Int.MAX_VALUE) { "Telegram failure count exhausted" }
+                db.update("telegram_outbox", ContentValues().apply {
                     put("failure_count", current.failureCount + 1)
                     put("last_attempt_at_ms", attemptedAtMs)
-                    put("last_error", error.truncateForStorage(MAX_ERROR_TEXT_LENGTH))
+                    put("last_error", diagnostic)
                     if (nextAttemptAtMs == null) put("blocked", 1)
                     else {
                         put("next_attempt_at_ms", nextAttemptAtMs)
                         put("blocked", 0)
                     }
-                },
-                "id = ? AND dedupe_key = ?",
-                arrayOf(attempt.outboxId.toString(), attempt.dedupeKey)
-            ) == 1) { "Telegram outbox row changed before local failure settlement" }
+                }, "id = ? AND dedupe_key = ?", identity)
+            }
+            check(changed == 1) { "Telegram outbox row changed before local failure settlement" }
             check(db.update(
                 "telegram_delivery_attempt",
                 ContentValues().apply { put("local_settled", 1) },
@@ -1201,6 +1234,10 @@ class TelegramStore(
     }
 
     private fun pruneDeliveryReceipts(db: SQLiteDatabase, nowMs: Long) {
+        db.execSQL("DELETE FROM telegram_unconfirmed_delivery WHERE attempted_at_ms < ? " +
+            "AND NOT EXISTS (SELECT 1 FROM telegram_delivery_attempt a " +
+            "WHERE a.dedupe_key = telegram_unconfirmed_delivery.dedupe_key)",
+            arrayOf(nowMs - TelegramDatabaseHelper.RETENTION_MS))
         db.execSQL(
             TelegramDatabaseSql.PRUNE_DELIVERY_RECEIPTS,
             arrayOf(nowMs - TelegramDatabaseHelper.RETENTION_MS)

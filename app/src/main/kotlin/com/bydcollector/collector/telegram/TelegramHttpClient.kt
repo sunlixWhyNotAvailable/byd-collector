@@ -24,7 +24,8 @@ enum class TelegramSendFailureKind(val retryable: Boolean) {
     RATE_LIMITED(true),
     SERVER_ERROR(true),
     API_ERROR(false),
-    INVALID_RESPONSE(true),
+    // The request was written, but no usable confirmation arrived.
+    INVALID_RESPONSE(false),
     NETWORK_ERROR(true)
 }
 
@@ -64,7 +65,9 @@ class TelegramHttpClient(
         url.openConnection() as HttpURLConnection
     }
 ) {
-    fun sendMessage(request: TelegramSendMessage): TelegramSendResult {
+    fun sendMessage(request: TelegramSendMessage): TelegramSendResult = sendMessage(request) {}
+
+    internal fun sendMessage(request: TelegramSendMessage, onWritten: () -> Unit): TelegramSendResult {
         if (!BOT_TOKEN.matches(request.botToken)) return failure(TelegramSendFailureKind.CONFIGURATION)
         if (request.chatId.isBlank()) return failure(TelegramSendFailureKind.CONFIGURATION)
         val length = request.text.codePointCount(0, request.text.length)
@@ -74,16 +77,23 @@ class TelegramHttpClient(
 
         val body = "chat_id=${encode(request.chatId)}&text=${encode(request.text)}"
             .toByteArray(StandardCharsets.UTF_8)
-        return request(request, body)
+        return request(request, body, onWritten)
     }
 
-    private fun request(request: TelegramSendMessage, body: ByteArray): TelegramSendResult {
+    private fun request(request: TelegramSendMessage, body: ByteArray, onWritten: () -> Unit): TelegramSendResult {
         var connection: HttpURLConnection? = null
+        var written = false
+        var status: Int? = null
+        fun bodyWritten() {
+            written = true
+            onWritten()
+        }
         return try {
             val url = URL("https://api.telegram.org/bot${request.botToken}/sendMessage")
             val apn = com.bydcollector.collector.apn3.Apn3Telegram.open()
             val (responseStatus, response) = if (apn != null) {
-                apn.post(url, body, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS, TELEGRAM_RESPONSE_MAX_CHARS)
+                apn.post(url, body, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS, TELEGRAM_RESPONSE_MAX_CHARS,
+                    onWritten = ::bodyWritten, onStatus = { status = it })
             } else {
                 val activeConnection = connectionFactory(url)
                 connection = activeConnection
@@ -98,8 +108,14 @@ class TelegramHttpClient(
                     setRequestProperty("Accept", "application/json")
                     setRequestProperty("User-Agent", "BYDCollector")
                 }
-                activeConnection.outputStream.use { it.write(body) }
+                activeConnection.outputStream.use {
+                    it.write(body)
+                    it.flush()
+                    bodyWritten()
+                }
                 val responseStatus = activeConnection.responseCode
+                status = responseStatus.takeIf { it in 100..599 }
+                check(status != null) { "Invalid Telegram HTTP status: $responseStatus" }
                 responseStatus to responseBody(activeConnection, responseStatus)
             }
             if (response.truncated) {
@@ -114,7 +130,12 @@ class TelegramHttpClient(
         } catch (error: Exception) {
             if (error is InterruptedException) Thread.currentThread().interrupt()
             failure(
-                TelegramSendFailureKind.NETWORK_ERROR,
+                when {
+                    !written -> TelegramSendFailureKind.NETWORK_ERROR
+                    status == 429 -> TelegramSendFailureKind.RATE_LIMITED
+                    else -> TelegramSendFailureKind.INVALID_RESPONSE
+                },
+                httpStatus = status,
                 exceptionClass = error::class.java.name,
                 diagnostic = redactedDiagnostic(error, request)
             )
@@ -135,6 +156,10 @@ class TelegramHttpClient(
                 exceptionClass = error::class.java.name,
                 diagnostic = redactedDiagnostic(error, request)
             )
+        }
+        if (httpStatus in 200..299 && json.opt("ok") !is Boolean) {
+            return failure(TelegramSendFailureKind.INVALID_RESPONSE, httpStatus,
+                diagnostic = "Telegram sendMessage response missing boolean ok")
         }
         if (httpStatus in 200..299 && json.optBoolean("ok", false)) {
             // A proven send stays successful even when optional receipt metadata is absent.
@@ -200,7 +225,7 @@ class TelegramHttpClient(
         val BOT_TOKEN = Regex("[A-Za-z0-9:_-]+")
         val TRUNCATED_SUCCESS_PREFIX = Regex("^\\s*\\{\\s*\"ok\"\\s*:\\s*true(?=\\s*(?:[,}]))")
         const val CONNECT_TIMEOUT_MS = 5_000
-        const val READ_TIMEOUT_MS = 10_000
+        const val READ_TIMEOUT_MS = 30_000
     }
 }
 

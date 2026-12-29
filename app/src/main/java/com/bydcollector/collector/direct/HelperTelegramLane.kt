@@ -31,8 +31,18 @@ class HelperTelegramLane @JvmOverloads constructor(
         val state: String,
         val result: TelegramSendResult? = null,
         val confirmedAtMs: Long? = null,
-        val recoveryDiagnostic: String? = null
-    )
+        val recoveryDiagnostic: String? = null,
+        val writtenAtMs: Long? = null
+    ) {
+        // Only used after ruling out a live sender. Older STARTED entries carry no write proof.
+        fun afterWorkerExit(): StoredAttempt {
+            if (state != STARTED || writtenAtMs == null) return this
+            return copy(state = RESULT, confirmedAtMs = writtenAtMs, result = TelegramSendResult.Failure(
+                TelegramSendFailureKind.INVALID_RESPONSE, exceptionClass = "TelegramHelperInterruptedAfterWrite",
+                diagnostic = "Telegram request fully written before helper restart, response unavailable"
+            ))
+        }
+    }
 
     private data class Ledger(
         val ownerId: UUID,
@@ -120,7 +130,7 @@ class HelperTelegramLane @JvmOverloads constructor(
             catch (storage: Throwable) { error.addSuppressed(storage); throw error }
             null
         }
-        val actual = ledger?.latest
+        val actual = ledger?.latest?.afterWorkerExit()
         val result = if (actual?.state == RESULT) actual.result else null
         val outcome = if (result != null) {
             val completed = checkNotNull(actual)
@@ -280,7 +290,7 @@ class HelperTelegramLane @JvmOverloads constructor(
                 "Telegram helper ledger is absent for a noninitial sequence")
         }
         workerFailures[key.ownerId]?.takeIf { it.key == key }?.let { throw it.asRemoteFailure() }
-        val latest = ledger.latest
+        val latest = ledger.latest.afterWorkerExit()
         if (key.sequence == latest.key.sequence) {
             requireSameKey(latest.key, key)
             return when (latest.state) {
@@ -311,7 +321,11 @@ class HelperTelegramLane @JvmOverloads constructor(
         var failure: Throwable? = null
         var failureDiagnostic: String? = null
         try {
-            result = httpClient.sendMessage(request)
+            result = httpClient.sendMessage(request) {
+                synchronized(lock) {
+                    writeLedger(started.copy(latest = started.latest.copy(writtenAtMs = System.currentTimeMillis())))
+                }
+            }
         } catch (error: Throwable) {
             failure = error
             failureDiagnostic = TelegramHelperProtocol.exceptionDiagnostic(error, "telegram_http_send", request)
@@ -419,7 +433,8 @@ class HelperTelegramLane @JvmOverloads constructor(
                 require(it.length <= TelegramHelperProtocol.MAX_DIAGNOSTIC_CHARS &&
                     it.toByteArray(StandardCharsets.UTF_8).size <= TelegramHelperProtocol.MAX_DIAGNOSTIC_BYTES)
             }
-            return Ledger(ownerId, acknowledged, StoredAttempt(key, state, result, confirmedAtMs, recoveryDiagnostic))
+            val writtenAtMs = nullableLong(latest, "written_at_ms")?.also { require(it >= 0L) }
+            return Ledger(ownerId, acknowledged, StoredAttempt(key, state, result, confirmedAtMs, recoveryDiagnostic, writtenAtMs))
         } catch (error: Exception) {
             if (error !is IOException || error is java.nio.charset.CharacterCodingException)
                 throw CorruptLedger("cannot decode Telegram helper ledger for owner $ownerId", error)
@@ -438,6 +453,7 @@ class HelperTelegramLane @JvmOverloads constructor(
             .put("latest", JSONObject()
                 .put("key", TelegramHelperProtocol.keyToJson(latest.key))
                 .put("state", latest.state)
+                .put("written_at_ms", latest.writtenAtMs)
                 .put("result", TelegramHelperProtocol.resultToJson(latest.result) ?: JSONObject.NULL)
                 .put("confirmed_at_ms", latest.confirmedAtMs ?: JSONObject.NULL)
                 .put("recovery_diagnostic", latest.recoveryDiagnostic ?: JSONObject.NULL))

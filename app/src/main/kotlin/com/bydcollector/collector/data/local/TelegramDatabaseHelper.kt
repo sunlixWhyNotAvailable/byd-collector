@@ -95,6 +95,9 @@ class TelegramDatabaseHelper(
             ) WITHOUT ROWID
         """.trimIndent())
         db.execSQL(TelegramDatabaseSql.CREATE_DELIVERY_RECEIPT_TABLE)
+        db.execSQL("CREATE TABLE IF NOT EXISTS telegram_unconfirmed_delivery (" +
+            "dedupe_key TEXT PRIMARY KEY, event_type TEXT NOT NULL, attempted_at_ms INTEGER NOT NULL, " +
+            "diagnostic TEXT NOT NULL) WITHOUT ROWID")
         db.execSQL("CREATE TABLE IF NOT EXISTS telegram_business_page_receipt (singleton INTEGER PRIMARY KEY CHECK(singleton=1), page_key TEXT NOT NULL, completions_json TEXT NOT NULL)")
         db.execSQL(TelegramDatabaseSql.CREATE_DELIVERY_RECEIPT_INDEX)
         db.execSQL(TelegramDatabaseSql.CREATE_DELIVERY_OWNER_TABLE)
@@ -198,7 +201,7 @@ class TelegramDatabaseHelper(
 
     companion object {
         const val DATABASE_NAME = "bydcollector_telegram.db"
-        const val DATABASE_VERSION = 12
+        const val DATABASE_VERSION = 13
         const val MAX_PENDING = 1_000L
         const val RETENTION_MS = 30L * 24L * 60L * 60L * 1_000L
         const val LEGACY_UNCLAIMED_BOT_SCOPE = "__legacy_unclaimed__"

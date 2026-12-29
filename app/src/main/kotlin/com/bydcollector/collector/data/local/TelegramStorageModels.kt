@@ -71,7 +71,8 @@ public interface TelegramDeliveryStore {
         attemptId: String,
         error: String,
         attemptedAtMs: Long,
-        nextAttemptAtMs: Long?
+        nextAttemptAtMs: Long?,
+        unconfirmed: Boolean = false
     ): Boolean
 
     fun acknowledgeTelegramDeliveryAttempt(attemptId: String): Boolean

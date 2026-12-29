@@ -3,11 +3,14 @@ package com.bydcollector.collector.data.local
 import android.app.Application
 import android.os.Parcel
 import com.bydcollector.collector.direct.HelperTelegramLane
+import com.bydcollector.collector.telegram.TelegramDeliveryCredentials
+import com.bydcollector.collector.telegram.TelegramDeliveryQueue
 import com.bydcollector.collector.telegram.TelegramHelperAttemptKey
 import com.bydcollector.collector.telegram.TelegramHelperAmbiguity
 import com.bydcollector.collector.telegram.TelegramHelperProtocol
 import com.bydcollector.collector.telegram.TelegramHelperRemoteFailure
 import com.bydcollector.collector.telegram.TelegramHelperState
+import com.bydcollector.collector.telegram.TelegramHttpClient
 import com.bydcollector.collector.telegram.TelegramSendFailureKind
 import com.bydcollector.collector.telegram.TelegramSendMessage
 import com.bydcollector.collector.telegram.TelegramSendResult
@@ -15,6 +18,7 @@ import com.bydcollector.collector.telegram.reconciledTelegramResult
 import com.bydcollector.collector.telegram.TelegramRetryPolicy
 import com.bydcollector.collector.telegram.telegramFailureCode
 import com.bydcollector.collector.util.DurableFiles
+import org.json.JSONObject
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -24,6 +28,11 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import java.io.File
 import java.io.FileInputStream
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.Proxy
+import java.net.ServerSocket
+import java.net.URL
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
@@ -31,6 +40,8 @@ import java.nio.file.StandardOpenOption.SYNC
 import java.nio.file.StandardOpenOption.WRITE
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertFails
@@ -61,6 +72,96 @@ class TelegramLaneStorageTest {
         }
 
         @JvmStatic @Implementation fun openRead(target: File) = FileInputStream(target)
+    }
+
+    @Test fun lostResponseRetiresOnlyTheWrittenReportAndReleasesTheFinalReport() {
+        val context = RuntimeEnvironment.getApplication()
+        val name = "tg_drop_" + System.nanoTime() + ".db"
+        val at = 1_000L
+        val parked = TelegramOutboxMessage("trip:summary", "trip_summary", "parked")
+        val final = TelegramOutboxMessage("trip:final_summary", "trip_summary", "final", parked.dedupeKey)
+        fun openStore() = TelegramStore(context, TelegramDatabaseHelper(context, name), { at })
+        val events = mutableListOf<String>()
+        fun queue(store: TelegramStore) = TelegramDeliveryQueue(store,
+            credentials = { TelegramDeliveryCredentials(true, "123:offline", "test-chat") },
+            commitDelivery = { _, _, _, _ -> error("No confirmed delivery") },
+            record = { kind, _, _ -> events.add(kind) }, nowMs = { at })
+        try {
+            openStore().use { it.commitTelegramEvents(listOf(parked, final), null, at) }
+            // Reopen a v12 queue with both messages still pending.
+            TelegramDatabaseHelper(context, name).use {
+                it.writableDatabase.execSQL("DROP TABLE telegram_unconfirmed_delivery")
+                it.writableDatabase.version = 12
+            }
+            val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+            val endpoint = URL("http://127.0.0.1:${server.localPort}/sendMessage")
+            val client = TelegramHttpClient { endpoint.openConnection(Proxy.NO_PROXY) as HttpURLConnection }
+            server.use {
+                val received = CompletableFuture.supplyAsync {
+                    server.accept().use { socket ->
+                        socket.soTimeout = 5_000
+                        val input = socket.getInputStream().bufferedReader(Charsets.US_ASCII)
+                        val size = generateSequence { input.readLine() }.takeWhile { it.isNotEmpty() }
+                            .toList().single { it.startsWith("Content-Length:", true) }.substringAfter(':').trim().toInt()
+                        CharArray(size) { input.read().toChar() }.concatToString()
+                    } // Drop the connection after the entire POST, before the first response byte.
+                }
+                openStore().use { store ->
+                    val queue = queue(store)
+                    assertNull(queue.beginAttempt("off", final.dedupeKey))
+                    val attempt = assertNotNull(queue.beginAttempt("parking"))
+                    val result = client.sendMessage(attempt.request)
+                    assertEquals("chat_id=test-chat&text=parked", received.get(6, TimeUnit.SECONDS))
+                    queue.completeAttempt(attempt, result)
+                    queue.acknowledgePersistedAttempt(attempt)
+                    assertTrue("unconfirmed" in events)
+                }
+            }
+            openStore().use { store ->
+                store.unblockTelegramMessages(at)
+                store.commitTelegramEvents(listOf(parked), null, at)
+                assertNull(store.telegramMessageByDedupeKey(parked.dedupeKey))
+                assertNull(store.telegramDeliveryReceipt(parked.dedupeKey))
+                val diagnostic = store.recoveryDiagnosticLines().single { it.startsWith("telegram_delivery_unconfirmed=") }
+                assertTrue("invalid_response" in diagnostic)
+                assertFalse(listOf("test-chat", "123:offline", parked.payload, parked.dedupeKey).any { it in diagnostic })
+                val queue = queue(store)
+                val attempt = assertNotNull(queue.beginAttempt("off"))
+                assertEquals(final.dedupeKey, attempt.dedupeKey)
+                // The server is now closed. A connection failure must still schedule a retry.
+                queue.completeAttempt(attempt, client.sendMessage(attempt.request))
+                queue.acknowledgePersistedAttempt(attempt)
+                assertTrue(assertNotNull(store.nextTelegramAttemptAtMs()) > at)
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Config(shadows = [HostFiles::class])
+    @Test fun interruptedHelperRequiresWriteEvidenceToRetireAReport() {
+        val directory = Files.createTempDirectory(RuntimeEnvironment.getApplication().cacheDir.toPath(), "tg_write").toFile()
+        val key = TelegramHelperAttemptKey(UUID.randomUUID(), UUID.randomUUID(), 1L, sha("body"), sha("chat"), sha("event"))
+        val lane = HelperTelegramLane(directory)
+        try {
+            val file = File(directory, "${key.ownerId}.json")
+            val latest = JSONObject().put("state", "STARTED").put("key", TelegramHelperProtocol.keyToJson(key))
+            val ledger = JSONObject().put("version", 1).put("owner_id", key.ownerId.toString())
+                .put("acknowledged_sequence", 0).put("latest", latest)
+            file.writeText(ledger.toString())
+            assertEquals(TelegramHelperAmbiguity.INTERRUPTED_ATTEMPT, lane.telegramQuery(key).ambiguity)
+            latest.put("written_at_ms", 1_000L)
+            file.writeText(ledger.toString())
+            val outcome = lane.telegramQuery(key)
+            assertEquals(TelegramHelperState.RESULT, outcome.state)
+            val failure = assertIs<TelegramSendResult.Failure>(outcome.result)
+            assertEquals(TelegramSendFailureKind.INVALID_RESPONSE, failure.kind)
+            assertFalse(failure.kind.retryable)
+            assertEquals(TelegramHelperState.ACKED, lane.telegramAck(key).state)
+        } finally {
+            lane.closeAfterDrain()
+            directory.deleteRecursively()
+        }
     }
 
     @Config(shadows = [HostFiles::class])
