@@ -1,6 +1,7 @@
 package com.bydcollector.collector.apn3
 
 import android.util.Log
+import com.bydcollector.collector.telegram.TelegramTcp
 import com.bydcollector.collector.util.BoundedUtf8Text
 import com.bydcollector.collector.util.readBoundedUtf8
 import okhttp3.*
@@ -69,9 +70,10 @@ internal class Apn3Telegram private constructor(private val lease: Apn3Lease) : 
     }
 
     fun post(url: URL, bytes: ByteArray, connect: Int, read: Int, limit: Int,
-        onWritten: (() -> Unit)? = null, onStatus: ((Int) -> Unit)? = null): Pair<Int, BoundedUtf8Text> {
+        onWritten: (() -> Unit)? = null, onStatus: ((Int) -> Unit)? = null,
+        tcp: TelegramTcp? = null): Pair<Int, BoundedUtf8Text> {
         try {
-            val transport = OkHttpClient.Builder()
+            val client = OkHttpClient.Builder()
                 .dns(this).proxy(Proxy.NO_PROXY)
                 .retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false)
                 .protocols(listOf(Protocol.HTTP_1_1))
@@ -79,11 +81,15 @@ internal class Apn3Telegram private constructor(private val lease: Apn3Lease) : 
                 .connectTimeout(connect.toLong(), TimeUnit.MILLISECONDS)
                 .readTimeout(read.toLong(), TimeUnit.MILLISECONDS)
                 .build()
+            val transport = if (tcp == null) client else client.newBuilder()
+                .sslSocketFactory(tcp.observe(client.sslSocketFactory), checkNotNull(client.x509TrustManager))
+                .build()
             val body = object : RequestBody() {
                 override fun contentType() = "application/x-www-form-urlencoded; charset=UTF-8".toMediaType()
                 override fun contentLength() = bytes.size.toLong()
                 override fun isOneShot() = true
                 override fun writeTo(sink: BufferedSink) {
+                    tcp?.beforeWrite()
                     sink.write(bytes)
                     if (onWritten != null) {
                         sink.flush()

@@ -7,6 +7,7 @@ import java.net.HttpURLConnection
 import java.net.URLEncoder
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import javax.net.ssl.HttpsURLConnection
 
 data class TelegramSendMessage(
     val botToken: String,
@@ -82,21 +83,27 @@ class TelegramHttpClient(
 
     private fun request(request: TelegramSendMessage, body: ByteArray, onWritten: () -> Unit): TelegramSendResult {
         var connection: HttpURLConnection? = null
+        val tcp = TelegramTcp()
         var written = false
         var status: Int? = null
         fun bodyWritten() {
             written = true
             onWritten()
+            tcp.afterFlush(body.size)
         }
         return try {
             val url = URL("https://api.telegram.org/bot${request.botToken}/sendMessage")
             val apn = com.bydcollector.collector.apn3.Apn3Telegram.open()
             val (responseStatus, response) = if (apn != null) {
                 apn.post(url, body, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS, TELEGRAM_RESPONSE_MAX_CHARS,
-                    onWritten = ::bodyWritten, onStatus = { status = it })
+                    onWritten = ::bodyWritten, onStatus = { status = it }, tcp = tcp)
             } else {
                 val activeConnection = connectionFactory(url)
                 connection = activeConnection
+                if (activeConnection is HttpsURLConnection) {
+                    activeConnection.sslSocketFactory = tcp.observe(activeConnection.sslSocketFactory)
+                    activeConnection.setRequestProperty("Connection", "close")
+                }
                 activeConnection.apply {
                     requestMethod = "POST"
                     connectTimeout = CONNECT_TIMEOUT_MS
@@ -109,6 +116,7 @@ class TelegramHttpClient(
                     setRequestProperty("User-Agent", "BYDCollector")
                 }
                 activeConnection.outputStream.use {
+                    tcp.beforeWrite()
                     it.write(body)
                     it.flush()
                     bodyWritten()
@@ -129,18 +137,21 @@ class TelegramHttpClient(
             }
         } catch (error: Exception) {
             if (error is InterruptedException) Thread.currentThread().interrupt()
+            val evidence = if (written && status == null) tcp.onFailure(error) else null
             failure(
                 when {
-                    !written -> TelegramSendFailureKind.NETWORK_ERROR
+                    !written || evidence == TelegramTcpEvidence.UNSENT -> TelegramSendFailureKind.NETWORK_ERROR
                     status == 429 -> TelegramSendFailureKind.RATE_LIMITED
                     else -> TelegramSendFailureKind.INVALID_RESPONSE
                 },
                 httpStatus = status,
                 exceptionClass = error::class.java.name,
-                diagnostic = redactedDiagnostic(error, request)
+                diagnostic = if (evidence == null) redactedDiagnostic(error, request)
+                    else TelegramHelperProtocol.exceptionDiagnostic(error, "telegram_http ${tcp.diagnostic}", request)
             )
         } finally {
             // Cleanup must not turn an already-confirmed send into a retryable failure.
+            tcp.close()
             runCatching { connection?.disconnect() }
         }
     }

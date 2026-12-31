@@ -63,6 +63,24 @@ android {
     }
 }
 
+val tcpJniOutput = layout.buildDirectory.dir("generated/telegramJniLibs")
+android.sourceSets.getByName("main").jniLibs.srcDir(tcpJniOutput)
+val buildTelegramTcp by tasks.registering(Exec::class) {
+    val source = file("src/main/native/telegram_tcp.c")
+    val library = tcpJniOutput.get().file("arm64-v8a/libcollector_telegram_tcp.so").asFile
+    val toolchain = android.sdkDirectory.resolve("ndk/${android.ndkVersion}")
+        .resolve("toolchains/llvm/prebuilt").listFiles()!!.single { it.isDirectory }
+    val clang = toolchain.resolve(if (System.getProperty("os.name").startsWith("Windows")) "bin/clang.exe" else "bin/clang")
+    inputs.file(source)
+    inputs.property("ndk", android.ndkVersion)
+    outputs.file(library)
+    doFirst { library.parentFile.mkdirs() }
+    commandLine(clang, "--target=aarch64-linux-android26", "-shared", "-fPIC", "-std=c11",
+        "-Os", "-Wall", "-Wextra", "-Werror", "-fvisibility=hidden", "-Wl,-z,max-page-size=16384",
+        "-Wl,--no-undefined", "-Wl,-soname,libcollector_telegram_tcp.so", "-o", library, source)
+}
+tasks.named("preBuild") { dependsOn(buildTelegramTcp) }
+
 val tailscaleJniOutput = layout.buildDirectory.dir("generated/tailscaleJniLibs")
 android.sourceSets.getByName("main").jniLibs.srcDir(tailscaleJniOutput)
 android.sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("tailscale/notices"))

@@ -14,6 +14,8 @@ import com.bydcollector.collector.telegram.TelegramHttpClient
 import com.bydcollector.collector.telegram.TelegramSendFailureKind
 import com.bydcollector.collector.telegram.TelegramSendMessage
 import com.bydcollector.collector.telegram.TelegramSendResult
+import com.bydcollector.collector.telegram.TelegramTcpEvidence
+import com.bydcollector.collector.telegram.TelegramTcpSample
 import com.bydcollector.collector.telegram.reconciledTelegramResult
 import com.bydcollector.collector.telegram.TelegramRetryPolicy
 import com.bydcollector.collector.telegram.telegramFailureCode
@@ -74,6 +76,20 @@ class TelegramLaneStorageTest {
         @JvmStatic @Implementation fun openRead(target: File) = FileInputStream(target)
     }
 
+    @Test fun onlyBytesStillUnsentAtFailureQualifyForRetry() {
+        // DiLink loopback control and the ordinary/APN3 requests on 30–31 December.
+        val held = TelegramTcpSample(6145, 368640, 368640)
+        assertEquals(TelegramTcpEvidence.UNSENT, held.evidence(374785))
+        val wifi = TelegramTcpSample(518, 1328, 1248)
+        val cellular = TelegramTcpSample(598, 1248, 0)
+        assertEquals(wifi.end, cellular.end)
+        assertEquals(TelegramTcpEvidence.SENT_NO_ACK, cellular.evidence(wifi.end))
+        assertEquals(TelegramTcpEvidence.ACKED, TelegramTcpSample(1846, 0, 0).evidence(cellular.end))
+        // A later TLS record must not trigger a replay of the earlier POST.
+        assertEquals(TelegramTcpEvidence.ACKED, TelegramTcpSample(1846, 24, 24).evidence(wifi.end))
+        assertEquals(TelegramTcpEvidence.UNAVAILABLE, TelegramTcpSample(1, 0, 0).evidence(wifi.end))
+    }
+
     @Test fun lostResponseRetiresOnlyTheWrittenReportAndReleasesTheFinalReport() {
         val context = RuntimeEnvironment.getApplication()
         val name = "tg_drop_" + System.nanoTime() + ".db"
@@ -124,6 +140,7 @@ class TelegramLaneStorageTest {
                 assertNull(store.telegramDeliveryReceipt(parked.dedupeKey))
                 val diagnostic = store.recoveryDiagnosticLines().single { it.startsWith("telegram_delivery_unconfirmed=") }
                 assertTrue("invalid_response" in diagnostic)
+                assertTrue("tcp=unavailable" in diagnostic)
                 assertFalse(listOf("test-chat", "123:offline", parked.payload, parked.dedupeKey).any { it in diagnostic })
                 val queue = queue(store)
                 val attempt = assertNotNull(queue.beginAttempt("off"))
