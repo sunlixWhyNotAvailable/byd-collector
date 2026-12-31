@@ -4,6 +4,7 @@ import android.app.Service
 import android.content.ComponentName
 import android.content.Context
 import com.bydcollector.collector.BydCollectorApplication
+import com.bydcollector.collector.runtime.RuntimeUiInstaller
 import com.bydcollector.collector.service.CollectorSettings
 import com.bydcollector.collector.util.dispatchOperationalEvent
 import com.bydcollector.collector.util.sharedOperationalEventExecutor
@@ -22,8 +23,9 @@ internal enum class RecoveryAnchor(
     fun component(context: Context) = ComponentName(context, service)
 
     fun created(context: Context) {
+        RuntimeUiInstaller.recover(context as BydCollectorApplication)
         if (CollectorSettings(context).isUserShutdownRequested()) return
-        (context as BydCollectorApplication).updateRuntime.start(source)
+        context.updateRuntime.start(source)
         AccessHealthRefreshMonitor.start(context, this)
         requestRuntimeRecovery(context, "${source}_create")
     }

@@ -40,7 +40,9 @@ class AutoStartRecoveryService : Service() {
         val action = intent?.getStringExtra(EXTRA_RECOVERY_ACTION)
         if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
             // Package maintenance is independent of collection demand and explicit Shutdown.
-            uiUpdate = updateCompanion(application as BydCollectorApplication)
+            uiUpdate = RuntimeUiInstaller.recover(application as BydCollectorApplication, packageReplaced = true)
+        } else if (action == Intent.ACTION_BOOT_COMPLETED || action == BootReceiver.ACTION_QUICKBOOT_POWERON) {
+            uiUpdate = RuntimeUiInstaller.recover(application as BydCollectorApplication)
         }
         // Later service starts must also keep APP alive until the replacement finishes.
         val update = uiUpdate
@@ -121,19 +123,6 @@ class AutoStartRecoveryService : Service() {
     }
 }
 
-private fun updateCompanion(app: BydCollectorApplication): CompletableFuture<Unit> {
-    val attempt = RuntimeUiInstaller.ensureClient(app)
-    attempt.finished.whenComplete { _, error ->
-        val outcome = when {
-            error != null -> "failed"
-            attempt.repairRequired.isDone -> "installed"
-            else -> "current"
-        }
-        app.recordUpdateEvent("package_replaced_ui", "version=${BuildConfig.VERSION_CODE} result=$outcome")
-    }
-    return attempt.finished
-}
-
 internal data class AutoStartRecoveryRequest(
     val action: String,
     val retryAttempt: Int
@@ -170,6 +159,9 @@ internal fun handoffAutoStartRecovery(
     val request = AutoStartRecoveryRequest(action, retryAttempt)
     fun submitToRunningOwner(): Boolean {
         val runner = AutoStartRecoveryRunner(autoStartRecoveryHandoffExecutor) { queued ->
+            if (queued.action == Intent.ACTION_BOOT_COMPLETED || queued.action == BootReceiver.ACTION_QUICKBOOT_POWERON) {
+                RuntimeUiInstaller.recover(appContext as BydCollectorApplication)
+            }
             CollectorAutoStart.handleRecoveryRequest(appContext, queued.action, queued.retryAttempt)
         }
         return runner.submit(request, pendingResult::finish)
@@ -185,7 +177,7 @@ internal fun handoffAutoStartRecovery(
             val app = appContext as BydCollectorApplication
             app.recordUpdateEvent("package_replaced_service_failed", error.diagnosticDetail())
             // Never hold the receiver for pm install. Without a service the launcher rechecks.
-            if (CollectorService.isRunning()) updateCompanion(app)
+            if (CollectorService.isRunning()) RuntimeUiInstaller.recover(app, packageReplaced = true)
         }
         if (submitToRunningOwner()) {
             Log.w("AutoStartRecovery", "Foreground recovery handoff failed; using receiver worker", error)

@@ -28,6 +28,7 @@ import android.service.notification.NotificationListenerService
 import android.util.Log
 import android.view.Choreographer
 import com.bydcollector.collector.BydCollectorApplication
+import com.bydcollector.collector.runtime.RuntimeUiInstaller
 import com.bydcollector.collector.BuildConfig
 import com.bydcollector.collector.adb.AdbAuthorizationManager
 import com.bydcollector.collector.adb.AccessCheckMode
@@ -568,6 +569,7 @@ class CollectorService : Service() {
         // Satisfy Android's foreground deadline before touching storage or its locks.
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification(BuildConfig.COLLECTOR_DISPLAY_NAME))
+        RuntimeUiInstaller.recover(applicationContext as BydCollectorApplication)
         startupExecutor.execute {
             val app = applicationContext as BydCollectorApplication
             val main = openRuntimeStore("main_store_open") { BydCollectorApplication.store(app) }

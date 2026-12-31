@@ -45,14 +45,17 @@ class AdbRsaAdmissionTest {
         assertEquals(1, adbd.keys.get())
 
         // A failure after the key write started does not earn another automatic prompt.
+        val ready = AdbLocalClient.nextAuthorizationForUi()
         adbd.plan(Auth.PROMPT_ACCEPT)
         assertEquals("adb_authorization_required", startup(manual = false).category)
+        assertFalse(ready.isDone)
         assertEquals(1, adbd.keys.get())
         assertEquals(5, adbd.connections.get())
 
         // Manual retry stays available.
         adbd.plan(Auth.PROMPT_ACCEPT, Auth.PROMPT_ACCEPT)
         assertEquals("adb_authorization_connected", startup(manual = true).category)
+        assertTrue(ready.isDone)
         assertEquals(2, adbd.keys.get())
     }
 

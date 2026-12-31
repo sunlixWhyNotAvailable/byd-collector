@@ -17,9 +17,11 @@ import java.security.PrivateKey
 import java.security.Signature
 import java.security.interfaces.RSAPublicKey
 import java.util.Base64
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -483,6 +485,7 @@ class AdbLocalClient(
                 cancellation.throwIfCancelled()
                 history.connected(signed = signatureSent)
                 AdbReminder.observe(null)
+                nextAuthorization.getAndSet(null)?.complete(Unit)
                 val authMode = when {
                     publicKeySent -> "public_key"
                     signatureSent -> "signature"
@@ -842,6 +845,12 @@ class AdbLocalClient(
     }
 
     companion object {
+        private val nextAuthorization = AtomicReference<CompletableFuture<Unit>?>()
+
+        // One pending UI repair, even across repeated offline starts.
+        internal fun nextAuthorizationForUi(): CompletableFuture<Unit> =
+            CompletableFuture<Unit>().also(nextAuthorization::set)
+
         const val COMMAND_CNXN = 0x4e584e43
         const val COMMAND_AUTH = 0x48545541
         const val COMMAND_OPEN = 0x4e45504f

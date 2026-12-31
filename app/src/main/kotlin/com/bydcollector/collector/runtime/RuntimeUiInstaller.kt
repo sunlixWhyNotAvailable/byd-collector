@@ -1,11 +1,13 @@
 package com.bydcollector.collector.runtime
 
+import android.content.Context
 import android.content.pm.PackageManager
 import com.bydcollector.collector.BuildConfig
 import com.bydcollector.collector.BydCollectorApplication
 import com.bydcollector.collector.adb.AdbLocalClient
 import com.bydcollector.collector.service.CollectorSettings
 import com.bydcollector.collector.util.diagnosticDetail
+import com.bydcollector.collector.util.sharedOperationalEventExecutor
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.CompletableFuture
@@ -20,10 +22,67 @@ internal object RuntimeUiInstaller {
     class Attempt {
         val repairRequired = CompletableFuture<Unit>()
         val finished = CompletableFuture<Unit>()
+        var backgroundObserved = false
     }
 
     private var active: Attempt? = null
     private var verifiedClient: Pair<String, Long>? = null
+    private const val CONFIRMED = "verified_ui_installation"
+
+    // Only background recovery may skip verification. The launcher always checks the actual UI.
+    fun recover(app: BydCollectorApplication, packageReplaced: Boolean = false): CompletableFuture<Unit> {
+        if (packageReplaced) return updateCompanion(app, "package_replaced_ui")
+        return CompletableFuture.completedFuture(Unit).thenComposeAsync({
+            try {
+                if (replacementPending(app)) updateCompanion(app, "recovery_ui")
+                else CompletableFuture.completedFuture(Unit)
+            } catch (error: Exception) {
+                app.recordUpdateEvent("recovery_ui_failed", error.diagnosticDetail())
+                throw error
+            }
+        }, sharedOperationalEventExecutor)
+    }
+
+    @Synchronized
+    private fun updateCompanion(app: BydCollectorApplication, source: String): CompletableFuture<Unit> {
+        val attempt = ensureClient(app)
+        if (!attempt.backgroundObserved) {
+            attempt.backgroundObserved = true
+            attempt.finished.whenComplete { _, error ->
+                val outcome = when {
+                    error != null -> "failed"
+                    attempt.repairRequired.isDone -> "installed"
+                    else -> "current"
+                }
+                app.recordUpdateEvent(source, "version=${BuildConfig.VERSION_CODE} result=$outcome")
+            }
+        }
+        return attempt.finished
+    }
+
+    internal fun replacementPending(context: Context): Boolean {
+        val owner = context.packageManager.getPackageInfo(context.packageName, 0)
+        if (owner.lastUpdateTime == owner.firstInstallTime) return false
+        val client = installedIdentity(context) ?: return true
+        return context.getSharedPreferences("startup_setup", Context.MODE_PRIVATE).getString(CONFIRMED, null) !=
+            stamp(context, owner.lastUpdateTime, client)
+    }
+
+    private fun stamp(context: Context, updated: Long, client: Pair<String, Long>) =
+        "$updated:${context.applicationInfo.sourceDir}:${client.second}:${client.first}"
+
+    private fun confirm(app: BydCollectorApplication) {
+        try {
+            val updated = app.packageManager.getPackageInfo(app.packageName, 0).lastUpdateTime
+            val confirmed = stamp(app, updated, checkNotNull(verifiedClient))
+            val prefs = app.getSharedPreferences("startup_setup", Context.MODE_PRIVATE)
+            if (prefs.getString(CONFIRMED, null) != confirmed) {
+                check(prefs.edit().putString(CONFIRMED, confirmed).commit()) { "UI confirmation write failed" }
+            }
+        } catch (error: Exception) {
+            app.recordUpdateEvent("client_install_confirmation_failed", error.diagnosticDetail())
+        }
+    }
 
     @Synchronized
     fun ensureClient(app: BydCollectorApplication): Attempt {
@@ -34,6 +93,7 @@ internal object RuntimeUiInstaller {
         Thread({
             try {
                 verifyOrInstall(app, attempt)
+                confirm(app)
                 attempt.finished.complete(Unit)
             } catch (error: Throwable) {
                 try {
@@ -48,23 +108,24 @@ internal object RuntimeUiInstaller {
         return attempt
     }
 
-    private fun verifyOrInstall(app: BydCollectorApplication, attempt: Attempt) = with(app) {
+    private fun installedIdentity(context: Context): Pair<String, Long>? = with(context) {
         val pm = packageManager
-        fun installedIdentity(): Pair<String, Long>? {
-            val info = try {
-                pm.getPackageInfo(RuntimeEndpoint.UI_PACKAGE, 0)
-            } catch (_: PackageManager.NameNotFoundException) {
-                return null
-            }
-            val client = requireNotNull(info.applicationInfo)
-            check(client.uid != applicationInfo.uid) { "Collector UI must have a separate UID" }
-            check(pm.checkSignatures(packageName, RuntimeEndpoint.UI_PACKAGE) == PackageManager.SIGNATURE_MATCH) {
-                "Collector UI signature mismatch"
-            }
-            return client.sourceDir to info.lastUpdateTime
+        val info = try {
+            pm.getPackageInfo(RuntimeEndpoint.UI_PACKAGE, 0)
+        } catch (_: PackageManager.NameNotFoundException) {
+            return null
         }
+        val client = requireNotNull(info.applicationInfo)
+        check(client.uid != applicationInfo.uid) { "Collector UI must have a separate UID" }
+        check(pm.checkSignatures(packageName, RuntimeEndpoint.UI_PACKAGE) == PackageManager.SIGNATURE_MATCH) {
+            "Collector UI signature mismatch"
+        }
+        client.sourceDir to info.lastUpdateTime
+    }
+
+    private fun verifyOrInstall(app: BydCollectorApplication, attempt: Attempt) = with(app) {
         // Installed APK paths are immutable; a replacement invalidates this process-local proof.
-        val installed = installedIdentity()
+        val installed = installedIdentity(app)
         if (installed != null && installed == verifiedClient) return
         val expected = assets.open("collector-ui.apk").use(::sha256)
         fun matches(identity: Pair<String, Long>?): Boolean {
@@ -76,8 +137,15 @@ internal object RuntimeUiInstaller {
         attempt.repairRequired.complete(Unit)
         val client = AdbLocalClient(File(filesDir, "adb_keys"))
         try {
-            install(app, client, expected)
-            check(matches(installedIdentity())) { "Installed UI missing or digest mismatch" }
+            // Subscribe before checking so a concurrent reconnect cannot be missed on failure.
+            val connected = AdbLocalClient.nextAuthorizationForUi()
+            try {
+                install(app, client, expected)
+            } catch (error: ClientAdbUnavailable) {
+                attempt.finished.whenComplete { _, _ -> connected.thenRun { recover(app) } }
+                throw error
+            }
+            check(matches(installedIdentity(app))) { "Installed UI missing or digest mismatch" }
         } finally {
             if (CollectorSettings(app).isUserShutdownRequested()) {
                 runCatching { client.closeLastOwnedSession() }.onFailure {
