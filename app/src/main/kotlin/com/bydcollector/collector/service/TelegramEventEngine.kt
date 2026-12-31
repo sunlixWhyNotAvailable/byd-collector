@@ -1200,8 +1200,8 @@ class TelegramEventEngine(
         }
         val stopPending = stopCharging || state.detectorTiming.pendingStopAtMs != null
         if (stopPending && !fullFinished && state.chargingSessionId != null && "full" !in state.detectorTiming.pending) {
-            stopChargingSession(state.detectorTiming.pendingStopAtMs ?: evidenceAtMs, soc, remainingEnergy, batteryChargePower, config, events,
-                evidenceSourceIdentity)
+            stopChargingSession(state.detectorTiming.pendingStopAtMs ?: evidenceAtMs, soc, remainingEnergy,
+                batteryChargePower, range, config, events, evidenceSourceIdentity)
         } else if (stopCharging && !fullFinished) {
             state = state.copy(fullSent = false)
         }
@@ -1678,8 +1678,7 @@ class TelegramEventEngine(
                 if (TelegramEventType.CHARGED_TO_100 in config.enabledEvents) {
                     addIfEnabled(
                         events, config, TelegramEventType.CHARGED_TO_100, "$sessionId:full",
-                        chargingVariables(confirmation.observedAtMs, soc, remainingEnergy, batteryChargePower, config.language) +
-                            mapOf("remaining_energy_kwh" to formatNumber(remainingEnergy), "range_km" to formatNumber(range)),
+                        chargeSummaryVariables(confirmation.observedAtMs, soc, remainingEnergy, batteryChargePower, range, config.language),
                         occurredAtMs = confirmation.observedAtMs,
                         sourceIdentity = confirmation.sourceIdentity
                     )
@@ -1797,6 +1796,7 @@ class TelegramEventEngine(
         soc: Double?,
         remainingEnergy: Double?,
         batteryChargePower: Double?,
+        range: Double?,
         config: TelegramEventConfig,
         events: MutableList<TelegramDetectedEvent>,
         sourceIdentity: String? = null
@@ -1804,7 +1804,7 @@ class TelegramEventEngine(
         val sessionId = state.chargingSessionId ?: return
         addIfEnabled(
             events, config, TelegramEventType.CHARGING_STOPPED, "$sessionId:stopped",
-            chargingVariables(nowMs, soc, remainingEnergy, batteryChargePower, config.language),
+            chargeSummaryVariables(nowMs, soc, remainingEnergy, batteryChargePower, range, config.language),
             occurredAtMs = nowMs,
             sourceIdentity = sourceIdentity
         )
@@ -2257,6 +2257,18 @@ class TelegramEventEngine(
             "time" to formatTime(nowMs)
         )
     }
+
+    private fun chargeSummaryVariables(
+        nowMs: Long,
+        soc: Double?,
+        remainingEnergy: Double?,
+        batteryPower: Double?,
+        range: Double?,
+        language: TelegramTemplateLanguage
+    ) = chargingVariables(nowMs, soc, remainingEnergy, batteryPower, language) + mapOf(
+        "remaining_energy_kwh" to formatNumber(remainingEnergy),
+        "range_km" to formatNumber(range)
+    )
 
     private fun chargingProgressVariables(
         nowMs: Long,

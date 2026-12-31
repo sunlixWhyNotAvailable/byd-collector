@@ -123,6 +123,7 @@ import com.bydcollector.collector.telegram.TelegramEventType
 import com.bydcollector.collector.telegram.TelegramNavigatorMask
 import com.bydcollector.collector.telegram.ChargingEtaSelection
 import com.bydcollector.collector.telegram.TelegramPayloadLimitState
+import com.bydcollector.collector.telegram.TelegramTemplateCatalog
 import com.bydcollector.collector.telegram.TelegramTemplateErrorKind
 import com.bydcollector.collector.telegram.TelegramTemplateRenderer
 import com.bydcollector.collector.ui.DashboardState
@@ -691,7 +692,7 @@ private val TelegramMessageDefinitions = listOf(
     ),
     TelegramMessageDefinition(
         TelegramMessageType.CHARGING_STOPPED,
-        listOf("soc", "charge_duration", "charge_added_percent", "charge_added_kwh", "time")
+        TelegramTemplateCatalog.spec(TelegramEventType.CHARGING_STOPPED).allowedVariables.toList()
     ),
     TelegramMessageDefinition(
         TelegramMessageType.CHARGE_GUN_CONNECTED,

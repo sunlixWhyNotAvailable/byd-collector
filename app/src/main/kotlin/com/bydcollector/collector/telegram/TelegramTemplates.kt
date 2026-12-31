@@ -40,10 +40,14 @@ object TelegramBuiltInTemplates {
     val CHARGING_PROGRESS_EN = chargingProgressTemplate(TelegramTemplateLanguage.EN)
     private const val PRE_ETA_CHARGING_PROGRESS_UK = "🔋 Заряд: {soc}%\n⚡ Потужність: {battery_power_kw} кВт\n📈 За крок: +{charge_step_added_percent}% / +{charge_step_added_kwh} кВт·год\n⏱️ Час кроку: {charge_step_duration}\n📊 За сесію: +{charge_added_percent}% / +{charge_added_kwh} кВт·год\n⏱️ Час сесії: {charge_duration}\n🕒 Час: {time}"
     private const val PRE_ETA_CHARGING_PROGRESS_EN = "🔋 Charge: {soc}%\n⚡ Power: {battery_power_kw} kW\n📈 This step: +{charge_step_added_percent}% / +{charge_step_added_kwh} kWh\n⏱️ Step time: {charge_step_duration}\n📊 Session total: +{charge_added_percent}% / +{charge_added_kwh} kWh\n⏱️ Session time: {charge_duration}\n🕒 Time: {time}"
-    const val CHARGED_TO_100_UK = "✅ Авто заряджено до 100%\n📈 Заряджено: {charge_added_percent}% / {charge_added_kwh} кВт·год\n⏱️ Час заряджання: {charge_start_time} → {charge_end_time} ({charge_duration_hhmm})\n🔋 Енергія: {remaining_energy_kwh} кВт·год\n🛣️ Запас ходу: {range_km} км"
-    const val CHARGED_TO_100_EN = "✅ Vehicle charged to 100%\n📈 Charged: {charge_added_percent}% / {charge_added_kwh} kWh\n⏱️ Charging time: {charge_start_time} → {charge_end_time} ({charge_duration_hhmm})\n🔋 Energy: {remaining_energy_kwh} kWh\n🛣️ Range: {range_km} km"
-    const val CHARGING_STOPPED_UK = "⏹️ Заряджання зупинено\n🔋 SOC: {soc}%\n⏱️ Тривалість: {charge_duration}\n🕒 Час: {time}"
-    const val CHARGING_STOPPED_EN = "⏹️ Charging stopped\n🔋 SOC: {soc}%\n⏱️ Duration: {charge_duration}\n🕒 Time: {time}"
+    private const val CHARGE_SUMMARY_UK = "📈 Заряджено: {charge_added_percent}% / {charge_added_kwh} кВт·год\n⏱️ Час заряджання: {charge_start_time} → {charge_end_time} ({charge_duration_hhmm})\n🔋 Енергія: {remaining_energy_kwh} кВт·год\n🛣️ Запас ходу: {range_km} км"
+    private const val CHARGE_SUMMARY_EN = "📈 Charged: {charge_added_percent}% / {charge_added_kwh} kWh\n⏱️ Charging time: {charge_start_time} → {charge_end_time} ({charge_duration_hhmm})\n🔋 Energy: {remaining_energy_kwh} kWh\n🛣️ Range: {range_km} km"
+    const val CHARGED_TO_100_UK = "✅ Авто заряджено до 100%\n$CHARGE_SUMMARY_UK"
+    const val CHARGED_TO_100_EN = "✅ Vehicle charged to 100%\n$CHARGE_SUMMARY_EN"
+    const val CHARGING_STOPPED_UK = "⏹️ Заряджання зупинено на {soc}%\n$CHARGE_SUMMARY_UK"
+    const val CHARGING_STOPPED_EN = "⏹️ Charging stopped at {soc}%\n$CHARGE_SUMMARY_EN"
+    private const val PRE_SUMMARY_CHARGING_STOPPED_UK = "⏹️ Заряджання зупинено\n🔋 SOC: {soc}%\n⏱️ Тривалість: {charge_duration}\n🕒 Час: {time}"
+    private const val PRE_SUMMARY_CHARGING_STOPPED_EN = "⏹️ Charging stopped\n🔋 SOC: {soc}%\n⏱️ Duration: {charge_duration}\n🕒 Time: {time}"
     const val CHARGE_GUN_CONNECTED_UK = "🔌 Зарядний кабель підключено\n🔋 SOC: {soc}%\n🕒 Час: {time}"
     const val CHARGE_GUN_CONNECTED_EN = "🔌 Charge gun connected\n🔋 SOC: {soc}%\n🕒 Time: {time}"
     const val CHARGE_GUN_DISCONNECTED_UK = "🔌 Зарядний кабель відключено\n🔋 SOC: {soc}%\n🕒 Час: {time}"
@@ -241,10 +245,11 @@ object TelegramBuiltInTemplates {
         ),
         TelegramEventType.CHARGING_STOPPED to mapOf(
             TelegramTemplateLanguage.EN to setOf(
+                PRE_SUMMARY_CHARGING_STOPPED_EN,
                 HISTORIC_CHARGING_STOPPED_EN,
                 "Charging stopped at {soc}% after {charge_duration}; added {charge_added_percent}% / {charge_added_kwh} kWh at {time}."
             ),
-            TelegramTemplateLanguage.UK to setOf(HISTORIC_CHARGING_STOPPED_UK)
+            TelegramTemplateLanguage.UK to setOf(PRE_SUMMARY_CHARGING_STOPPED_UK, HISTORIC_CHARGING_STOPPED_UK)
         ),
         TelegramEventType.CHARGE_GUN_CONNECTED to mapOf(
             TelegramTemplateLanguage.EN to setOf("Charge gun connected at {soc}% at {time}.")
@@ -383,6 +388,12 @@ object TelegramBuiltInTemplates {
 }
 
 object TelegramTemplateCatalog {
+    private val chargeSummaryVariables = setOf(
+        "soc", "charge_added_percent", "charge_added_kwh",
+        "charge_start_time", "charge_end_time", "charge_duration_hhmm",
+        "remaining_energy_kwh", "range_km", "time"
+    )
+
     private val specs = mapOf(
         TelegramEventType.CHARGING_STARTED to TelegramTemplateSpec(
             TelegramBuiltInTemplates.CHARGING_STARTED_EN,
@@ -407,21 +418,11 @@ object TelegramTemplateCatalog {
         ),
         TelegramEventType.CHARGED_TO_100 to TelegramTemplateSpec(
             TelegramBuiltInTemplates.CHARGED_TO_100_EN,
-            setOf(
-                "soc",
-                "remaining_energy_kwh",
-                "range_km",
-                "time",
-                "charge_added_percent",
-                "charge_added_kwh",
-                "charge_start_time",
-                "charge_end_time",
-                "charge_duration_hhmm"
-            )
+            chargeSummaryVariables
         ),
         TelegramEventType.CHARGING_STOPPED to TelegramTemplateSpec(
             TelegramBuiltInTemplates.CHARGING_STOPPED_EN,
-            setOf("soc", "charge_duration", "charge_added_percent", "charge_added_kwh", "time")
+            chargeSummaryVariables + "charge_duration"
         ),
         TelegramEventType.CHARGE_GUN_CONNECTED to TelegramTemplateSpec(
             TelegramBuiltInTemplates.CHARGE_GUN_CONNECTED_EN,

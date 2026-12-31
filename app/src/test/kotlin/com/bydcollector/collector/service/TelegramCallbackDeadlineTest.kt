@@ -12,10 +12,12 @@ import com.bydcollector.collector.data.polling.PollOrigin
 import com.bydcollector.collector.data.polling.PollSampleSource
 import com.bydcollector.collector.telegram.TelegramEventType
 import com.bydcollector.collector.telegram.TelegramTemplateLanguage
+import com.bydcollector.collector.telegram.renderTelegramPayload
 import java.time.Instant
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import kotlin.test.*
 
@@ -98,7 +100,7 @@ class TelegramCallbackDeadlineTest {
                     entry.dev, entry.fid, if (entry.tx == 7) 2 else 1, value.second.toInt(),
                     base + elapsed, elapsed, null, "callback")
                 PollReading(value.first, value.second,
-                    if (value.first in setOf(VOLTAGE, SUPPLY, CURRENT, ENERGY)) Float.fromBits(value.second.toInt()).toString() else value.second,
+                    if (value.first in setOf(VOLTAGE, SUPPLY, CURRENT, ENERGY, REMAINING)) Float.fromBits(value.second.toInt()).toString() else value.second,
                     callback)
             }, PollOrigin.REPLAY,
             "boot", config, base + 1_000_000L, normalizer, nowElapsedMs = 1_000_000L,
@@ -394,6 +396,37 @@ class TelegramCallbackDeadlineTest {
         assertTrue(tick(engine, 120000).events.isEmpty())
     }
 
+    @Test fun chargingStopReportsTheObservedSessionAndUpgradesOnlyExactDefaults() {
+        val engine = TelegramEventEngine(ecMeanKwhPer100Km = { 20.0 })
+        input(engine, 0, GUN to "1")
+        input(engine, 100, SOC to "50", REMAINING to 40f.toRawBits().toString(), GUN to "2", BMS to "1")
+        tick(engine, 1_100)
+        input(engine, 360_000, SOC to "55", REMAINING to 44f.toRawBits().toString())
+        input(engine, 360_100, GUN to "1")
+        val event = tick(engine, 363_100).events.single { it.type == TelegramEventType.CHARGING_STOPPED }
+        val context = RuntimeEnvironment.getApplication()
+        val settings = CollectorSettings(context)
+        val clock = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+        val period = "${clock.format(java.util.Date(base + 100))} → ${clock.format(java.util.Date(base + 360_100))} (00:06)"
+        for ((language, old) in listOf(
+            TelegramTemplateLanguage.UK to "⏹️ Заряджання зупинено\n🔋 SOC: {soc}%\n⏱️ Тривалість: {charge_duration}\n🕒 Час: {time}",
+            TelegramTemplateLanguage.EN to "⏹️ Charging stopped\n🔋 SOC: {soc}%\n⏱️ Duration: {charge_duration}\n🕒 Time: {time}"
+        )) {
+            settings.setUiLanguageCode(language.name.lowercase())
+            settings.setTelegramTemplate(event.type.key, old)
+            fun saved() = CollectorSettings(context).telegramTemplate(event.type.key)
+            val report = renderTelegramPayload(event, saved(), language)
+            assertFalse(report.usedFallback)
+            assertEquals(if (language == TelegramTemplateLanguage.UK)
+                "⏹️ Заряджання зупинено на 55%\n📈 Заряджено: 5% / 4 кВт·год\n⏱️ Час заряджання: $period\n🔋 Енергія: 44 кВт·год\n🛣️ Запас ходу: 220 км"
+            else
+                "⏹️ Charging stopped at 55%\n📈 Charged: 5% / 4 kWh\n⏱️ Charging time: $period\n🔋 Energy: 44 kWh\n🛣️ Range: 220 km", report.text)
+            settings.setTelegramTemplate(event.type.key, "$old ")
+            assertEquals("$old ", saved())
+            assertFalse(renderTelegramPayload(event, saved(), language).usedFallback)
+        }
+    }
+
     @Test fun chargingSurvivesShortCablePulseAndStopsOnTheSharedDisconnectDeadline() {
         var engine = TelegramEventEngine()
         input(engine, 0, GUN to "1", SOC to "50")
@@ -424,6 +457,7 @@ class TelegramCallbackDeadlineTest {
         private const val VOLTAGE = "ota_battery_voltage"
         private const val SUPPLY = "ota_battery_power_voltage"
         private const val CURRENT = "charging_charge_current"
+        private const val REMAINING = "power_battery_remain_electricity"
         private const val ENERGY = "statistic_statistic_this_trip_total_elec_consumption"
     }
 }
